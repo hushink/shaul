@@ -16,6 +16,14 @@ ignore = [
 ]
 
 [licenses]
+# Policy: only permissive, commercially friendly licenses are accepted.
+# Copyleft beyond the MPL exception (GPL/AGPL/LGPL), source-available
+# (SSPL/BUSL/Elastic) and non-commercial (CC-BY-NC) licenses are denied by
+# omission.
+# MPL-2.0 is weak, file-level copyleft: it permits commercial use and
+# distribution and does not require open-sourcing the larger work. It is
+# allowed only for the two known transitive crates below; any new copyleft or
+# non-commercial license must be reviewed instead of being added here.
 allow = [
     "0BSD",
     "Apache-2.0",
@@ -28,10 +36,15 @@ allow = [
     "ISC",
     "MIT",
     "MIT-0",
-    "MPL-2.0",
     "Unicode-3.0",
     "Unlicense",
     "Zlib",
+]
+exceptions = [
+    # xet-runtime -> colored (only when the optional xet feature is enabled).
+    { name = "colored", version = "=3.1.1", allow = ["MPL-2.0"] },
+    # directories/dirs -> dirs-sys -> option-ext (bt, xet and direct use).
+    { name = "option-ext", version = "=0.2.0", allow = ["MPL-2.0"] },
 ]
 confidence-threshold = 0.8
 
