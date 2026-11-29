@@ -2,25 +2,28 @@
 
 发布由 `.github/workflows/release-plz.yml` 驱动，配置在 `release-plz.toml`。
 
-当前状态：1.2.1 已发布；七个 crate 均已在 crates.io 可见。
-`shaul-ftp` 的首次发布已完成，trusted publishing 已接管。Xet 作为
-`shaul-hub/xet` 与 `shaul/xet` 的可选 feature 发布，没有新增顶层 crate，
-因此不需要新的 bootstrap token。
+当前状态：1.3.0 已发布（2026-11-25）；九个 crate 均已在 crates.io 可见，
+包括首次发布的 `shaul-hls` 与 `shaul-dash`。`shaul-ftp` 的首次发布已完成，
+trusted publishing 已接管。Xet 作为 `shaul-hub/xet` 与 `shaul/xet` 的可选
+feature 发布，没有新增顶层 crate。`shaul-hls` / `shaul-dash` 的 trusted
+publishing 配置见下文。
 
 ## 流程
 
-1. 向 `main` push 符合 Conventional Commits 的提交。
-2. CI 运行；`release-plz release-pr` 创建或更新 release PR，内容包括：
+1. 在分支上提交，并通过 Pull Request 合并到 `main`。`main` 已保护，不能直接
+   push。
+2. PR 必须通过所有必需 checks（包括 `third-party notices`）。
+3. 合并后，`release-plz release-pr` 创建或更新 release PR，内容包括：
    - workspace 版本号；
    - 各内部依赖的版本要求；
    - `CHANGELOG.md`。
-3. 人工审查 release PR。版本不对时，可在本地检出该分支后用
+4. 人工审查 release PR。版本不对时，可在本地检出该分支后用
    `release-plz set-version <version>` 修正，再 push 回 PR 分支。
-4. 合并 release PR。
-5. `release-plz release` 在 `main` 上运行，按依赖顺序发布 crate、创建 tag
+5. 合并 release PR；checks 必须全绿。
+6. `release-plz release` 在 `main` 上运行，按依赖顺序发布 crate、创建 tag
    和 GitHub Release。
 
-`release_always = false`：只有合并 release PR 才会真正发布，普通 push 不会
+`release_always = false`：只有合并 release PR 才会真正发布，普通 PR 合并不会
 触发 `cargo publish`。
 
 ## 必需的仓库配置
@@ -44,16 +47,21 @@ crates.io 不允许通过 trusted publishing 创建全新 crate。六个 crate �
 #### `shaul-ftp` 首次发布（1.1.0 已完成）
 
 `shaul-ftp` 是新增 crate，crates.io trusted publishing 不能创建全新 crate。
-首次发布前需要：
+1.1.0 已通过临时 `CARGO_REGISTRY_TOKEN` 完成首次发布；trusted publishing
+已接管，后续版本通过 OIDC 发布。
 
-1. 用一次性 token 创建 `shaul-ftp`，或先在 crates.io 手动创建 crate；
-2. 在 crates.io 为 `shaul-ftp` 配置 trusted publishing；
-3. 之后删除 bootstrap token，后续继续使用 OIDC。
+#### `shaul-hls` / `shaul-dash` 首次发布（1.3.0 已完成）
 
-1.1.0 已通过临时 `CARGO_REGISTRY_TOKEN` 完成第 1 步。接下来需要完成第 2、3
-步：在 crates.io 为 `shaul-ftp` 添加 trusted publisher（仓库 `hushink/shaul`，
-workflow `release-plz.yml`），撤销临时 API token 并从 GitHub 删除
-`CARGO_REGISTRY_TOKEN` secret。
+两个新 crate 在 1.3.0 首次发布，使用临时 `CARGO_REGISTRY_TOKEN`
+（`publish-new` + `publish-update`）完成，该 secret 已删除。后续发布前请确认
+crates.io 已为两者配置 trusted publisher：
+
+1. Repository owner：`hushink`
+2. Repository name：`shaul`
+3. Workflow filename：`release-plz.yml`
+4. Environment：留空
+
+如果尚未配置，下一次发布仍需要临时 bootstrap token。
 
 #### 本地 bootstrap（不配置 GitHub secret 的替代方案）
 
@@ -93,16 +101,21 @@ release-plz 自己实现这套换取流程。
 `CARGO_REGISTRY_TOKEN` secret 只存在于 GitHub Secrets；workflow 仅在 release
 job 内把它写入 `$GITHUB_ENV`，不会写入文件或日志。
 
-#### RELEASE_PLZ_TOKEN（可选）
+#### RELEASE_PLZ_TOKEN（必需）
 
 fine-grained PAT，授予当前仓库的 **Contents: read/write** 和
-**Pull requests: read/write**。
+**Pull requests: read/write**。由于 `main` 要求 PR + 必需 checks，
+release-plz 必须使用该 PAT 创建 release PR；`GITHUB_TOKEN` 创建的 PR 不会
+触发 `pull_request` CI，checks 不会运行，PR 无法合并。
 
-- 使用 `GITHUB_TOKEN` 创建的 release PR 不会自动触发 `pull_request` CI；
-  需要手动 close/reopen PR 才能跑检查。
+```console
+$ gh secret set RELEASE_PLZ_TOKEN --repo hushink/shaul
+```
+
 - CLI 二进制发布不依赖该 PAT：release job 会在发布后通过
   `workflow_dispatch` 主动触发 cargo-dist。
 - 该 token 只影响 GitHub 操作，与 crates.io 发布凭据无关。
+- PAT 过期或被撤销后，release PR 不会自动跑 CI；需要更新 secret。
 
 ### CLI 二进制分发
 
@@ -122,8 +135,10 @@ release-plz 对 `shaul-cli` 关闭了 `git_release_enable`，但保留 tag 创�
 
 `shaul-cli-v1.0.0` Release 早于该流程，因此没有二进制附件；从
 `shaul-cli-v1.0.1` 起，Release 会附带预编译包、校验和及安装脚本。
-`shaul-cli-v1.2.1` 已包含 Linux x86_64/aarch64、macOS x86_64/aarch64、
+`shaul-cli-v1.3.0` 已包含 Linux x86_64/aarch64、macOS x86_64/aarch64、
 Windows x86_64 的压缩包、SHA-256、shell 与 PowerShell 安装器。
+`shaul-cli-v1.2.2` 的 host job 因 artifact 偶发竞态失败，未生成 CLI
+Release；该版本由 v1.3.0 取代。
 
 ### 第三方许可证清单
 
@@ -141,6 +156,20 @@ $ pwsh ./scripts/generate-third-party-licenses.ps1
 
 生成文件需要提交到仓库，发布时会随 crate 一起打包；`release-plz` 不需要在
 发布 job 中额外生成。
+
+### 分支保护（main）
+
+`main` 已启用分支保护：
+
+- 必须通过 Pull Request 合并（`required_approving_review_count = 0`）；
+- `strict`：PR 必须基于最新的 `main`；
+- 必需 checks：`rustfmt`、`cargo-deny`、`clippy`、`test (ubuntu-latest)`、
+  `test (windows-latest)`、`test (macos-latest)`、`feature matrix`、
+  `msrv (1.92.0)`、`rustdoc`、`release build`、`third-party notices`；
+- `enforce_admins = true`：管理员也不能绕过；
+- 禁止 force push 和删除分支；要求 conversation resolution。
+
+因此普通提交和 release PR 都必须走 PR；只有合并 release PR 才会触发实际发布。
 
 ### GitHub Actions 设置
 
@@ -169,7 +198,7 @@ $ pwsh ./scripts/generate-third-party-licenses.ps1
 release-plz 根据 workspace 依赖自动确定顺序：
 
 1. `shaul-core`
-2. `shaul-http`、`shaul-hub`、`shaul-bt`、`shaul-ftp`
+2. `shaul-http`、`shaul-hub`、`shaul-bt`、`shaul-ftp`、`shaul-hls`、`shaul-dash`
 3. `shaul`
 4. `shaul-cli`
 
