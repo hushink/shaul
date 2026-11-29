@@ -125,6 +125,23 @@ release-plz 对 `shaul-cli` 关闭了 `git_release_enable`，但保留 tag 创�
 `shaul-cli-v1.2.1` 已包含 Linux x86_64/aarch64、macOS x86_64/aarch64、
 Windows x86_64 的压缩包、SHA-256、shell 与 PowerShell 安装器。
 
+### 第三方许可证清单
+
+每个发布 crate 都包含 `LICENSE`（项目自身的 Apache-2.0 文本）和 `NOTICE`
+（第三方依赖 notices）。`NOTICE` 由 `cargo-about` 按该 crate 的
+`--all-features` 依赖图生成，`LICENSE` 从仓库根目录复制。CI 的
+`third-party notices` job 会重新生成并检查两者差异；依赖或根许可证变化后
+重新运行：
+
+```console
+$ ./scripts/generate-third-party-licenses.sh
+# Windows:
+$ pwsh ./scripts/generate-third-party-licenses.ps1
+```
+
+生成文件需要提交到仓库，发布时会随 crate 一起打包；`release-plz` 不需要在
+发布 job 中额外生成。
+
 ### GitHub Actions 设置
 
 仓库 Settings → Actions → General：
