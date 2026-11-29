@@ -38,6 +38,19 @@ jobs:
         with:
           command: check
 
+  licenses:
+    name: third-party notices
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+      - run: sh ./scripts/generate-third-party-licenses.sh
+      - run: git diff --exit-code -- crates/*/LICENSE crates/*/NOTICE
+
   clippy:
     name: clippy
     runs-on: ubuntu-latest
