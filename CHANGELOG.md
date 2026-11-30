@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [1.3.1](https://github.com/hushink/shaul/compare/shaul-v1.3.0...shaul-v1.3.1) - 2026-11-30
+## [1.4.0](https://github.com/hushink/shaul/compare/shaul-v1.3.0...shaul-v1.4.0) - 2026-11-30
 
 ### Other
 
