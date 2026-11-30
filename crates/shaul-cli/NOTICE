@@ -11,7 +11,7 @@ graph; do not edit it manually. Regenerate with
 
 License overview
 ----------------
-- Apache License 2.0 (288)
+- Apache License 2.0 (286)
 - MIT License (93)
 - Unicode License v3 (19)
 - zlib License (7)
@@ -6504,7 +6504,6 @@ Used by:
 - unicode-width 0.2.3 - https://github.com/unicode-rs/unicode-width
 - url 2.5.9 - https://github.com/servo/rust-url
 - uuid 1.29.3 - https://github.com/uuid-rs/uuid
-- version_check 0.9.5 - https://github.com/SergioBenitez/version_check
 - xattr 1.7.0 - https://github.com/Stebalien/xattr
 
                               Apache License
@@ -6715,20 +6714,19 @@ Apache License 2.0
 ================================================================================
 
 Used by:
-- aes 0.8.4 - https://github.com/RustCrypto/block-ciphers
+- aes 0.9.4 - https://github.com/RustCrypto/block-ciphers
 - block-buffer 0.12.1 - https://github.com/RustCrypto/utils
-- block-padding 0.3.3 - https://github.com/RustCrypto/utils
-- cbc 0.1.2 - https://github.com/RustCrypto/block-modes
+- block-padding 0.4.2 - https://github.com/RustCrypto/utils
+- cbc 0.2.1 - https://github.com/RustCrypto/block-modes
 - chacha20 0.10.2 - https://github.com/RustCrypto/stream-ciphers
-- cipher 0.4.4 - https://github.com/RustCrypto/traits
+- cipher 0.5.2 - https://github.com/RustCrypto/traits
 - const-oid 0.10.3 - https://github.com/RustCrypto/formats
-- cpufeatures 0.2.17 - https://github.com/RustCrypto/utils
+- cpubits 0.1.1 - https://github.com/RustCrypto/utils
 - cpufeatures 0.3.1 - https://github.com/RustCrypto/utils
-- crypto-common 0.1.7 - https://github.com/RustCrypto/traits
 - crypto-common 0.2.2 - https://github.com/RustCrypto/traits
 - digest 0.11.3 - https://github.com/RustCrypto/traits
 - hybrid-array 0.4.15 - https://github.com/RustCrypto/hybrid-array
-- inout 0.1.4 - https://github.com/RustCrypto/utils
+- inout 0.2.6 - https://github.com/RustCrypto/utils
 - md-5 0.11.0 - https://github.com/RustCrypto/hashes
 - sha1 0.11.0 - https://github.com/RustCrypto/hashes
 - sha2 0.11.1 - https://github.com/RustCrypto/hashes
@@ -10455,6 +10453,38 @@ MIT License
 ================================================================================
 
 Used by:
+- quick-xml 0.42.0 - https://github.com/tafia/quick-xml
+
+The MIT License (MIT)
+
+Copyright (c) 2016 Johann Tuffe
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+
+================================================================================
+MIT License
+================================================================================
+
+Used by:
 - safe-transmute 0.11.3 - https://github.com/nabijaczleweli/safe-transmute-rs
 
 The MIT License (MIT)
@@ -10633,35 +10663,6 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 
-
-================================================================================
-MIT License
-================================================================================
-
-Used by:
-- generic-array 0.14.7 - https://github.com/fizyk20/generic-array.git
-
-The MIT License (MIT)
-
-Copyright (c) 2015 Bartłomiej Kamiński
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
 
 ================================================================================
 MIT License

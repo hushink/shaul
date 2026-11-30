@@ -5,8 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use aes::Aes128;
-use cbc::cipher::generic_array::GenericArray;
-use cbc::cipher::{BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
+use cbc::cipher::{Array, BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
 use shaul_core::{Config, DownloadEngine, Link, SidecarStore, TaskOptions, TaskState};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -96,8 +95,9 @@ full.bin
 "#;
 
 fn encrypt(data: &[u8], key: &[u8; 16], iv: &[u8; 16]) -> Vec<u8> {
-    cbc::Encryptor::<Aes128>::new(GenericArray::from_slice(key), GenericArray::from_slice(iv))
-        .encrypt_padded_vec_mut::<Pkcs7>(data)
+    let key = Array::from(*key);
+    let iv = Array::from(*iv);
+    cbc::Encryptor::<Aes128>::new(&key, &iv).encrypt_padded_vec::<Pkcs7>(data)
 }
 
 fn sequence_iv(sequence: u64) -> [u8; 16] {
