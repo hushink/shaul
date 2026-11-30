@@ -6,8 +6,7 @@ use std::time::Duration;
 
 use aes::Aes128;
 use async_trait::async_trait;
-use cbc::cipher::generic_array::GenericArray;
-use cbc::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
+use cbc::cipher::{Array, BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use shaul_core::{
@@ -1093,10 +1092,11 @@ fn decrypt_aes128(key: &[u8; 16], iv: &[u8; 16], ciphertext: &[u8]) -> Result<Ve
         ));
     }
     let mut buffer = ciphertext.to_vec();
-    let decryptor =
-        cbc::Decryptor::<Aes128>::new(GenericArray::from_slice(key), GenericArray::from_slice(iv));
+    let key = Array::from(*key);
+    let iv = Array::from(*iv);
+    let decryptor = cbc::Decryptor::<Aes128>::new(&key, &iv);
     let plaintext = decryptor
-        .decrypt_padded_mut::<Pkcs7>(&mut buffer)
+        .decrypt_padded::<Pkcs7>(&mut buffer)
         .map_err(|_| Error::Backend("invalid AES-128 HLS padding or key".to_string()))?;
     Ok(plaintext.to_vec())
 }
@@ -1222,18 +1222,15 @@ async fn create_dir_all(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cbc::cipher::BlockEncryptMut;
+    use cbc::cipher::BlockModeEncrypt;
 
     #[test]
     fn decrypts_aes_128_cbc_with_pkcs7() {
         let key = [7u8; 16];
         let iv = sequence_iv(42);
         let plaintext = b"hello HLS AES-128";
-        let encryptor = cbc::Encryptor::<Aes128>::new(
-            GenericArray::from_slice(&key),
-            GenericArray::from_slice(&iv),
-        );
-        let ciphertext = encryptor.encrypt_padded_vec_mut::<Pkcs7>(plaintext);
+        let encryptor = cbc::Encryptor::<Aes128>::new(&Array::from(key), &Array::from(iv));
+        let ciphertext = encryptor.encrypt_padded_vec::<Pkcs7>(plaintext);
         assert!(ciphertext.len().is_multiple_of(16));
         assert_ne!(ciphertext, plaintext);
         assert_eq!(decrypt_aes128(&key, &iv, &ciphertext).unwrap(), plaintext);

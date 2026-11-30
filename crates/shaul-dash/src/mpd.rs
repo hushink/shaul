@@ -1593,23 +1593,23 @@ fn parse_xml(text: &str) -> Result<Node> {
             }
             Ok(Event::Text(text)) => {
                 if let Some(parent) = stack.last_mut() {
-                    let decoded = text.xml_content(XmlVersion::Implicit1_0).map_err(|error| {
-                        Error::Backend(format!("invalid DASH manifest text: {error}"))
-                    })?;
-                    parent.text.push_str(&decoded);
+                    parent
+                        .text
+                        .push_str(&text.xml_content(XmlVersion::Implicit1_0));
                 }
             }
             Ok(Event::CData(data)) => {
                 if let Some(parent) = stack.last_mut() {
-                    let decoded = data.decode().map_err(|error| {
-                        Error::Backend(format!("invalid DASH manifest CDATA: {error}"))
-                    })?;
-                    parent.text.push_str(&decoded);
+                    parent
+                        .text
+                        .push_str(&data.xml_content(XmlVersion::Implicit1_0));
                 }
             }
             Ok(Event::GeneralRef(reference)) => {
                 if let Some(parent) = stack.last_mut() {
-                    parent.text.push_str(&resolve_reference(&reference)?);
+                    parent
+                        .text
+                        .push_str(&resolve_reference(reference.as_ref())?);
                 }
             }
             Ok(Event::DocType(_)) => {
@@ -1657,9 +1657,8 @@ fn node_from_start(start: &quick_xml::events::BytesStart<'_>) -> Result<Node> {
     })
 }
 
-fn local_name(name: &[u8]) -> String {
-    let name = String::from_utf8_lossy(name);
-    let local = name.rsplit(':').next().unwrap_or(name.as_ref());
+fn local_name(name: &str) -> String {
+    let local = name.rsplit(':').next().unwrap_or(name);
     local.to_string()
 }
 
@@ -1676,10 +1675,7 @@ fn attach_node(stack: &mut [Node], root: &mut Option<Node>, node: Node) -> Resul
     Ok(())
 }
 
-fn resolve_reference(reference: &[u8]) -> Result<String> {
-    let reference = std::str::from_utf8(reference).map_err(|_| {
-        Error::Backend("DASH manifest contains a non-UTF-8 entity reference".to_string())
-    })?;
+fn resolve_reference(reference: &str) -> Result<String> {
     match reference {
         "amp" => Ok("&".to_string()),
         "lt" => Ok("<".to_string()),
