@@ -3,7 +3,7 @@
 [![CI](https://github.com/hushink/shaul/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/hushink/shaul/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/shaul.svg)](https://crates.io/crates/shaul)
 [![docs.rs](https://docs.rs/shaul/badge.svg)](https://docs.rs/shaul)
-[![MSRV](https://img.shields.io/badge/MSRV-1.92-blue)](https://github.com/hushink/shaul/blob/main/Cargo.toml)
+[![MSRV](https://img.shields.io/badge/MSRV-1.95-blue)](https://github.com/hushink/shaul/blob/main/Cargo.toml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/hushink/shaul/blob/main/LICENSE)
 
 [English](README.md) | **简体中文**

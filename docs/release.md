@@ -165,7 +165,7 @@ $ pwsh ./scripts/generate-third-party-licenses.ps1
 - `strict`：PR 必须基于最新的 `main`；
 - 必需 checks：`rustfmt`、`cargo-deny`、`clippy`、`test (ubuntu-latest)`、
   `test (windows-latest)`、`test (macos-latest)`、`feature matrix`、
-  `msrv (1.92.0)`、`rustdoc`、`release build`、`third-party notices`；
+  `msrv (1.95.0)`、`rustdoc`、`release build`、`third-party notices`；
 - `enforce_admins = true`：管理员也不能绕过；
 - 禁止 force push 和删除分支；要求 conversation resolution。
 

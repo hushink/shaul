@@ -103,7 +103,7 @@ sidecar 的**语义**仍受保护：`TASK_SCHEMA_VERSION = 1`、`TaskResume.vers
      删除或改变默认值是 major 变更。
 7. **跨平台 CI**
    - `.github/workflows/ci.yml` 覆盖 Linux/Windows/macOS 测试、rustfmt、
-     clippy、rustdoc、feature 组合、release build 与 MSRV 1.92。
+     clippy、rustdoc、feature 组合、release build 与 MSRV 1.95。
 8. **文档完整性**
    - 所有 crate 启用 `#![warn(missing_docs)]`；CI 的 `rustdoc -D warnings`
      会阻止新增未文档化的公开 API。
@@ -254,7 +254,7 @@ sidecar 的**语义**仍受保护：`TASK_SCHEMA_VERSION = 1`、`TaskResume.vers
 
 ### 发布与 MSRV
 
-- MSRV 为 Rust 1.92（workspace `rust-version`）。
+- MSRV 为 Rust 1.95（workspace `rust-version`）。
 - 1.x 内允许在 minor 版本提高 MSRV，但必须单独公告；patch 不提高。
 - crates.io 发布仍需维护者显式确认；在功能未完全冻结前不发布。
 
@@ -290,7 +290,7 @@ sidecar 的**语义**仍受保护：`TASK_SCHEMA_VERSION = 1`、`TaskResume.vers
 - [ ] `cargo check --workspace --no-default-features`
 - [ ] `cargo check -p shaul --features bt`
 - [ ] `cargo doc --workspace --no-deps`（`RUSTDOCFLAGS="-D warnings"`）
-- [ ] MSRV 1.92 job 通过
+- [ ] MSRV 1.95 job 通过
 - [ ] Linux/Windows/macOS CI 矩阵通过
 - [ ] README 中英文示例与 `cargo test --doc` 一致
 - [ ] 发布前再次确认：**未得到用户明确指令，不发布 crates.io、不创建远端仓库**
