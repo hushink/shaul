@@ -369,6 +369,6 @@ included.
 
 ## Which platforms are supported?
 
-The library and CLI target Rust 1.92. CI covers Linux, Windows and macOS.
+The library and CLI target Rust 1.95. CI covers Linux, Windows and macOS.
 Prebuilt CLI binaries cover Linux x86_64/aarch64, macOS Intel/Apple Silicon
 and Windows x86_64.

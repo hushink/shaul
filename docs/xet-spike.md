@@ -42,8 +42,10 @@ graph optional without requiring another first-publish bootstrap.
   to the normal HTTP resolve path.
 - `shaul-core` and the default `shaul` feature set do not depend on `hf-xet`.
 - `hf-xet` and `xet-*` are pinned to 1.6.0: 1.7+ pulls `sysinfo` 0.39, which
-  requires Rust 1.95 and would break the 1.92 MSRV. The 1.6 line still pulls
-  `humantime`, covered by the documented RUSTSEC-2026-0542 ignore.
+  requires Rust 1.95. The workspace MSRV was 1.92 when this spike was written,
+  so the 1.6 line was retained; the workspace now targets 1.95, so 1.7+ can be
+  evaluated separately. The 1.6 line still pulls `humantime`, covered by the
+  documented RUSTSEC-2026-0542 ignore.
 
 ## Remaining verification
 

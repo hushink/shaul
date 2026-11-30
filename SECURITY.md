@@ -47,6 +47,6 @@ Out of scope:
 ## Dependency security
 
 `cargo deny check` runs in CI for advisories, licenses, duplicate dependencies
-and registry sources. Dependabot tracks Cargo and GitHub Actions updates.
+and registry sources. Dependency updates are reviewed manually.
 Known advisory exceptions are documented with a rationale in `deny.toml` and
 reviewed when their upstream dependency changes.

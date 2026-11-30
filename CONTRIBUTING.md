@@ -4,7 +4,7 @@ Thanks for helping improve shaul.
 
 ## Prerequisites
 
-- Rust **1.92** or newer
+- Rust **1.95** or newer
 - A C toolchain is not required for normal builds; the workspace uses rustls
 
 ## Build and test
