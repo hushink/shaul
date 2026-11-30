@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.1](https://github.com/hushink/shaul/compare/shaul-v1.3.0...shaul-v1.3.1) - 2026-11-30
+
+### Other
+
+- *(deps)* update aes, cbc, and quick-xml
+- *(msrv)* raise MSRV to 1.95 and remove Dependabot
+- *(licenses)* add per-crate LICENSE and NOTICE files
+
 ## [1.3.0](https://github.com/hushink/shaul/compare/shaul-v1.2.2...shaul-v1.3.0) - 2026-11-25
 
 ### Added
