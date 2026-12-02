@@ -11,6 +11,7 @@ use shaul_core::{
     Auth, Checksum, ChecksumAlgorithm, Config, Error, Header, HubProvider, HubRepoType,
     ProxySetting, RequestOptions, Result, expand_env, sanitize_file_name, validate_relative_path,
 };
+use shaul_http::client::proxy_from_config;
 use url::Url;
 
 /// A file discovered through a provider's metadata API.
@@ -790,20 +791,6 @@ fn parse_cookie_line(line: &str) -> Option<String> {
     } else {
         Some(value.to_string())
     }
-}
-
-fn proxy_from_config(config: &Config) -> Result<Option<reqwest::Proxy>> {
-    let ProxySetting::Url(url) = config.proxy_setting() else {
-        return Ok(None);
-    };
-    let mut proxy = reqwest::Proxy::all(&url)
-        .map_err(|error| Error::Config(format!("invalid proxy URL: {error}")))?;
-    if let Some(value) = config.network.no_proxy.as_deref()
-        && let Some(no_proxy) = reqwest::NoProxy::from_string(value)
-    {
-        proxy = proxy.no_proxy(Some(no_proxy));
-    }
-    Ok(Some(proxy))
 }
 
 #[cfg(test)]

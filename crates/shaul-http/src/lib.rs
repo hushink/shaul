@@ -6,6 +6,8 @@
 /// Segmented direct-link download backend.
 pub mod backend;
 mod budget;
+/// Shared HTTP client helpers for protocol metadata clients.
+pub mod client;
 mod filename;
 /// Parser for direct HTTP/HTTPS links.
 pub mod parser;
