@@ -77,5 +77,7 @@ $ cargo bench -p shaul --bench http -- --noplot
 ```
 
 Criterion writes its report under `target/criterion/`. CI compiles benchmarks
-through `cargo check --workspace --all-targets`, but does not run timing
-measurements, since shared runners are too noisy for stable numbers.
+through `cargo check --workspace --all-targets`. The `Benchmarks` workflow runs
+the HTTP benchmark weekly and on demand, then uploads `target/criterion` as an
+artifact. Shared-runner timings are tracked as a baseline, not a merge gate,
+because run-to-run noise is larger than most real changes.
