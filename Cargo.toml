@@ -25,6 +25,7 @@ fs4 = { version = "1", default-features = false, features = ["sync"] }
 futures-util = "0.3"
 globset = "0.4"
 hex = "0.4"
+httpdate = "1"
 # xet is retained on the 1.6 line for now. The 1.95 MSRV permits 1.7+, but
 # upgrading xet is a separate dependency change.
 hf-xet = "=1.6.0"

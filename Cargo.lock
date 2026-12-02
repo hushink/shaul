@@ -3951,6 +3951,7 @@ dependencies = [
  "futures-util",
  "hex",
  "http",
+ "httpdate",
  "percent-encoding",
  "rcgen",
  "reqwest",

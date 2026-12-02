@@ -2416,11 +2416,13 @@ fn parse_u64(value: &str) -> Option<u64> {
 }
 
 fn retry_after(headers: &HeaderMap) -> Option<Duration> {
-    headers
-        .get("retry-after")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .map(|seconds| Duration::from_secs(seconds.min(60)))
+    let value = headers.get("retry-after")?.to_str().ok()?.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds.min(60)));
+    }
+    let when = httpdate::parse_http_date(value).ok()?;
+    let delay = when.duration_since(SystemTime::now()).unwrap_or_default();
+    Some(delay.min(Duration::from_secs(60)))
 }
 
 fn backoff(attempt: u32) -> Duration {
@@ -3088,6 +3090,24 @@ mod tests {
     async fn private_https_requires_a_ca_certificate() {
         let (url, _cert_dir) = spawn_tls_server(b"secure payload".to_vec()).await;
         assert!(download_from_tls(&url, None).await.is_err());
+    }
+
+    #[test]
+    fn retry_after_accepts_seconds_and_http_dates() {
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after", HeaderValue::from_static("7"));
+        assert_eq!(retry_after(&headers), Some(Duration::from_secs(7)));
+
+        let when = SystemTime::now() + Duration::from_secs(30);
+        headers.insert(
+            "retry-after",
+            HeaderValue::from_str(&httpdate::fmt_http_date(when)).unwrap(),
+        );
+        let delay = retry_after(&headers).unwrap();
+        assert!(delay >= Duration::from_secs(25) && delay <= Duration::from_secs(60));
+
+        headers.insert("retry-after", HeaderValue::from_static("not a date"));
+        assert_eq!(retry_after(&headers), None);
     }
 
     #[test]
