@@ -136,7 +136,9 @@ release-plz 对 `shaul-cli` 关闭了 `git_release_enable`，但保留 tag 创�
 `shaul-cli-v1.0.0` Release 早于该流程，因此没有二进制附件；从
 `shaul-cli-v1.0.1` 起，Release 会附带预编译包、校验和及安装脚本。
 `shaul-cli-v1.3.0` 已包含 Linux x86_64/aarch64、macOS x86_64/aarch64、
-Windows x86_64 的压缩包、SHA-256、shell 与 PowerShell 安装器。
+Windows x86_64 的压缩包、SHA-256、shell 与 PowerShell 安装器。dist 配置现已
+加入 Linux x86_64 musl 与 Windows ARM64；新增目标先由 CI 的 `cross-build`
+job 验证工具链，再随下一次 CLI 发布产出。
 `shaul-cli-v1.2.2` 的 host job 因 artifact 偶发竞态失败，未生成 CLI
 Release；该版本由 v1.3.0 取代。
 
