@@ -1,7 +1,7 @@
 # shaul 1.x 路线图
 
-- 更新日期：2026-11-26
-- 基线：1.2.2（运维闭环、通用内容缓存与可选 Xet 已发布）
+- 更新日期：2026-12-03
+- 基线：1.4.0（运维闭环、通用内容缓存与可选 Xet 已发布）
 - 下一开发线：1.5 流媒体加固（交替音轨/转封装）；DASH 专属后续见
   [shaul-dash README](../crates/shaul-dash/README.zh-CN.md#todo--future-work)。
   1.3 仍有本地 Xet CAS fixture。

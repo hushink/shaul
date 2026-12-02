@@ -88,7 +88,8 @@ $ shaul completions bash
 `--exclude`、`--cache/--no-cache`、`--content-cache/--no-content-cache`、
 `--file-jobs`、`--mirror`、`--priority`、`--live-duration`、
 `--live-segments`、`--global-connections`、`--per-host-active`、
-`--per-host-limit`、`--json`、`--force`、`--overwrite` 与 `--rename`。
+`--per-host-limit`、`--retries`、`--timeout`、`--connect-timeout`、
+`--user-agent`、`--cacert`、`--json`、`--force`、`--overwrite` 与 `--rename`。
 
 `pause` / `resume` / `cancel` 支持多个 id 或 `--all`。`--all` 对 pause 和
 cancel 默认选择 pending/running/paused，对 resume 默认选择 paused/failed；
@@ -124,8 +125,8 @@ SegmentTemplate；动态录制使用同样的 `--live-duration` / `--live-segmen
 优先级为 **命令行参数 > 配置文件 > 环境变量 > 默认值**。
 
 `shaul config path` 打印解析后的配置路径。`--config PATH` 或 `SHAUL_CONFIG`
-可覆盖它。任务状态保存在每用户的数据目录中；同一时间只有一个
-`shaul run` worker 持有某个状态目录。
+可覆盖它；默认路径为 `~/.shaul/config.toml`。任务状态保存在
+`~/.shaul/tasks`；同一时间只有一个 `shaul run` worker 持有某个状态目录。
 
 在 Unix 上，任务 sidecar 以 0600 权限写入。从环境变量或官方凭据文件读取的
 provider token 永不持久化。`--json` 输出会对敏感请求头做脱敏，并从任务视图

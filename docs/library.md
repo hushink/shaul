@@ -26,7 +26,7 @@ shaul = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 # Optional: BitTorrent, FTP, HLS, DASH and Hugging Face Xet support.
-# shaul = { version = "1.2", features = ["bt", "dash", "ftp", "hls", "xet"] }
+# shaul = { version = "1.4", features = ["bt", "dash", "ftp", "hls", "xet"] }
 ```
 
 The async API needs a Tokio runtime. The blocking facade
@@ -60,7 +60,7 @@ async fn build_engine() -> shaul::Result<()> {
 }
 ```
 
-`Config::default()` writes task sidecars under the platform data directory.
+`Config::default()` writes task sidecars under `~/.shaul/tasks`.
 `Config::load` reads the same sources as the CLI:
 
 ```rust
@@ -133,7 +133,7 @@ is known and fails the task before transferring if free space is insufficient.
 
 `download.content_cache` is opt-in and only applies when both a checksum and a
 size are known. Set `download.content_cache_dir` to move the cache away from
-the platform cache directory. The same switch is available per task as
+`~/.shaul/cache`. The same switch is available per task as
 `TaskOptions::content_cache`.
 
 ```rust

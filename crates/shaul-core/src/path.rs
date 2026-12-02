@@ -158,6 +158,7 @@ pub fn validate_relative_path(path: &str) -> Result<()> {
         || path.contains('\0')
         || path.contains('\\')
         || path.contains(':')
+        || path.chars().any(char::is_control)
         || path.chars().any(is_unsafe_format)
     {
         return Err(Error::InvalidLink(format!("unsafe relative path: {path}")));
@@ -193,6 +194,13 @@ pub fn safe_join(root: &Path, relative: &str) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_control_characters_in_remote_paths() {
+        assert!(validate_relative_path("file\u{1b}[31m.txt").is_err());
+        assert!(validate_relative_path("line\nbreak.txt").is_err());
+        assert!(validate_relative_path("normal/文件.bin").is_ok());
+    }
 
     #[test]
     fn sanitizes_windows_reserved_names() {

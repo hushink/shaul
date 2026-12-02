@@ -67,8 +67,15 @@ pub trait DownloadBackend: Send + Sync {
 /// knowing how tasks are stored.
 #[async_trait]
 pub trait ResumeCheckpoint: Send + Sync {
-    /// Stores the latest resume manifest for the running task.
+    /// Stores the latest resume manifest for the running task. Implementations
+    /// may throttle frequent saves.
     async fn save(&self, resume: &TaskResume) -> Result<()>;
+
+    /// Persists the latest manifest immediately, bypassing any throttling.
+    /// The engine calls this before leaving a task paused or failed.
+    async fn flush(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Everything a backend needs for one download attempt.

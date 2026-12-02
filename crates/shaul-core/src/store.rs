@@ -2,11 +2,10 @@ use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
-use fs2::FileExt;
 use serde_json::Error as JsonError;
 
 use crate::error::{Error, Result};
-use crate::task::{Task, TaskId};
+use crate::task::{Task, TaskId, TaskResume};
 use crate::util::now_ms;
 
 /// In-place mutation applied by [`TaskStore::update`] while the task is
@@ -36,6 +35,27 @@ pub trait TaskStore: Send + Sync {
     /// result.
     async fn update(&self, id: TaskId, update: TaskUpdate) -> Result<Task>;
 
+    /// Loads the resume manifest for `id`, if any. The default reads it from
+    /// the task metadata; stores may keep it in a separate file.
+    async fn load_resume(&self, id: TaskId) -> Result<Option<TaskResume>> {
+        Ok(self.load(id).await?.resume)
+    }
+
+    /// Persists or clears the resume manifest for `id`. Stores may implement
+    /// this separately so frequent checkpoints do not rewrite task metadata.
+    async fn save_resume(&self, id: TaskId, resume: Option<&TaskResume>) -> Result<()> {
+        let resume = resume.cloned();
+        self.update(
+            id,
+            Box::new(move |task| {
+                task.resume = resume.clone();
+                Ok(())
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Inserts `task` unless an active task with the same deduplication key
     /// already exists. Returns `(task, created)`; when `created` is false the
     /// returned task is the existing active task. Implementations should make
@@ -48,6 +68,13 @@ pub trait TaskStore: Send + Sync {
         }
         self.save(&task).await?;
         Ok((task, true))
+    }
+
+    /// Whether [`try_acquire_run_lock`](Self::try_acquire_run_lock) provides
+    /// real cross-process exclusion. Stores that return `false` must not have
+    /// stale `Running` tasks requeued based on the default no-op lock.
+    fn supports_run_locks(&self) -> bool {
+        false
     }
 
     /// Attempts to acquire the exclusive cross-process run lock for `id`.
@@ -72,10 +99,16 @@ pub struct SidecarStore {
 
 impl SidecarStore {
     /// Creates a store rooted at `root`, creating the directory if it does not
-    /// exist yet.
+    /// exist yet. On Unix the directory is restricted to mode 0700 because
+    /// sidecars can contain credentials and request bodies.
     pub fn new(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
         std::fs::create_dir_all(&root)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
+        }
         Ok(Self { root })
     }
 
@@ -92,6 +125,14 @@ impl SidecarStore {
         self.root.join(".store.lock")
     }
 
+    fn resume_path(&self, id: TaskId) -> PathBuf {
+        self.root.join(format!("{id}.resume.json"))
+    }
+
+    fn resume_lock_path(&self, id: TaskId) -> PathBuf {
+        self.root.join("locks").join(format!("{id}.resume.lock"))
+    }
+
     fn with_lock<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         let lock = OpenOptions::new()
             .create(true)
@@ -99,26 +140,26 @@ impl SidecarStore {
             .write(true)
             .truncate(false)
             .open(self.lock_path())?;
-        lock.lock_exclusive()?;
+        lock.lock()?;
         let result = f();
-        let _ = FileExt::unlock(&lock);
+        let _ = lock.unlock();
         result
     }
 
     fn save_sync(&self, task: &Task) -> Result<()> {
+        self.save_resume_sync(task.id, task.resume.as_ref())?;
+        let mut stored = task.clone();
+        stored.resume = None;
         let path = self.task_path(task.id);
-        let temp = self.root.join(format!("{}.json.tmp", task.id));
-        let data = serde_json::to_vec_pretty(task)?;
+        let temp = self
+            .root
+            .join(format!("{}.json.{}.tmp", task.id, uuid::Uuid::new_v4()));
+        let data = serde_json::to_vec_pretty(&stored)?;
         {
-            let mut file = File::create(&temp)?;
+            let mut file = create_private_temp_file(&temp)?;
             use std::io::Write;
             file.write_all(&data)?;
             file.sync_all()?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600));
-            }
         }
         // `rename` replaces an existing file atomically on Unix and on Windows
         // (MoveFileEx with MOVEFILE_REPLACE_EXISTING). Deleting the destination
@@ -130,6 +171,55 @@ impl SidecarStore {
         Ok(())
     }
 
+    fn save_resume_sync(&self, id: TaskId, resume: Option<&TaskResume>) -> Result<()> {
+        std::fs::create_dir_all(self.root.join("locks"))?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(self.resume_lock_path(id))?;
+        lock.lock()?;
+        let result = self.write_resume_sync(id, resume);
+        let _ = lock.unlock();
+        result
+    }
+
+    fn write_resume_sync(&self, id: TaskId, resume: Option<&TaskResume>) -> Result<()> {
+        let path = self.resume_path(id);
+        let Some(resume) = resume else {
+            return match std::fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error.into()),
+            };
+        };
+        let temp = self
+            .root
+            .join(format!("{}.resume.json.{}.tmp", id, uuid::Uuid::new_v4()));
+        let data = serde_json::to_vec(resume)?;
+        {
+            let mut file = create_private_temp_file(&temp)?;
+            use std::io::Write;
+            file.write_all(&data)?;
+            file.sync_all()?;
+        }
+        if let Err(error) = std::fs::rename(&temp, &path) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    fn load_resume_sync(&self, id: TaskId) -> Result<Option<TaskResume>> {
+        let path = self.resume_path(id);
+        match std::fs::read(&path) {
+            Ok(data) => Ok(Some(serde_json::from_slice(&data)?)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     fn load_sync(&self, id: TaskId) -> Result<Task> {
         let path = self.task_path(id);
         let data = std::fs::read(&path).map_err(|error| {
@@ -139,7 +229,12 @@ impl SidecarStore {
                 Error::Io(error)
             }
         })?;
-        Ok(serde_json::from_slice(&data)?)
+        let mut task: Task = serde_json::from_slice(&data)?;
+        if let Some(resume) = self.load_resume_sync(id)? {
+            task.resume = Some(resume);
+        }
+        task.refresh_from_resume();
+        Ok(task)
     }
 
     fn list_sync(&self) -> Result<Vec<Task>> {
@@ -147,6 +242,13 @@ impl SidecarStore {
         for entry in std::fs::read_dir(&self.root)? {
             let entry = entry?;
             let path = entry.path();
+            if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".resume.json"))
+            {
+                continue;
+            }
             if path.extension().and_then(|value| value.to_str()) != Some("json") {
                 continue;
             }
@@ -154,7 +256,13 @@ impl SidecarStore {
                 .map_err(Error::Io)
                 .and_then(|data| serde_json::from_slice::<Task>(&data).map_err(Error::Json))
             {
-                Ok(task) => tasks.push(task),
+                Ok(mut task) => {
+                    if let Ok(Some(resume)) = self.load_resume_sync(task.id) {
+                        task.resume = Some(resume);
+                    }
+                    task.refresh_from_resume();
+                    tasks.push(task);
+                }
                 Err(error) => {
                     tracing::warn!(path = %path.display(), %error, "skipping unreadable task sidecar");
                 }
@@ -176,6 +284,7 @@ impl SidecarStore {
 
     fn delete_sync(&self, id: TaskId) -> Result<()> {
         self.with_lock(|| {
+            self.save_resume_sync(id, None)?;
             let path = self.task_path(id);
             match std::fs::remove_file(&path) {
                 Ok(()) => Ok(()),
@@ -207,21 +316,15 @@ impl SidecarStore {
             .write(true)
             .truncate(false)
             .open(&path)?;
-        match file.try_lock_exclusive() {
+        match file.try_lock() {
             Ok(()) => {
                 let guard: RunLockGuard = Box::new(RunLock { _file: file });
                 Ok(Some(guard))
             }
-            Err(error) if lock_is_contended(&error) => Ok(None),
-            Err(error) => Err(Error::Io(error)),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(error)) => Err(Error::Io(error)),
         }
     }
-}
-
-fn lock_is_contended(error: &std::io::Error) -> bool {
-    error.kind() == std::io::ErrorKind::WouldBlock
-        || (error.raw_os_error().is_some()
-            && error.raw_os_error() == fs2::lock_contended_error().raw_os_error())
 }
 
 struct RunLock {
@@ -266,11 +369,30 @@ impl TaskStore for SidecarStore {
             .map_err(|error| Error::Other(format!("store task failed: {error}")))?
     }
 
+    async fn load_resume(&self, id: TaskId) -> Result<Option<TaskResume>> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.load_resume_sync(id))
+            .await
+            .map_err(|error| Error::Other(format!("store task failed: {error}")))?
+    }
+
+    async fn save_resume(&self, id: TaskId, resume: Option<&TaskResume>) -> Result<()> {
+        let store = self.clone();
+        let resume = resume.cloned();
+        tokio::task::spawn_blocking(move || store.save_resume_sync(id, resume.as_ref()))
+            .await
+            .map_err(|error| Error::Other(format!("store task failed: {error}")))?
+    }
+
     async fn insert_unique(&self, task: Task) -> Result<(Task, bool)> {
         let store = self.clone();
         tokio::task::spawn_blocking(move || store.insert_unique_sync(task))
             .await
             .map_err(|error| Error::Other(format!("store task failed: {error}")))?
+    }
+
+    fn supports_run_locks(&self) -> bool {
+        true
     }
 
     async fn try_acquire_run_lock(&self, id: TaskId) -> Result<Option<RunLockGuard>> {
@@ -281,6 +403,19 @@ impl TaskStore for SidecarStore {
     }
 }
 
+/// Creates a new temporary sidecar file that only the current user can read on
+/// Unix. `create_new` also prevents two writers from sharing a temp path.
+fn create_private_temp_file(path: &Path) -> Result<File> {
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    Ok(options.open(path)?)
+}
+
 #[allow(dead_code)]
 fn _assert_json_error(_: JsonError) {}
 
@@ -289,6 +424,152 @@ mod tests {
     use super::*;
     use crate::link::Link;
     use crate::task::{Task, TaskOptions, TaskState};
+
+    #[test]
+    fn temporary_sidecars_are_created_exclusively() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("task.json.tmp");
+        let _file = create_private_temp_file(&path).unwrap();
+        assert!(create_private_temp_file(&path).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temporary_sidecars_are_created_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("task.json.tmp");
+        let _file = create_private_temp_file(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[tokio::test]
+    async fn resume_is_stored_in_a_separate_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SidecarStore::new(dir.path()).unwrap();
+        let mut task = Task::new(
+            Link::new("https://example.com/file").unwrap(),
+            dir.path().to_path_buf(),
+            TaskOptions::default(),
+        );
+        task.resume = Some(crate::task::TaskResume::default());
+        store.save(&task).await.unwrap();
+
+        let resume_path = dir.path().join(format!("{}.resume.json", task.id));
+        assert!(resume_path.exists(), "separate resume file was not written");
+        let raw: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.path().join(format!("{}.json", task.id))).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            raw.get("resume").is_none_or(serde_json::Value::is_null),
+            "task metadata must not inline the resume manifest"
+        );
+        assert!(store.load(task.id).await.unwrap().resume.is_some());
+    }
+
+    #[tokio::test]
+    async fn resume_checkpoints_do_not_rewrite_task_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SidecarStore::new(dir.path()).unwrap();
+        let task = Task::new(
+            Link::new("https://example.com/file").unwrap(),
+            dir.path().to_path_buf(),
+            TaskOptions::default(),
+        );
+        store.save(&task).await.unwrap();
+        let metadata_before = std::fs::read(dir.path().join(format!("{}.json", task.id))).unwrap();
+
+        store
+            .save_resume(task.id, Some(&crate::task::TaskResume::default()))
+            .await
+            .unwrap();
+
+        let metadata_after = std::fs::read(dir.path().join(format!("{}.json", task.id))).unwrap();
+        assert_eq!(metadata_before, metadata_after);
+        assert!(store.load(task.id).await.unwrap().resume.is_some());
+    }
+
+    #[tokio::test]
+    async fn clearing_a_resume_removes_the_separate_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SidecarStore::new(dir.path()).unwrap();
+        let task = Task::new(
+            Link::new("https://example.com/file").unwrap(),
+            dir.path().to_path_buf(),
+            TaskOptions::default(),
+        );
+        store.save(&task).await.unwrap();
+        store
+            .save_resume(task.id, Some(&crate::task::TaskResume::default()))
+            .await
+            .unwrap();
+        let resume_path = dir.path().join(format!("{}.resume.json", task.id));
+        assert!(resume_path.exists());
+
+        store.save_resume(task.id, None).await.unwrap();
+        assert!(!resume_path.exists());
+        assert!(store.load(task.id).await.unwrap().resume.is_none());
+    }
+
+    #[tokio::test]
+    async fn legacy_inline_resume_is_migrated_on_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SidecarStore::new(dir.path()).unwrap();
+        let mut task = Task::new(
+            Link::new("https://example.com/file").unwrap(),
+            dir.path().to_path_buf(),
+            TaskOptions::default(),
+        );
+        task.resume = Some(crate::task::TaskResume::default());
+        std::fs::write(
+            dir.path().join(format!("{}.json", task.id)),
+            serde_json::to_vec(&task).unwrap(),
+        )
+        .unwrap();
+
+        let loaded = store.load(task.id).await.unwrap();
+        assert!(loaded.resume.is_some());
+        store.save(&loaded).await.unwrap();
+
+        assert!(dir.path().join(format!("{}.resume.json", task.id)).exists());
+        let raw: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.path().join(format!("{}.json", task.id))).unwrap(),
+        )
+        .unwrap();
+        assert!(raw.get("resume").is_none_or(serde_json::Value::is_null));
+    }
+
+    #[test]
+    fn sidecar_store_supports_run_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SidecarStore::new(dir.path()).unwrap();
+        assert!(store.supports_run_locks());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn state_directory_and_sidecars_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("state");
+        let store = SidecarStore::new(&root).unwrap();
+        let mode = std::fs::metadata(&root).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+
+        let task = Task::new(
+            Link::new("https://example.com/file").unwrap(),
+            dir.path().to_path_buf(),
+            TaskOptions::default(),
+        );
+        store.save(&task).await.unwrap();
+        let path = root.join(format!("{}.json", task.id));
+        let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
 
     #[tokio::test]
     async fn saves_loads_and_updates() {
@@ -315,6 +596,21 @@ mod tests {
             .unwrap();
         assert_eq!(updated.state, TaskState::Paused);
         assert_eq!(store.list().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_stale_temp_file_does_not_block_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SidecarStore::new(dir.path()).unwrap();
+        let task = Task::new(
+            Link::new("https://example.com/file").unwrap(),
+            dir.path().to_path_buf(),
+            TaskOptions::default(),
+        );
+        std::fs::write(dir.path().join(format!("{}.json.tmp", task.id)), b"stale").unwrap();
+
+        store.save(&task).await.unwrap();
+        assert_eq!(store.load(task.id).await.unwrap().id, task.id);
     }
 
     #[tokio::test]

@@ -14,7 +14,7 @@ async-trait.workspace = true
 digest.workspace = true
 directories.workspace = true
 flate2.workspace = true
-fs2.workspace = true
+fs4.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 http.workspace = true
@@ -36,6 +36,7 @@ uuid.workspace = true
 zip.workspace = true
 
 [dev-dependencies]
+proptest = "1"
 tempfile.workspace = true
 
 [package.metadata.cargo-semver-checks.lints]

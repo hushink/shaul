@@ -10,6 +10,7 @@ pub enum DestinationAction {
 pub async fn prepare_destination(
     path: &Path,
     expected_size: Option<u64>,
+    expected_checksum: Option<&Checksum>,
     options: &ResolvedOptions,
 ) -> Result<DestinationAction> {
     if !tokio::fs::try_exists(path).await? {
@@ -17,11 +18,19 @@ pub async fn prepare_destination(
         return Ok(DestinationAction::Create(path.to_path_buf()));
     }
     let metadata = tokio::fs::metadata(path).await?;
-    if metadata.is_file()
-        && let Some(size) = expected_size
-        && metadata.len() == size
-    {
-        return Ok(DestinationAction::Reuse);
+    let size_matches =
+        metadata.is_file() && expected_size.is_some_and(|size| metadata.len() == size);
+    if size_matches {
+        let verified = match expected_checksum {
+            Some(expected) => {
+                let actual = compute_file_checksum(path.to_path_buf(), expected.algorithm).await?;
+                expected.matches(&actual)
+            }
+            None => true,
+        };
+        if verified {
+            return Ok(DestinationAction::Reuse);
+        }
     }
     if options.overwrite {
         remove_file_if_exists(path).await?;
@@ -113,4 +122,37 @@ pub async fn unique_path(path: &Path) -> Result<PathBuf> {
     Err(Error::Backend(
         "could not find a free destination name".to_string(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shaul_core::{ChecksumAlgorithm, Config, TaskOptions};
+
+    #[tokio::test]
+    async fn reuse_verifies_a_known_checksum() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file.bin");
+        std::fs::write(&path, b"good").unwrap();
+        let good = compute_file_checksum(path.clone(), ChecksumAlgorithm::Sha256)
+            .await
+            .unwrap();
+        let options = Config::default()
+            .resolve(dir.path(), &TaskOptions::default())
+            .unwrap();
+
+        assert!(matches!(
+            prepare_destination(&path, Some(4), Some(&good), &options)
+                .await
+                .unwrap(),
+            DestinationAction::Reuse
+        ));
+
+        std::fs::write(&path, b"evil").unwrap();
+        let error = match prepare_destination(&path, Some(4), Some(&good), &options).await {
+            Ok(_) => panic!("a same-size file with a different digest must not be reused"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("already exists"), "{error}");
+    }
 }

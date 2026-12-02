@@ -87,7 +87,8 @@ Common flags: `--dir`, `--output`, `--checksum`, `--verify/--no-verify`,
 `--data-file`, `--revision`, `--include`,
 `--exclude`, `--cache/--no-cache`, `--content-cache/--no-content-cache`,
 `--file-jobs`, `--mirror`, `--priority`, `--live-duration`, `--live-segments`,
-`--global-connections`, `--per-host-active`, `--per-host-limit`, `--json`,
+`--global-connections`, `--per-host-active`, `--per-host-limit`, `--retries`,
+`--timeout`, `--connect-timeout`, `--user-agent`, `--cacert`, `--json`,
 `--force`, `--overwrite` and `--rename`.
 
 `pause` / `resume` / `cancel` accept several ids, or `--all`. `--all` defaults
@@ -129,8 +130,9 @@ globally.
 Precedence is **CLI flags > config file > environment variables > defaults**.
 
 `shaul config path` prints the resolved config path. `--config PATH` or
-`SHAUL_CONFIG` overrides it. Task state is stored in a per-user data directory;
-a single `shaul run` worker owns a state directory at a time.
+`SHAUL_CONFIG` overrides it. The default is `~/.shaul/config.toml`; task state
+is stored in `~/.shaul/tasks`, and a single `shaul run` worker owns a state
+directory at a time.
 
 On Unix, task sidecars are written with mode 0600. Provider tokens read from
 the environment or official credential files are never persisted. `--json`

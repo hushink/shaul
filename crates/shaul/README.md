@@ -26,7 +26,7 @@ shaul = "1.2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 # Optional protocol support:
-# shaul = { version = "1.2", features = ["bt", "dash", "ftp", "hls", "xet"] }
+# shaul = { version = "1.4", features = ["bt", "dash", "ftp", "hls", "xet"] }
 ```
 
 | Feature | Adds |

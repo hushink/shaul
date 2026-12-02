@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use directories::BaseDirs;
-use reqwest::header::{ACCEPT, HeaderName, HeaderValue, USER_AGENT};
+use reqwest::header::{ACCEPT, HeaderName, HeaderValue, LOCATION, USER_AGENT};
 use reqwest::{Client, Response};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -11,6 +11,7 @@ use shaul_core::{
     Auth, Checksum, ChecksumAlgorithm, Config, Error, Header, HubProvider, HubRepoType,
     ProxySetting, RequestOptions, Result, expand_env, sanitize_file_name, validate_relative_path,
 };
+use shaul_http::client::proxy_from_config;
 use url::Url;
 
 /// A file discovered through a provider's metadata API.
@@ -44,7 +45,9 @@ impl HubClient {
     /// Build a client from global configuration.
     pub fn new(config: &Config) -> Result<Self> {
         let mut builder = Client::builder()
-            .redirect(reqwest::redirect::Policy::limited(10))
+            // Redirects are followed manually so credential headers can be
+            // stripped when a hop crosses origins.
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(
                 config.network.connect_timeout_secs.max(1),
             ))
@@ -54,6 +57,7 @@ impl HubClient {
         } else if matches!(config.proxy_setting(), ProxySetting::Disabled) {
             builder = builder.no_proxy();
         }
+        builder = shaul_http::configure_tls(builder, config)?;
         let client = builder
             .build()
             .map_err(|error| Error::Backend(format!("failed to build Hub client: {error}")))?;
@@ -116,16 +120,19 @@ impl HubClient {
         if has_authorization || options.auth.is_some() {
             return Ok(options);
         }
+        let mut credentials_added = false;
         match provider {
             HubProvider::HuggingFace => {
                 if let Some(token) = hf_token() {
                     options.auth = Some(Auth::bearer(token));
+                    credentials_added = true;
                 }
             }
             HubProvider::ModelScope => {
                 let credentials = modelscope_credentials();
                 if let Some(token) = credentials.token {
                     options.auth = Some(Auth::bearer(token));
+                    credentials_added = true;
                 }
                 if let Some(cookie) = credentials.cookie {
                     let has_cookie = options
@@ -136,10 +143,25 @@ impl HubClient {
                         options
                             .headers
                             .push(Header::new("Cookie", format!("m_session_id={cookie}"))?);
+                        credentials_added = true;
                     }
                 }
             }
             _ => {}
+        }
+        let endpoint = match provider {
+            HubProvider::HuggingFace => Some(&self.hf_endpoint),
+            HubProvider::ModelScope => Some(&self.ms_endpoint),
+            _ => None,
+        };
+        if credentials_added
+            && let Some(endpoint) = endpoint
+            && endpoint.scheme() == "http"
+        {
+            tracing::warn!(
+                endpoint = %endpoint,
+                "provider credentials are being sent over plaintext HTTP"
+            );
         }
         Ok(options)
     }
@@ -371,6 +393,15 @@ impl HubClient {
     }
 
     async fn get_json<T: DeserializeOwned>(&self, url: Url, request: &RequestOptions) -> Result<T> {
+        self.get_json_limited(url, request, MAX_JSON_BYTES).await
+    }
+
+    async fn get_json_limited<T: DeserializeOwned>(
+        &self,
+        url: Url,
+        request: &RequestOptions,
+        max_bytes: usize,
+    ) -> Result<T> {
         let response = self.send(url, request).await?;
         let status = response.status();
         if !status.is_success() {
@@ -380,63 +411,138 @@ impl HubClient {
                 .and_then(|value| value.to_str().ok())
                 .map(|value| format!(" ({value})"))
                 .unwrap_or_default();
-            let body = tokio::time::timeout(self.timeout, response.text())
+            let body = read_limited_text(response, MAX_ERROR_BODY_BYTES, self.timeout)
                 .await
-                .ok()
-                .and_then(|result| result.ok())
                 .unwrap_or_default();
             let snippet: String = body.chars().take(300).collect();
             return Err(Error::Backend(format!(
                 "Hub API HTTP {status}{error_code}: {snippet}"
             )));
         }
-        let text = tokio::time::timeout(self.timeout, response.text())
-            .await
-            .map_err(|_| Error::Backend("Hub API response timed out".to_string()))?
-            .map_err(|error| {
-                Error::Backend(format!("Hub API response: {}", error.without_url()))
-            })?;
+        let text = read_limited_text(response, max_bytes, self.timeout).await?;
         serde_json::from_str(&text)
             .map_err(|error| Error::Backend(format!("Hub API returned invalid JSON: {error}")))
     }
 
     async fn send(&self, url: Url, request: &RequestOptions) -> Result<Response> {
-        let mut builder = self.client.get(url);
-        for header in &request.headers {
-            let name = HeaderName::from_bytes(header.name.as_bytes())
-                .map_err(|_| Error::Config(format!("invalid header name: {}", header.name)))?;
-            let value = HeaderValue::from_str(&expand_env(&header.value)?)
-                .map_err(|_| Error::Config(format!("invalid value for header {}", header.name)))?;
-            builder = builder.header(name, value);
-        }
-        if let Some(auth) = &request.auth {
-            builder = match auth {
-                Auth::Bearer { token } => builder.bearer_auth(expand_env(token)?),
-                Auth::Basic { username, password } => {
-                    builder.basic_auth(expand_env(username)?, Some(expand_env(password)?))
-                }
-                Auth::Header(header) => {
-                    let name = HeaderName::from_bytes(header.name.as_bytes()).map_err(|_| {
-                        Error::Config(format!("invalid header name: {}", header.name))
-                    })?;
-                    let value =
-                        HeaderValue::from_str(&expand_env(&header.value)?).map_err(|_| {
-                            Error::Config(format!("invalid value for header {}", header.name))
-                        })?;
-                    builder.header(name, value)
-                }
+        let mut current = url;
+        let mut credentials_allowed = true;
+        for _ in 0..=MAX_HUB_REDIRECTS {
+            let hop = if credentials_allowed {
+                request.clone()
+            } else {
+                strip_credentials(request)
             };
+            let mut builder = self.client.get(current.clone());
+            for header in &hop.headers {
+                let name = HeaderName::from_bytes(header.name.as_bytes())
+                    .map_err(|_| Error::Config(format!("invalid header name: {}", header.name)))?;
+                let value = HeaderValue::from_str(&expand_env(&header.value)?).map_err(|_| {
+                    Error::Config(format!("invalid value for header {}", header.name))
+                })?;
+                builder = builder.header(name, value);
+            }
+            if let Some(auth) = &hop.auth {
+                builder = match auth {
+                    Auth::Bearer { token } => builder.bearer_auth(expand_env(token)?),
+                    Auth::Basic { username, password } => {
+                        builder.basic_auth(expand_env(username)?, Some(expand_env(password)?))
+                    }
+                    Auth::Header(header) => {
+                        let name =
+                            HeaderName::from_bytes(header.name.as_bytes()).map_err(|_| {
+                                Error::Config(format!("invalid header name: {}", header.name))
+                            })?;
+                        let value =
+                            HeaderValue::from_str(&expand_env(&header.value)?).map_err(|_| {
+                                Error::Config(format!("invalid value for header {}", header.name))
+                            })?;
+                        builder.header(name, value)
+                    }
+                };
+            }
+            builder = builder
+                .header(ACCEPT, "application/json")
+                .header(USER_AGENT, &self.user_agent);
+            let response = tokio::time::timeout(self.timeout, builder.send())
+                .await
+                .map_err(|_| Error::Backend("Hub API request timed out".to_string()))?
+                .map_err(|error| {
+                    Error::Backend(format!("Hub API request failed: {}", error.without_url()))
+                })?;
+            if response.status().is_redirection()
+                && let Some(location) = response.headers().get(LOCATION)
+            {
+                let location = location.to_str().map_err(|_| {
+                    Error::Backend("invalid Hub redirect Location header".to_string())
+                })?;
+                let next = current.join(location).map_err(|error| {
+                    Error::Backend(format!("invalid Hub redirect URL: {error}"))
+                })?;
+                if !same_origin(&current, &next) {
+                    credentials_allowed = false;
+                }
+                current = next;
+                continue;
+            }
+            return Ok(response);
         }
-        builder = builder
-            .header(ACCEPT, "application/json")
-            .header(USER_AGENT, &self.user_agent);
-        tokio::time::timeout(self.timeout, builder.send())
-            .await
-            .map_err(|_| Error::Backend("Hub API request timed out".to_string()))?
-            .map_err(|error| {
-                Error::Backend(format!("Hub API request failed: {}", error.without_url()))
-            })
+        Err(Error::Backend("too many Hub redirects".to_string()))
     }
+}
+
+const MAX_HUB_REDIRECTS: usize = 10;
+const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+async fn read_limited_text(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<String> {
+    let mut body = Vec::new();
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(Error::Backend("Hub API response timed out".to_string()));
+        }
+        let chunk = tokio::time::timeout(remaining, response.chunk())
+            .await
+            .map_err(|_| Error::Backend("Hub API response timed out".to_string()))?
+            .map_err(|error| {
+                Error::Backend(format!("Hub API response: {}", error.without_url()))
+            })?;
+        let Some(chunk) = chunk else {
+            break;
+        };
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(Error::Backend(format!(
+                "Hub API response is too large: more than {max_bytes} bytes"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    String::from_utf8(body)
+        .map_err(|_| Error::Backend("Hub API response is not valid UTF-8".to_string()))
+}
+
+fn same_origin(left: &Url, right: &Url) -> bool {
+    left.origin() == right.origin()
+}
+
+/// Drops credentials and credential-bearing headers before a cross-origin
+/// redirect. The Hub client follows redirects manually, so this is the only
+/// place that decides whether they may continue.
+fn strip_credentials(request: &RequestOptions) -> RequestOptions {
+    let sensitive = request.sensitive_header_names();
+    let mut stripped = request.clone();
+    stripped
+        .headers
+        .retain(|header| !sensitive.contains(&header.name.to_ascii_lowercase()));
+    stripped.auth = None;
+    stripped.allow_cross_origin_auth = false;
+    stripped
 }
 
 fn parse_endpoint(value: &str) -> Result<Url> {
@@ -687,20 +793,6 @@ fn parse_cookie_line(line: &str) -> Option<String> {
     }
 }
 
-fn proxy_from_config(config: &Config) -> Result<Option<reqwest::Proxy>> {
-    let ProxySetting::Url(url) = config.proxy_setting() else {
-        return Ok(None);
-    };
-    let mut proxy = reqwest::Proxy::all(&url)
-        .map_err(|error| Error::Config(format!("invalid proxy URL: {error}")))?;
-    if let Some(value) = config.network.no_proxy.as_deref()
-        && let Some(no_proxy) = reqwest::NoProxy::from_string(value)
-    {
-        proxy = proxy.no_proxy(Some(no_proxy));
-    }
-    Ok(Some(proxy))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -751,6 +843,78 @@ mod tests {
         assert!(validated_hub_path("../escape.bin").is_err());
         assert!(validated_hub_path("..\\..\\escape.bin").is_err());
         assert!(validated_hub_path("C:/Windows/System32/evil.dll").is_err());
+    }
+
+    #[test]
+    fn strips_credentials_for_cross_origin_redirects() {
+        let request = RequestOptions {
+            headers: vec![
+                Header::new("Private-Token", "secret").unwrap(),
+                Header::new("Accept-Language", "en").unwrap(),
+            ],
+            auth: Some(Auth::Header(
+                Header::new("X-Custom-Secret", "secret").unwrap(),
+            )),
+            ..RequestOptions::default()
+        };
+        let stripped = strip_credentials(&request);
+        assert!(stripped.auth.is_none());
+        assert!(
+            stripped
+                .headers
+                .iter()
+                .all(|header| header.name != "Private-Token")
+        );
+        assert!(
+            stripped
+                .headers
+                .iter()
+                .any(|header| header.name == "Accept-Language")
+        );
+    }
+
+    async fn spawn_oversized_server() -> Url {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buffer = [0u8; 4096];
+            let _ = socket.read(&mut buffer).await;
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n",
+                )
+                .await;
+            let chunk = vec![b'a'; 4096];
+            let header = format!("{:x}\r\n", chunk.len());
+            let _ = socket.write_all(header.as_bytes()).await;
+            let _ = socket.write_all(&chunk).await;
+            let _ = socket.write_all(b"\r\n").await;
+            // Keep the connection open so a buffering reader waits for EOF.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        Url::parse(&format!("http://{addr}/api/models/org/repo")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_metadata_before_buffering_it() {
+        let url = spawn_oversized_server().await;
+        let mut config = Config::default();
+        config.network.timeout_secs = 1;
+        let client = HubClient::new(&config).unwrap();
+        let error = client
+            .get_json_limited::<serde_json::Value>(url, &RequestOptions::default(), 64)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("too large"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]

@@ -6,10 +6,21 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::error::{Error, Result};
-use crate::path::archive_stem;
+use crate::path::{archive_stem, sanitize_file_name};
 
 const MAX_ARCHIVE_ENTRIES: u64 = 100_000;
 const MAX_EXTRACTED_BYTES: u64 = 100 * 1024 * 1024 * 1024;
+const MIN_EXTRACTION_BUDGET: u64 = 256 * 1024 * 1024;
+const EXTRACTION_RATIO: u64 = 20;
+
+/// Free-space budget to reserve before extracting an archive. It allows up to
+/// 20x expansion, with a 256 MiB floor for tiny archives and the absolute
+/// extraction cap as the ceiling.
+pub(crate) fn extraction_space_budget(archive_size: u64) -> u64 {
+    archive_size
+        .saturating_mul(EXTRACTION_RATIO)
+        .clamp(MIN_EXTRACTION_BUDGET, MAX_EXTRACTED_BYTES)
+}
 
 /// Archive formats recognized by [`detect_archive`] and handled by
 /// [`extract_archive`].
@@ -600,13 +611,13 @@ fn extract_tar(
             .path()
             .map_err(|error| Error::Extraction(format!("tar path: {error}")))?
             .into_owned();
-        if !path_is_safe(&path) {
+        let Some(relative) = safe_tar_path(&path) else {
             return Err(Error::Extraction(format!(
                 "unsafe tar entry path: {}",
                 path.display()
             )));
-        }
-        let output = target.join(&path);
+        };
+        let output = target.join(&relative);
         if entry_type.is_dir() {
             std::fs::create_dir_all(&output)?;
             continue;
@@ -643,6 +654,24 @@ fn ensure_extracted_bytes(bytes: u64) -> Result<()> {
     Ok(())
 }
 
+fn safe_tar_path(path: &Path) -> Option<PathBuf> {
+    let mut output = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(value) => {
+                let safe = sanitize_file_name(&value.to_string_lossy());
+                if safe.is_empty() || safe == "." || safe == ".." {
+                    return None;
+                }
+                output.push(safe);
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    (!output.as_os_str().is_empty()).then_some(output)
+}
+
 fn path_is_safe(path: &Path) -> bool {
     path.components()
         .all(|component| matches!(component, Component::Normal(_) | Component::CurDir))
@@ -676,6 +705,35 @@ mod tests {
         assert!(ensure_archive_entries(MAX_ARCHIVE_ENTRIES + 1).is_err());
         assert!(ensure_extracted_bytes(MAX_EXTRACTED_BYTES).is_ok());
         assert!(ensure_extracted_bytes(MAX_EXTRACTED_BYTES + 1).is_err());
+    }
+
+    #[test]
+    fn extraction_space_budget_scales_with_archive_size() {
+        assert_eq!(extraction_space_budget(0), 256 * 1024 * 1024);
+        assert_eq!(extraction_space_budget(10 * 1024 * 1024), 256 * 1024 * 1024);
+        assert_eq!(
+            extraction_space_budget(100 * 1024 * 1024),
+            2000 * 1024 * 1024
+        );
+        assert_eq!(extraction_space_budget(u64::MAX), MAX_EXTRACTED_BYTES);
+    }
+
+    #[test]
+    fn sanitizes_tar_names_for_windows() {
+        assert_eq!(
+            safe_tar_path(Path::new("dir/CON")).unwrap(),
+            PathBuf::from("dir/_CON")
+        );
+        assert_eq!(
+            safe_tar_path(Path::new("file.txt:ads")).unwrap(),
+            PathBuf::from("file.txt_ads")
+        );
+        assert_eq!(
+            safe_tar_path(Path::new("foo./bar")).unwrap(),
+            PathBuf::from("foo/bar")
+        );
+        assert!(safe_tar_path(Path::new("../escape")).is_none());
+        assert!(safe_tar_path(Path::new("/absolute")).is_none());
     }
 
     #[test]

@@ -216,7 +216,9 @@ impl HubBackend {
         let destination = request
             .destination
             .join(relative.replace('/', std::path::MAIN_SEPARATOR_STR));
-        let action = cache::prepare_destination(&destination, Some(size), &request.options).await?;
+        let action =
+            cache::prepare_destination(&destination, Some(size), Some(&checksum), &request.options)
+                .await?;
         let final_path = match action {
             cache::DestinationAction::Reuse => return Ok(None),
             cache::DestinationAction::Create(path) => path,
@@ -287,7 +289,14 @@ impl HubBackend {
         let destination = request
             .destination
             .join(relative.replace('/', std::path::MAIN_SEPARATOR_STR));
-        let action = cache::prepare_destination(&destination, file.size, &request.options).await?;
+        let expected_checksum = file.checksum.as_ref().or(request.options.checksum.as_ref());
+        let action = cache::prepare_destination(
+            &destination,
+            file.size,
+            expected_checksum,
+            &request.options,
+        )
+        .await?;
         let final_path = match action {
             cache::DestinationAction::Reuse => {
                 let size = tokio::fs::metadata(&destination).await?.len();
@@ -512,9 +521,13 @@ impl HubBackend {
         if tokio::fs::try_exists(&blob_path).await? {
             match cache::validate_cached(&blob_path, expected_size, checksum.as_ref()).await {
                 Ok(true) => {
-                    let action =
-                        cache::prepare_destination(&destination, expected_size, &request.options)
-                            .await?;
+                    let action = cache::prepare_destination(
+                        &destination,
+                        expected_size,
+                        checksum.as_ref(),
+                        &request.options,
+                    )
+                    .await?;
                     let final_path = match action {
                         cache::DestinationAction::Reuse => destination.clone(),
                         cache::DestinationAction::Create(path) => {

@@ -61,7 +61,7 @@ pub async fn command_doctor(config: &Config, config_path: &Path, json: bool) -> 
     checks.push(check_directory("download_dir", &config.download.dir).await);
     let cache_dir = config.content_cache_dir()?;
     checks.push(check_directory("content_cache", &cache_dir).await);
-    checks.push(match fs2::available_space(&config.download.dir) {
+    checks.push(match fs4::available_space(&config.download.dir) {
         Ok(available) => Check::new(
             "disk_space",
             CheckStatus::Ok,

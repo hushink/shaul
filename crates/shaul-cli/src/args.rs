@@ -17,7 +17,7 @@ use crate::support::{
     disable_help_subcommand = true
 )]
 pub struct Cli {
-    /// Path to config.toml (overrides SHAUL_CONFIG and the platform default)
+    /// Path to config.toml (overrides SHAUL_CONFIG and the ~/.shaul default)
     #[arg(long, global = true, value_name = "PATH")]
     pub config: Option<PathBuf>,
 
@@ -52,6 +52,26 @@ pub struct Cli {
     /// Per-host bandwidth limit (for example 10MiB, 500K)
     #[arg(long = "per-host-limit", global = true, value_name = "RATE")]
     pub per_host_limit: Option<String>,
+
+    /// Retry attempts for failed transfers
+    #[arg(long, global = true, value_name = "N")]
+    pub retries: Option<u32>,
+
+    /// Total request timeout in seconds
+    #[arg(long, global = true, value_name = "SECS")]
+    pub timeout: Option<u64>,
+
+    /// Connection timeout in seconds
+    #[arg(long = "connect-timeout", global = true, value_name = "SECS")]
+    pub connect_timeout: Option<u64>,
+
+    /// User-Agent header sent with every request
+    #[arg(long = "user-agent", global = true, value_name = "VALUE")]
+    pub user_agent: Option<String>,
+
+    /// Additional root CA certificates in PEM format
+    #[arg(long = "cacert", global = true, value_name = "PATH")]
+    pub cacert: Option<PathBuf>,
 
     #[command(subcommand)]
     pub command: Commands,

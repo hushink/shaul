@@ -70,14 +70,14 @@ Prebuilt archives and installers are attached to the
 
 ```toml
 [dependencies]
-shaul = "1.2"
+shaul = "1.4"
 ```
 
 Optional protocol support:
 
 ```toml
 [dependencies]
-shaul = { version = "1.2", features = ["bt", "dash", "ftp", "hls", "xet"] }
+shaul = { version = "1.4", features = ["bt", "dash", "ftp", "hls", "xet"] }
 ```
 
 `shaul` has an empty default feature set; every protocol feature is opt-in.
@@ -315,10 +315,12 @@ CLI flags > config file > environment variables > defaults
 ```
 
 `shaul config path` prints the resolved config path. `--config PATH` or
-`SHAUL_CONFIG` overrides it. `shaul config init|show|get|set|edit` manage the
-file. Unknown keys are rejected, and the file is written atomically; on Unix
-it is created with mode 0600. `config set` edits the file in place and
-preserves comments and key order.
+`SHAUL_CONFIG` overrides it. The default is `~/.shaul/config.toml`; task state
+defaults to `~/.shaul/tasks` and caches to `~/.shaul/cache`.
+`shaul config init|show|get|set|edit` manage the file. Unknown keys are
+rejected, and the file is written atomically; on Unix it is created with mode
+0600. `config set` edits the file in place and preserves comments and key
+order.
 
 ```toml
 [download]
@@ -344,10 +346,11 @@ delete_archive = false
 timeout_secs = 60
 connect_timeout_secs = 15
 retries = 5            # HTTP transfers
-user_agent = "shaul/1.2.1"
+user_agent = "shaul/1.4.0"
 allow_cross_origin_auth = false
 # proxy = "http://127.0.0.1:8080"
 # no_proxy = "localhost,127.0.0.1"
+# ca_certificate = "/etc/ssl/certs/corporate-ca.pem"
 
 [hub]
 use_cache = false
@@ -378,7 +381,8 @@ Common environment variables include `SHAUL_CONFIG`, `SHAUL_DIR`,
 `SHAUL_STATE_DIR`, `SHAUL_CONNECTIONS`, `SHAUL_RATE_LIMIT`,
 `SHAUL_PER_HOST_RATE_LIMIT`, `SHAUL_FILE_JOBS`, `SHAUL_CONTENT_CACHE`,
 `SHAUL_CONTENT_CACHE_DIR`, `SHAUL_DISK_SPACE_CHECK`, `SHAUL_PROXY`,
-`SHAUL_NO_PROXY`, `HF_TOKEN` and `MODELSCOPE_API_TOKEN`. See the CLI's
+`SHAUL_NO_PROXY`, `SHAUL_CA_CERTIFICATE`, `HF_TOKEN` and `MODELSCOPE_API_TOKEN`.
+See the CLI's
 `config` commands for the full set.
 
 Provider tokens are resolved at run time and are not written to task

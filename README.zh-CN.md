@@ -65,14 +65,14 @@ $ cargo install shaul-cli
 
 ```toml
 [dependencies]
-shaul = "1.2"
+shaul = "1.4"
 ```
 
 按需启用协议支持：
 
 ```toml
 [dependencies]
-shaul = { version = "1.2", features = ["bt", "dash", "ftp", "hls", "xet"] }
+shaul = { version = "1.4", features = ["bt", "dash", "ftp", "hls", "xet"] }
 ```
 
 `shaul` 默认不启用任何可选协议；所有协议 feature 都需显式开启。
@@ -292,10 +292,11 @@ size 的文件可以从内容寻址缓存复用。命中会再次校验；只有
 CLI 参数 > 配置文件 > 环境变量 > 默认值
 ```
 
-`shaul config path` 打印实际路径；`--config PATH` 或 `SHAUL_CONFIG` 可覆盖；
-`shaul config init|show|get|set|edit` 管理配置。未知键会被拒绝；配置文件以
-原子方式写入，在 Unix 上权限为 0600。`config set` 会原地修改文件，保留注释和
-键顺序。
+`shaul config path` 打印实际路径；`--config PATH` 或 `SHAUL_CONFIG` 可覆盖。
+默认路径为 `~/.shaul/config.toml`，任务状态默认保存在 `~/.shaul/tasks`，
+缓存默认位于 `~/.shaul/cache`。`shaul config init|show|get|set|edit` 管理配置。
+未知键会被拒绝；配置文件以原子方式写入，在 Unix 上权限为 0600。
+`config set` 会原地修改文件，保留注释和键顺序。
 
 ```toml
 [download]
@@ -321,10 +322,11 @@ delete_archive = false
 timeout_secs = 60
 connect_timeout_secs = 15
 retries = 5            # HTTP 传输
-user_agent = "shaul/1.2.1"
+user_agent = "shaul/1.4.0"
 allow_cross_origin_auth = false
 # proxy = "http://127.0.0.1:8080"
 # no_proxy = "localhost,127.0.0.1"
+# ca_certificate = "/etc/ssl/certs/corporate-ca.pem"
 
 [hub]
 use_cache = false
@@ -353,7 +355,8 @@ persistence = true
 常用环境变量包括 `SHAUL_CONFIG`、`SHAUL_DIR`、`SHAUL_STATE_DIR`、
 `SHAUL_CONNECTIONS`、`SHAUL_RATE_LIMIT`、`SHAUL_PER_HOST_RATE_LIMIT`、
 `SHAUL_FILE_JOBS`、`SHAUL_CONTENT_CACHE`、`SHAUL_CONTENT_CACHE_DIR`、
-`SHAUL_DISK_SPACE_CHECK`、`SHAUL_PROXY`、`SHAUL_NO_PROXY`、`HF_TOKEN` 与
+`SHAUL_DISK_SPACE_CHECK`、`SHAUL_PROXY`、`SHAUL_NO_PROXY`、
+`SHAUL_CA_CERTIFICATE`、`HF_TOKEN` 与
 `MODELSCOPE_API_TOKEN`。完整配置项可通过 `shaul config` 命令查看。
 
 provider token 在运行时解析，不会写入任务 sidecar。Unix 上 sidecar 以 0600

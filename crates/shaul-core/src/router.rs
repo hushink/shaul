@@ -4,7 +4,7 @@ use crate::backend::DownloadBackend;
 use crate::error::{Error, Result};
 use crate::link::Link;
 use crate::parser::{LinkParser, ParseOptions, ParserRegistry};
-use crate::resource::Resource;
+use crate::resource::{Resource, ResourceKind};
 
 /// A parsed resource together with the parser and backend selected for it.
 #[derive(Clone)]
@@ -46,27 +46,23 @@ impl Router {
     /// to a later parser after a Hub metadata error would silently download
     /// an HTML page as if it were a file, so parse errors are propagated.
     pub async fn resolve(&self, link: &Link, options: &ParseOptions) -> Result<RoutedResource> {
-        for parser in self.parsers.iter() {
-            if !parser.supports(link) {
-                continue;
-            }
-            let resource = parser.parse(link, options).await?;
-            let backend = self.backend_for(&resource)?;
-            if (options.request.method.is_some() || options.request.body.is_some())
-                && backend.name() != "http"
-            {
-                return Err(Error::Config(format!(
-                    "HTTP method/body require a direct HTTP(S) link (selected backend: {})",
-                    backend.name()
-                )));
-            }
-            return Ok(RoutedResource {
-                resource,
-                backend,
-                parser: parser.name(),
-            });
+        let Some((parser, resource)) = self.parsers.parse_claimed(link, options).await? else {
+            return Err(Error::NoParser(link.to_string()));
+        };
+        let backend = self.backend_for(&resource)?;
+        if (options.request.method.is_some() || options.request.body.is_some())
+            && !matches!(resource.kind, ResourceKind::Http)
+        {
+            return Err(Error::Config(format!(
+                "HTTP method/body require a direct HTTP(S) link (selected backend: {})",
+                backend.name()
+            )));
         }
-        Err(Error::NoParser(link.to_string()))
+        Ok(RoutedResource {
+            resource,
+            backend,
+            parser,
+        })
     }
 
     /// Returns the first registered backend that supports `resource`, or
@@ -90,4 +86,107 @@ pub fn parser_arc(parser: impl LinkParser + 'static) -> Arc<dyn LinkParser> {
 /// [`Router::new`].
 pub fn backend_arc(backend: impl DownloadBackend + 'static) -> Arc<dyn DownloadBackend> {
     Arc::new(backend)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::{BackendCapabilities, DownloadBackend, DownloadOutcome, DownloadRequest};
+    use crate::header::RequestOptions;
+    use crate::resource::{Resource, ResourceKind};
+    use async_trait::async_trait;
+
+    struct AnyBackend;
+
+    #[async_trait]
+    impl DownloadBackend for AnyBackend {
+        fn name(&self) -> &'static str {
+            "custom"
+        }
+
+        fn capabilities(&self) -> BackendCapabilities {
+            BackendCapabilities::default()
+        }
+
+        fn supports(&self, _resource: &Resource) -> bool {
+            true
+        }
+
+        async fn download(&self, _request: DownloadRequest) -> Result<DownloadOutcome> {
+            unreachable!("router tests never download")
+        }
+    }
+
+    struct KindParser {
+        kind: ResourceKind,
+    }
+
+    #[async_trait]
+    impl LinkParser for KindParser {
+        fn name(&self) -> &'static str {
+            "kind"
+        }
+
+        fn supports(&self, _link: &Link) -> bool {
+            true
+        }
+
+        async fn parse(&self, link: &Link, options: &ParseOptions) -> Result<Resource> {
+            let mut resource = Resource::http_file(
+                url::Url::parse(link.as_str()).unwrap(),
+                options.request.clone(),
+                None,
+            )?;
+            resource.kind = self.kind.clone();
+            Ok(resource)
+        }
+    }
+
+    fn router(kind: ResourceKind) -> Router {
+        Router::new(
+            ParserRegistry::new().with(Arc::new(KindParser { kind })),
+            vec![Arc::new(AnyBackend)],
+        )
+    }
+
+    #[tokio::test]
+    async fn method_body_follows_resource_kind_not_backend_name() {
+        let router = router(ResourceKind::Http);
+        let options = ParseOptions {
+            request: RequestOptions {
+                method: Some("POST".to_string()),
+                ..RequestOptions::default()
+            },
+            ..ParseOptions::default()
+        };
+        router
+            .resolve(&Link::new("https://example.com/file").unwrap(), &options)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn method_body_is_rejected_for_non_http_resources() {
+        let router = router(ResourceKind::Custom {
+            protocol: "demo".to_string(),
+        });
+        let options = ParseOptions {
+            request: RequestOptions {
+                method: Some("POST".to_string()),
+                ..RequestOptions::default()
+            },
+            ..ParseOptions::default()
+        };
+        let error = match router
+            .resolve(&Link::new("https://example.com/file").unwrap(), &options)
+            .await
+        {
+            Ok(_) => panic!("expected method/body rejection"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("require a direct HTTP"),
+            "unexpected error: {error}"
+        );
+    }
 }

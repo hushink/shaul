@@ -1,7 +1,6 @@
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
-use fs2::FileExt;
 use shaul::{Auth, Checksum, DownloadEngine, Error, Header, Link, Result, TaskId, TaskState};
 use uuid::Uuid;
 
@@ -175,9 +174,13 @@ pub fn acquire_run_lock(state_dir: &Path) -> Result<std::fs::File> {
         .write(true)
         .truncate(false)
         .open(state_dir.join("run.lock"))?;
-    file.try_lock_exclusive()
-        .map_err(|_| Error::Other("another `shaul run` worker is already active".to_string()))?;
-    Ok(file)
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(Error::Other(
+            "another `shaul run` worker is already active".to_string(),
+        )),
+        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+    }
 }
 
 /// UUIDv7 values created in the same millisecond share their timestamp
@@ -253,7 +256,50 @@ pub fn redact_message(message: &str) -> String {
         }
         rest = &tail[end..];
     }
+    redact_message_tokens(&output)
+}
+
+fn redact_message_tokens(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let lower = rest.to_ascii_lowercase();
+        let token_start = if lower.starts_with("bearer ") {
+            7
+        } else if lower.starts_with("basic ") {
+            6
+        } else {
+            0
+        };
+        if token_start > 0 {
+            output.push_str(&rest[..token_start]);
+            let tail = &rest[token_start..];
+            let end = tail.find(is_message_delimiter).unwrap_or(tail.len());
+            output.push_str("<redacted>");
+            rest = &tail[end..];
+            continue;
+        }
+        if lower.starts_with("hf_") || lower.starts_with("ms_") {
+            let tail = &rest[3..];
+            let end = tail
+                .find(|character: char| {
+                    !(character.is_ascii_alphanumeric() || character == '_' || character == '-')
+                })
+                .unwrap_or(tail.len());
+            output.push_str(&rest[..3]);
+            output.push_str("<redacted>");
+            rest = &tail[end..];
+            continue;
+        }
+        let character = rest.chars().next().unwrap();
+        output.push(character);
+        rest = &rest[character.len_utf8()..];
+    }
     output
+}
+
+fn is_message_delimiter(character: char) -> bool {
+    character.is_whitespace() || matches!(character, '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '>')
 }
 
 /// Signed URLs commonly carry tokens in the query string. Keep magnet links
@@ -364,6 +410,18 @@ mod tests {
         assert!(redacted.contains("https://example.com/file"), "{redacted}");
         assert!(redacted.contains("redacted"), "{redacted}");
         assert_eq!(redact_message("plain text"), "plain text");
+    }
+
+    #[test]
+    fn redacts_bearer_and_provider_tokens_in_messages() {
+        let message = "request failed: Authorization: Bearer hf_secret_token (hf_abc123, ms_def456); Basic dXNlcjpwYXNz";
+        let redacted = redact_message(message);
+        assert!(!redacted.contains("hf_secret_token"), "{redacted}");
+        assert!(!redacted.contains("hf_abc123"), "{redacted}");
+        assert!(!redacted.contains("ms_def456"), "{redacted}");
+        assert!(!redacted.contains("dXNlcjpwYXNz"), "{redacted}");
+        assert!(redacted.contains("Bearer <redacted>"), "{redacted}");
+        assert!(redacted.contains("Basic <redacted>"), "{redacted}");
     }
 
     #[test]

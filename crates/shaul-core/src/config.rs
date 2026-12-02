@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
-use directories::{BaseDirs, ProjectDirs};
+use directories::BaseDirs;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
@@ -25,7 +25,7 @@ pub struct Config {
     pub hub: HubConfig,
     /// BitTorrent backend settings.
     pub bt: BtConfig,
-    /// Directory for task sidecars; defaults to the platform data directory.
+    /// Directory for task sidecars; defaults to `~/.shaul/tasks`.
     pub state_dir: Option<PathBuf>,
     /// Default headers applied to every request; values may use `${env:NAME}`
     /// placeholders.
@@ -100,6 +100,8 @@ pub struct NetworkConfig {
     pub proxy: Option<String>,
     /// Comma-separated hosts that bypass the configured proxy.
     pub no_proxy: Option<String>,
+    /// Path to a PEM bundle of additional root certificates.
+    pub ca_certificate: Option<PathBuf>,
 }
 
 /// How HTTP clients should resolve proxy settings.
@@ -199,6 +201,7 @@ impl Default for NetworkConfig {
             allow_cross_origin_auth: false,
             proxy: None,
             no_proxy: None,
+            ca_certificate: None,
         }
     }
 }
@@ -278,20 +281,17 @@ pub struct ResolvedOptions {
 }
 
 impl Config {
-    /// Platform default config file path (`config.toml` in the user config
-    /// directory).
+    /// Default config file path (`~/.shaul/config.toml`).
     pub fn default_config_path() -> Result<PathBuf> {
-        let dirs = project_dirs()?;
-        Ok(dirs.config_dir().join("config.toml"))
+        Ok(shaul_home()?.join("config.toml"))
     }
 
-    /// Platform default directory for task sidecars.
+    /// Default directory for task sidecars (`~/.shaul/tasks`).
     pub fn default_state_dir() -> Result<PathBuf> {
-        let dirs = project_dirs()?;
-        Ok(dirs.data_dir().join("tasks"))
+        Ok(shaul_home()?.join("tasks"))
     }
 
-    /// Configured state directory, or the platform default.
+    /// Configured state directory, or `~/.shaul/tasks`.
     pub fn state_dir(&self) -> Result<PathBuf> {
         match &self.state_dir {
             Some(dir) => Ok(dir.clone()),
@@ -314,24 +314,24 @@ impl Config {
             .join("hub"))
     }
 
-    /// Resolved ModelScope cache root: configured override or the platform
-    /// cache directory.
+    /// Resolved ModelScope cache root: configured override or
+    /// `~/.shaul/cache/modelscope`.
     pub fn modelscope_cache_dir(&self) -> Result<PathBuf> {
         if let Some(dir) = &self.hub.modelscope_cache {
             return Ok(dir.clone());
         }
-        Ok(project_dirs()?.cache_dir().join("modelscope"))
+        Ok(shaul_home()?.join("cache").join("modelscope"))
     }
 
-    /// Resolved content-addressed cache root: configured override or the
-    /// platform cache directory under `shaul/content`.
+    /// Resolved content-addressed cache root: configured override or
+    /// `~/.shaul/cache/content`.
     pub fn content_cache_dir(&self) -> Result<PathBuf> {
         if let Some(dir) = &self.download.content_cache_dir
             && !dir.as_os_str().is_empty()
         {
             return Ok(dir.clone());
         }
-        Ok(project_dirs()?.cache_dir().join("content"))
+        Ok(shaul_home()?.join("cache").join("content"))
     }
 
     /// Resolve the proxy mode from `network.proxy`. An empty configured value
@@ -362,7 +362,7 @@ impl Config {
     }
 
     /// Resolve the config path from an explicit argument, `SHAUL_CONFIG`, or
-    /// the platform default.
+    /// `~/.shaul/config.toml`.
     pub fn resolve_path(explicit: Option<&Path>) -> Result<PathBuf> {
         if let Some(path) = explicit {
             return Ok(path.to_path_buf());
@@ -546,6 +546,9 @@ impl Config {
         {
             self.network.no_proxy = Some(value);
         }
+        if let Some(value) = env("SHAUL_CA_CERTIFICATE") {
+            self.network.ca_certificate = non_empty_path(PathBuf::from(value));
+        }
 
         if let Some(value) = env("HF_HOME") {
             self.hub.hf_cache = Some(PathBuf::from(value).join("hub"));
@@ -702,6 +705,12 @@ impl Config {
             "network.allow_cross_origin_auth" => self.network.allow_cross_origin_auth.to_string(),
             "network.proxy" => self.network.proxy.clone().unwrap_or_default(),
             "network.no_proxy" => self.network.no_proxy.clone().unwrap_or_default(),
+            "network.ca_certificate" => self
+                .network
+                .ca_certificate
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default(),
             "hub.use_cache" => self.hub.use_cache.to_string(),
             "hub.hf_cache" => self.hf_cache_dir()?.display().to_string(),
             "hub.modelscope_cache" => self.modelscope_cache_dir()?.display().to_string(),
@@ -787,6 +796,13 @@ impl Config {
                 self.network.allow_cross_origin_auth = parse_value(value)?
             }
             "network.proxy" => self.network.proxy = Some(value.to_string()),
+            "network.ca_certificate" => {
+                self.network.ca_certificate = if value.trim().is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(value))
+                }
+            }
             "network.no_proxy" => {
                 self.network.no_proxy = if value.trim().is_empty() {
                     None
@@ -864,9 +880,10 @@ impl Config {
     }
 }
 
-fn project_dirs() -> Result<ProjectDirs> {
-    ProjectDirs::from("", "", "shaul")
-        .ok_or_else(|| Error::Config("cannot determine platform config directory".to_string()))
+fn shaul_home() -> Result<PathBuf> {
+    let base = BaseDirs::new()
+        .ok_or_else(|| Error::Config("cannot determine home directory".to_string()))?;
+    Ok(base.home_dir().join(".shaul"))
 }
 
 fn env(name: &str) -> Option<String> {
@@ -1027,6 +1044,8 @@ struct PartialNetwork {
     proxy: Option<String>,
     #[serde(default)]
     no_proxy: Option<String>,
+    #[serde(default)]
+    ca_certificate: Option<PathBuf>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1138,6 +1157,9 @@ impl PartialConfig {
             if let Some(value) = network.no_proxy {
                 config.network.no_proxy = (!value.trim().is_empty()).then_some(value);
             }
+            if let Some(value) = network.ca_certificate {
+                config.network.ca_certificate = non_empty_path(value);
+            }
         }
         if let Some(hub) = self.hub {
             if let Some(value) = hub.use_cache {
@@ -1204,6 +1226,39 @@ mod tests {
         let partial: PartialConfig = toml::from_str("[download]\nconnections = 11\n").unwrap();
         partial.apply(&mut config).unwrap();
         assert_eq!(config.download.connections, 11);
+    }
+
+    #[test]
+    fn default_paths_use_home_dot_shaul() {
+        let home = BaseDirs::new().unwrap().home_dir().to_path_buf();
+        let root = home.join(".shaul");
+        assert_eq!(
+            Config::default_config_path().unwrap(),
+            root.join("config.toml")
+        );
+        assert_eq!(Config::default_state_dir().unwrap(), root.join("tasks"));
+        assert_eq!(
+            Config::default().content_cache_dir().unwrap(),
+            root.join("cache").join("content")
+        );
+        assert_eq!(
+            Config::default().modelscope_cache_dir().unwrap(),
+            root.join("cache").join("modelscope")
+        );
+    }
+
+    #[test]
+    fn sets_and_gets_a_ca_certificate() {
+        let mut config = Config::default();
+        config
+            .set_value("network.ca_certificate", "/tmp/ca.pem")
+            .unwrap();
+        assert_eq!(
+            config.get_value("network.ca_certificate").unwrap(),
+            Path::new("/tmp/ca.pem").display().to_string()
+        );
+        config.set_value("network.ca_certificate", "").unwrap();
+        assert_eq!(config.get_value("network.ca_certificate").unwrap(), "");
     }
 
     #[test]

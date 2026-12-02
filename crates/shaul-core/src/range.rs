@@ -107,7 +107,7 @@ pub fn split_range(range: ByteRange, chunk_size: u64) -> Vec<ByteRange> {
     let mut chunks = Vec::new();
     let mut start = range.start;
     while start < range.end {
-        let end = (start + chunk_size).min(range.end);
+        let end = start.saturating_add(chunk_size).min(range.end);
         if let Ok(chunk) = ByteRange::new(start, end) {
             chunks.push(chunk);
         }
@@ -119,6 +119,12 @@ pub fn split_range(range: ByteRange, chunk_size: u64) -> Vec<ByteRange> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_range_does_not_overflow_near_u64_max() {
+        let range = ByteRange::new(u64::MAX - 1, u64::MAX).unwrap();
+        assert_eq!(split_range(range, u64::MAX), vec![range]);
+    }
 
     #[test]
     fn merges_adjacent_and_overlapping() {
@@ -167,5 +173,28 @@ mod tests {
                 ByteRange::new(8, 10).unwrap()
             ]
         );
+    }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn split_ranges_cover_the_input_exactly(
+            start in 0u64..u64::MAX,
+            len in 1u64..1_000_000,
+            chunk in 1u64..100_000,
+        ) {
+            let end = start.saturating_add(len).max(start + 1);
+            let range = ByteRange::new(start, end).unwrap();
+            let chunks = split_range(range, chunk);
+            prop_assert!(!chunks.is_empty());
+            prop_assert_eq!(chunks.first().unwrap().start, start);
+            prop_assert_eq!(chunks.last().unwrap().end, end);
+            for pair in chunks.windows(2) {
+                prop_assert_eq!(pair[0].end, pair[1].start);
+            }
+            let total: u64 = chunks.iter().map(|chunk| chunk.end - chunk.start).sum();
+            prop_assert_eq!(total, end - start);
+        }
     }
 }

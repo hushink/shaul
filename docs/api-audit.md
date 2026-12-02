@@ -63,7 +63,7 @@ semver 保护，但额外约定：
 
 - 所有 `pub(crate)`/私有模块与函数（包括已私有的 `shaul-core::util`、
   `shaul-hub::cache`、`shaul-http::filename`）。
-- sidecar JSON 的字段顺序、临时文件命名（`.shaul.part`、`.json.tmp`、
+- sidecar JSON 的字段顺序、临时文件命名（`.shaul.part`、`.json.*.tmp`、
   `.store.lock`）。
 - `librqbit` 的会话、DHT、tracker 内部行为。
 - Hub provider API 的返回字段细节；只承诺 shaul 自身的解析结果。
@@ -71,6 +71,8 @@ semver 保护，但额外约定：
 sidecar 的**语义**仍受保护：`TASK_SCHEMA_VERSION = 1`、`TaskResume.version = 1`
 在 1.x 内保持可读；新增字段必须带 `#[serde(default)]`，未知字段按 serde
 默认策略忽略。删除或重命名字段需要提供迁移逻辑，不能静默丢任务。
+`SidecarStore` 把 resume 清单存放在独立的 `<task-id>.resume.json`，任务 JSON
+不再内联 `resume`；旧的内联清单在下次保存时迁移，两者都保持 schema version 1。
 
 ## 3. 已应用的兼容性加固
 

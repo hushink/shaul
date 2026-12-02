@@ -1,10 +1,10 @@
 use std::time::Duration;
 
-use base64::Engine;
-use reqwest::header::{AUTHORIZATION, COOKIE, HeaderMap, HeaderName, HeaderValue, LOCATION};
+use reqwest::header::{AUTHORIZATION, COOKIE, LOCATION};
 use reqwest::redirect::Policy;
 use reqwest::{Client, StatusCode};
-use shaul_core::{Auth, Config, Error, ProxySetting, RequestOptions, Result, expand_env};
+use shaul_core::{Config, Error, ProxySetting, RequestOptions, Result};
+use shaul_http::client::{build_headers, proxy_from_config, same_origin};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -40,6 +40,7 @@ impl HlsClient {
         } else if matches!(config.proxy_setting(), ProxySetting::Disabled) {
             builder = builder.no_proxy();
         }
+        builder = shaul_http::configure_tls(builder, config)?;
         let client = builder
             .build()
             .map_err(|error| Error::Backend(format!("failed to build HLS client: {error}")))?;
@@ -192,29 +193,8 @@ impl HlsClient {
                     "HLS response is too large: {length} bytes"
                 ))));
             }
-            let bytes = tokio::select! {
-                _ = cancel.cancelled() => return Err(FetchError::Fatal(Error::Cancelled)),
-                result = tokio::time::timeout(self.timeout, response.bytes()) => match result {
-                    Ok(bytes) => bytes.map_err(|error| {
-                        FetchError::Retryable(Error::Backend(format!(
-                            "could not read HLS response: {}",
-                            error.without_url()
-                        )))
-                    })?,
-                    Err(_) => {
-                        return Err(FetchError::Retryable(Error::Backend(
-                            "HLS request timed out while reading the response".to_string(),
-                        )));
-                    }
-                },
-            };
-            if bytes.len() > max_bytes {
-                return Err(FetchError::Fatal(Error::Backend(format!(
-                    "HLS response is too large: {} bytes",
-                    bytes.len()
-                ))));
-            }
-            return Ok((bytes.to_vec(), current));
+            let bytes = read_limited_body(response, max_bytes, self.timeout, cancel, "HLS").await?;
+            return Ok((bytes, current));
         }
         Err(FetchError::Fatal(Error::Backend(
             "too many HLS redirects".to_string(),
@@ -222,85 +202,54 @@ impl HlsClient {
     }
 }
 
-fn build_headers(request: &RequestOptions) -> Result<HeaderMap> {
-    let mut headers = HeaderMap::new();
-    for header in &request.headers {
-        if !is_reserved(&header.name) {
-            insert_header(&mut headers, &header.name, &expand_env(&header.value)?)?;
+async fn read_limited_body(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    label: &str,
+) -> std::result::Result<Vec<u8>, FetchError> {
+    let mut body = Vec::new();
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(FetchError::Retryable(Error::Backend(format!(
+                "{label} request timed out while reading the response"
+            ))));
         }
-    }
-    if !headers.contains_key(AUTHORIZATION) {
-        match &request.auth {
-            Some(Auth::Bearer { token }) => {
-                insert_header(
-                    &mut headers,
-                    "authorization",
-                    &format!("Bearer {}", expand_env(token)?),
-                )?;
-            }
-            Some(Auth::Basic { username, password }) => {
-                let encoded = base64::engine::general_purpose::STANDARD.encode(format!(
-                    "{}:{}",
-                    expand_env(username)?,
-                    expand_env(password)?
-                ));
-                insert_header(&mut headers, "authorization", &format!("Basic {encoded}"))?;
-            }
-            Some(Auth::Header(header)) => {
-                insert_header(&mut headers, &header.name, &expand_env(&header.value)?)?;
-            }
-            None => {}
+        let chunk = tokio::select! {
+            _ = cancel.cancelled() => return Err(FetchError::Fatal(Error::Cancelled)),
+            result = tokio::time::timeout(remaining, response.chunk()) => match result {
+                Ok(Ok(Some(chunk))) => chunk,
+                Ok(Ok(None)) => break,
+                Ok(Err(error)) => {
+                    return Err(FetchError::Retryable(Error::Backend(format!(
+                        "could not read {label} response: {}",
+                        error.without_url()
+                    ))));
+                }
+                Err(_) => {
+                    return Err(FetchError::Retryable(Error::Backend(format!(
+                        "{label} request timed out while reading the response"
+                    ))));
+                }
+            },
+        };
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(FetchError::Fatal(Error::Backend(format!(
+                "{label} response is too large: more than {max_bytes} bytes"
+            ))));
         }
+        body.extend_from_slice(&chunk);
     }
-    Ok(headers)
-}
-
-fn insert_header(headers: &mut HeaderMap, name: &str, value: &str) -> Result<()> {
-    let name = HeaderName::from_bytes(name.as_bytes())
-        .map_err(|_| Error::Config(format!("invalid header name: {name}")))?;
-    let value = HeaderValue::from_str(value)
-        .map_err(|_| Error::Config(format!("invalid value for header: {name}")))?;
-    headers.insert(name, value);
-    Ok(())
-}
-
-fn is_reserved(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "range"
-            | "if-range"
-            | "host"
-            | "content-length"
-            | "accept-encoding"
-            | "connection"
-            | "transfer-encoding"
-    )
-}
-
-pub(crate) fn same_origin(left: &Url, right: &Url) -> bool {
-    left.scheme() == right.scheme()
-        && left.host_str() == right.host_str()
-        && left.port_or_known_default() == right.port_or_known_default()
-}
-
-fn proxy_from_config(config: &Config) -> Result<Option<reqwest::Proxy>> {
-    let ProxySetting::Url(url) = config.proxy_setting() else {
-        return Ok(None);
-    };
-    let mut proxy = reqwest::Proxy::all(&url)
-        .map_err(|error| Error::Config(format!("invalid proxy URL: {error}")))?;
-    if let Some(value) = config.network.no_proxy.as_deref()
-        && let Some(no_proxy) = reqwest::NoProxy::from_string(value)
-    {
-        proxy = proxy.no_proxy(Some(no_proxy));
-    }
-    Ok(Some(proxy))
+    Ok(body)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shaul_core::Header;
+    use shaul_core::{Auth, Header};
 
     #[test]
     fn builds_bearer_and_basic_headers() {
@@ -337,5 +286,55 @@ mod tests {
         let other = Url::parse("https://cdn.example.com/b").unwrap();
         assert!(same_origin(&left, &right));
         assert!(!same_origin(&left, &other));
+    }
+
+    async fn spawn_oversized_server() -> Url {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buffer = [0u8; 4096];
+            let _ = socket.read(&mut buffer).await;
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n",
+                )
+                .await;
+            let chunk = vec![b'a'; 4096];
+            let header = format!("{:x}\r\n", chunk.len());
+            let _ = socket.write_all(header.as_bytes()).await;
+            let _ = socket.write_all(&chunk).await;
+            let _ = socket.write_all(b"\r\n").await;
+            // Keep the connection open so a buffering reader waits for EOF.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        Url::parse(&format!("http://{addr}/playlist.m3u8")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_metadata_before_buffering_it() {
+        let url = spawn_oversized_server().await;
+        let mut config = Config::default();
+        config.network.timeout_secs = 1;
+        config.network.retries = 0;
+        let client = HlsClient::new(&config).unwrap();
+        let error = client
+            .fetch_body(
+                &url,
+                &RequestOptions::default(),
+                &CancellationToken::new(),
+                64,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("too large"),
+            "unexpected error: {error}"
+        );
     }
 }

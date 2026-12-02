@@ -53,6 +53,11 @@ async fn run(cli: Cli) -> Result<()> {
         global_connections,
         per_host_active,
         per_host_limit,
+        retries,
+        timeout,
+        connect_timeout,
+        user_agent,
+        cacert,
         command,
     } = cli;
     let (mut config, config_path) = Config::load(config_arg.as_deref())?;
@@ -71,6 +76,21 @@ async fn run(cli: Cli) -> Result<()> {
     if let Some(limit) = per_host_limit {
         let rate = shaul::config::parse_bytes(&limit)?;
         config.download.per_host_rate_limit = (rate > 0).then_some(rate);
+    }
+    if let Some(retries) = retries {
+        config.network.retries = retries;
+    }
+    if let Some(timeout) = timeout {
+        config.network.timeout_secs = timeout.max(1);
+    }
+    if let Some(connect_timeout) = connect_timeout {
+        config.network.connect_timeout_secs = connect_timeout.max(1);
+    }
+    if let Some(user_agent) = user_agent {
+        config.network.user_agent = user_agent;
+    }
+    if let Some(cacert) = cacert {
+        config.network.ca_certificate = Some(cacert);
     }
 
     match command {
@@ -352,7 +372,7 @@ async fn command_status(config: &Config, args: IdArgs, json: bool) -> Result<()>
     for file in &task.files {
         println!(
             "  {:<40} {}/{}  {:?}",
-            file.path,
+            render::printable(&file.path),
             human_bytes(file.downloaded),
             file.size
                 .map(human_bytes)
@@ -484,7 +504,7 @@ async fn command_info(config: &Config, args: InfoArgs, json: bool) -> Result<()>
         println!("checksum: {checksum}");
     }
     for file in &resource.files {
-        println!("  {}", file.path);
+        println!("  {}", render::printable(&file.path));
         println!("    url: {}", file.url);
         if let Some(size) = file.size {
             println!("    size: {}", human_bytes(size));

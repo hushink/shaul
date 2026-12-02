@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use shaul_core::{ByteRange, Error, Result};
 use url::Url;
 
-const MAX_SEGMENTS: u64 = 1_000_000;
+const MAX_SEGMENTS: u64 = 100_000;
 
 /// A parsed DASH manifest.
 #[derive(Clone, Debug)]
@@ -413,6 +413,7 @@ impl DashManifest {
         let mut initialization: Option<SegmentRef> = None;
         let mut first: Option<SelectedRepresentation> = None;
         let mut selected_id: Option<String> = None;
+        let mut total_segments = 0u64;
         for (index, period) in self.periods.iter().enumerate() {
             let (set, representation) =
                 best_representation(period, &include, &exclude, selected_id.as_deref())?;
@@ -423,6 +424,12 @@ impl DashManifest {
                 representation,
                 self.period_total_duration(index),
             )?;
+            total_segments = total_segments.saturating_add(resolved.segments.len() as u64);
+            if total_segments > MAX_SEGMENTS {
+                return Err(Error::Backend(format!(
+                    "DASH manifest expands beyond {MAX_SEGMENTS} segments across Periods"
+                )));
+            }
             if let Some(first) = &first {
                 if first.extension != resolved.extension {
                     return Err(Error::Backend(
@@ -1857,6 +1864,26 @@ mod tests {
             selected.parts[0].initialization,
             selected.parts[1].initialization
         );
+    }
+
+    #[test]
+    fn rejects_multi_period_manifests_over_the_global_segment_budget() {
+        let text = r#"<MPD type="static">
+          <Period id="p1" start="PT0S" duration="PT60000S">
+            <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+              <SegmentTemplate media="p1-$Number$.m4s" initialization="init.mp4"
+                  timescale="1" duration="1" startNumber="1"/>
+            </Representation></AdaptationSet>
+          </Period>
+          <Period id="p2" start="PT60000S" duration="PT60000S">
+            <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+              <SegmentTemplate media="p2-$Number$.m4s" initialization="init.mp4"
+                  timescale="1" duration="1" startNumber="1"/>
+            </Representation></AdaptationSet>
+          </Period>
+        </MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        assert!(manifest.select(&[], &[]).is_err());
     }
 
     #[test]
