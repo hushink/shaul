@@ -205,6 +205,12 @@ impl DownloadEngine {
             _ => {}
         }
 
+        if !self.store.supports_run_locks() {
+            tracing::warn!(
+                task_id = %id,
+                "task store does not implement run locks; cross-process exclusion is disabled"
+            );
+        }
         // Hold this guard for the whole run. The OS releases the lock if the
         // process exits, so another worker can recover the task immediately.
         let Some(_run_lock) = self.store.try_acquire_run_lock(id).await? else {
@@ -643,6 +649,10 @@ impl DownloadEngine {
     /// worker's task is recovered immediately. The CLI calls this while
     /// holding the single-worker lock and periodically thereafter.
     pub async fn requeue_stale(&self) -> Result<Vec<TaskId>> {
+        if !self.store.supports_run_locks() {
+            tracing::warn!("task store does not implement run locks; skipping stale-task requeue");
+            return Ok(Vec::new());
+        }
         let mut requeued = Vec::new();
         for task in self.store.list().await? {
             if task.state != TaskState::Running {
@@ -1162,6 +1172,54 @@ mod tests {
             threshold + 1,
             "a large byte delta must bypass the time throttle"
         );
+    }
+
+    struct NoLockStore {
+        inner: SidecarStore,
+    }
+
+    #[async_trait]
+    impl TaskStore for NoLockStore {
+        async fn save(&self, task: &Task) -> Result<()> {
+            self.inner.save(task).await
+        }
+
+        async fn load(&self, id: TaskId) -> Result<Task> {
+            self.inner.load(id).await
+        }
+
+        async fn list(&self) -> Result<Vec<Task>> {
+            self.inner.list().await
+        }
+
+        async fn delete(&self, id: TaskId) -> Result<()> {
+            self.inner.delete(id).await
+        }
+
+        async fn update(&self, id: TaskId, update: crate::store::TaskUpdate) -> Result<Task> {
+            self.inner.update(id, update).await
+        }
+    }
+
+    #[tokio::test]
+    async fn requeue_stale_skips_stores_without_run_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(NoLockStore {
+            inner: SidecarStore::new(dir.path()).unwrap(),
+        });
+        let mut task = Task::new(
+            Link::new("https://example.com/file").unwrap(),
+            dir.path().to_path_buf(),
+            TaskOptions::default(),
+        );
+        task.state = TaskState::Running;
+        store.save(&task).await.unwrap();
+
+        let router = Router::new(ParserRegistry::new(), Vec::new());
+        let engine = DownloadEngine::new(Arc::new(router), store.clone(), Config::default());
+        let requeued = engine.requeue_stale().await.unwrap();
+        assert!(requeued.is_empty());
+        assert_eq!(store.load(task.id).await.unwrap().state, TaskState::Running);
     }
 
     struct SingleFileParser;

@@ -49,6 +49,13 @@ pub trait TaskStore: Send + Sync {
         Ok((task, true))
     }
 
+    /// Whether [`try_acquire_run_lock`](Self::try_acquire_run_lock) provides
+    /// real cross-process exclusion. Stores that return `false` must not have
+    /// stale `Running` tasks requeued based on the default no-op lock.
+    fn supports_run_locks(&self) -> bool {
+        false
+    }
+
     /// Attempts to acquire the exclusive cross-process run lock for `id`.
     ///
     /// Returns `Ok(None)` when another live process holds the lock. The
@@ -269,6 +276,10 @@ impl TaskStore for SidecarStore {
             .map_err(|error| Error::Other(format!("store task failed: {error}")))?
     }
 
+    fn supports_run_locks(&self) -> bool {
+        true
+    }
+
     async fn try_acquire_run_lock(&self, id: TaskId) -> Result<Option<RunLockGuard>> {
         let store = self.clone();
         tokio::task::spawn_blocking(move || store.try_acquire_run_lock_sync(id))
@@ -317,6 +328,13 @@ mod tests {
         let _file = create_private_temp_file(&path).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn sidecar_store_supports_run_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SidecarStore::new(dir.path()).unwrap();
+        assert!(store.supports_run_locks());
     }
 
     #[cfg(unix)]
