@@ -2952,13 +2952,19 @@ mod tests {
         (format!("http://{addr}"), count)
     }
 
-    async fn download_with_proxy(url: &str, proxy: &str, no_proxy: Option<&str>) -> Result<u64> {
+    async fn download_with_proxy(
+        url: &str,
+        proxy: &str,
+        no_proxy: Option<&str>,
+        ca_certificate: Option<&std::path::Path>,
+    ) -> Result<u64> {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::default();
         config.network.retries = 0;
         config.network.timeout_secs = 5;
         config.network.proxy = Some(proxy.to_string());
         config.network.no_proxy = no_proxy.map(str::to_string);
+        config.network.ca_certificate = ca_certificate.map(std::path::Path::to_path_buf);
         let backend = HttpBackend::new(&config)?;
         let options = config
             .resolve(dir.path(), &shaul_core::TaskOptions::default())
@@ -2993,7 +2999,7 @@ mod tests {
         let body = b"direct payload".to_vec();
         let (target, target_count) = spawn_counting_server(body.clone()).await;
         let (proxy, proxy_count) = spawn_proxy_server("502 Bad Gateway", Vec::new()).await;
-        let size = download_with_proxy(&target, &proxy, Some("127.0.0.1"))
+        let size = download_with_proxy(&target, &proxy, Some("127.0.0.1"), None)
             .await
             .unwrap();
         assert_eq!(size, body.len() as u64);
@@ -3006,12 +3012,66 @@ mod tests {
         let (target, target_count) = spawn_counting_server(b"unused".to_vec()).await;
         let (proxy, proxy_count) =
             spawn_proxy_server("407 Proxy Authentication Required", Vec::new()).await;
-        let error = download_with_proxy(&target, &proxy, None)
+        let error = download_with_proxy(&target, &proxy, None, None)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("407"), "{error}");
         assert_eq!(proxy_count.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(target_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    async fn spawn_connect_proxy() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_count = count.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut client, _)) = listener.accept().await else {
+                    return;
+                };
+                let count = server_count.clone();
+                tokio::spawn(async move {
+                    let mut buffer = [0u8; 8192];
+                    let Ok(read) = client.read(&mut buffer).await else {
+                        return;
+                    };
+                    let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+                    let Some(target) = request
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                    else {
+                        return;
+                    };
+                    let Ok(mut upstream) = TcpStream::connect(target).await else {
+                        return;
+                    };
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = client
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await;
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                });
+            }
+        });
+        (format!("http://{addr}"), count)
+    }
+
+    #[tokio::test]
+    async fn https_uses_a_connect_tunnel_through_the_proxy() {
+        let body = b"secure through proxy".to_vec();
+        let (target, cert_dir) = spawn_tls_server(body.clone()).await;
+        let (proxy, connect_count) = spawn_connect_proxy().await;
+        let size =
+            download_with_proxy(&target, &proxy, None, Some(&cert_dir.path().join("ca.pem")))
+                .await
+                .unwrap();
+        assert_eq!(size, body.len() as u64);
+        assert_eq!(connect_count.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
