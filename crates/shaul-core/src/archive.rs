@@ -19,8 +19,7 @@ const EXTRACTION_RATIO: u64 = 20;
 pub(crate) fn extraction_space_budget(archive_size: u64) -> u64 {
     archive_size
         .saturating_mul(EXTRACTION_RATIO)
-        .max(MIN_EXTRACTION_BUDGET)
-        .min(MAX_EXTRACTED_BYTES)
+        .clamp(MIN_EXTRACTION_BUDGET, MAX_EXTRACTED_BYTES)
 }
 
 /// Archive formats recognized by [`detect_archive`] and handled by
