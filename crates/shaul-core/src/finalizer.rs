@@ -242,6 +242,11 @@ async fn run_extraction(
         .extract_dir
         .clone()
         .unwrap_or_else(|| context.destination.to_path_buf());
+    let archive_size = tokio::fs::metadata(&context.file.path).await?.len();
+    crate::disk::ensure_free_space(
+        &extract_root,
+        crate::archive::extraction_space_budget(archive_size),
+    )?;
     context.events.emit(EventKind::ExtractionStarted {
         task_id: context.task_id,
         file: context.file.relative_path.clone(),

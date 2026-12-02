@@ -723,8 +723,12 @@ impl HttpBackend {
         if !stored.is_complete() {
             return Ok(None);
         }
-        let final_path = manifest_path(&request.destination, &stored.final_path);
-        let part = manifest_path(&request.destination, &stored.part_path);
+        let (Some(final_path), Some(part)) = (
+            manifest_path(&request.destination, &stored.final_path),
+            manifest_path(&request.destination, &stored.part_path),
+        ) else {
+            return Ok(None);
+        };
         if tokio::fs::try_exists(&final_path).await? {
             let size = tokio::fs::metadata(&final_path).await?.len();
             // A destination whose size no longer matches the completed
@@ -2503,13 +2507,11 @@ fn contiguous_end(completed: &[shaul_core::ByteRange]) -> u64 {
     }
 }
 
-fn manifest_path(destination: &Path, value: &str) -> PathBuf {
-    let path = Path::new(value);
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        destination.join(path)
+fn manifest_path(destination: &Path, value: &str) -> Option<PathBuf> {
+    if shaul_core::validate_relative_path(value).is_err() {
+        return None;
     }
+    Some(destination.join(value))
 }
 
 fn path_for_manifest(destination: &Path, path: &Path) -> String {
@@ -2819,6 +2821,18 @@ mod tests {
             1,
             "a whole-object segment must not send a Range probe"
         );
+    }
+
+    #[test]
+    fn manifest_paths_must_stay_relative() {
+        let destination = std::path::Path::new("dest");
+        assert_eq!(
+            manifest_path(destination, "dir/file.bin"),
+            Some(destination.join("dir/file.bin"))
+        );
+        assert_eq!(manifest_path(destination, "../escape.bin"), None);
+        assert_eq!(manifest_path(destination, "/etc/passwd"), None);
+        assert_eq!(manifest_path(destination, "C:/Windows/system.dll"), None);
     }
 
     #[test]

@@ -386,6 +386,11 @@ pub struct FileResume {
 }
 
 impl FileResume {
+    /// Whether the stored final path is safe to join under a destination.
+    pub fn has_safe_final_path(&self) -> bool {
+        crate::path::validate_relative_path(&self.final_path).is_ok()
+    }
+
     /// Total bytes covered by the completed ranges.
     pub fn completed_bytes(&self) -> u64 {
         completed_bytes(&self.completed)
@@ -403,6 +408,34 @@ impl FileResume {
     pub fn normalize(&mut self) {
         self.completed = merge_ranges(std::mem::take(&mut self.completed));
         self.updated_at_ms = now_ms();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file_resume(final_path: &str) -> FileResume {
+        FileResume {
+            url: "https://example.com/file".to_string(),
+            final_path: final_path.to_string(),
+            part_path: "file.part".to_string(),
+            validator: Validator::default(),
+            total_size: Some(10),
+            segment_size: 8,
+            completed: Vec::new(),
+            checksum: None,
+            metadata: std::collections::BTreeMap::new(),
+            updated_at_ms: 0,
+        }
+    }
+
+    #[test]
+    fn final_resume_paths_must_be_relative_and_safe() {
+        assert!(file_resume("dir/file.bin").has_safe_final_path());
+        assert!(!file_resume("../escape.bin").has_safe_final_path());
+        assert!(!file_resume("/absolute/file.bin").has_safe_final_path());
+        assert!(!file_resume("C:/Windows/file.bin").has_safe_final_path());
     }
 }
 

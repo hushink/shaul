@@ -118,16 +118,19 @@ impl HubClient {
         if has_authorization || options.auth.is_some() {
             return Ok(options);
         }
+        let mut credentials_added = false;
         match provider {
             HubProvider::HuggingFace => {
                 if let Some(token) = hf_token() {
                     options.auth = Some(Auth::bearer(token));
+                    credentials_added = true;
                 }
             }
             HubProvider::ModelScope => {
                 let credentials = modelscope_credentials();
                 if let Some(token) = credentials.token {
                     options.auth = Some(Auth::bearer(token));
+                    credentials_added = true;
                 }
                 if let Some(cookie) = credentials.cookie {
                     let has_cookie = options
@@ -138,10 +141,25 @@ impl HubClient {
                         options
                             .headers
                             .push(Header::new("Cookie", format!("m_session_id={cookie}"))?);
+                        credentials_added = true;
                     }
                 }
             }
             _ => {}
+        }
+        let endpoint = match provider {
+            HubProvider::HuggingFace => Some(&self.hf_endpoint),
+            HubProvider::ModelScope => Some(&self.ms_endpoint),
+            _ => None,
+        };
+        if credentials_added
+            && let Some(endpoint) = endpoint
+            && endpoint.scheme() == "http"
+        {
+            tracing::warn!(
+                endpoint = %endpoint,
+                "provider credentials are being sent over plaintext HTTP"
+            );
         }
         Ok(options)
     }

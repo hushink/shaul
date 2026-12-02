@@ -249,7 +249,8 @@ impl DownloadBackend for HlsBackend {
         let stored = request
             .resume
             .as_ref()
-            .and_then(|resume| resume.files.get(&key).cloned());
+            .and_then(|resume| resume.files.get(&key).cloned())
+            .filter(FileResume::has_safe_final_path);
         let expected_final = path_for_manifest(&request.destination, &final_path);
         let can_resume = stored
             .as_ref()
