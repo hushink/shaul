@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use shaul_core::{
     BackendCapabilities, ByteRange, Checksum, DownloadBackend, DownloadOutcome, DownloadRequest,
     Error, EventKind, EventSink, FileOutcome, FileResume, RequestOptions, ResolvedOptions,
-    Resource, ResourceFile, ResourceKind, Result, ResumeCheckpoint, TaskResume, VerifyMode,
-    ensure_free_space, part_path,
+    Resource, ResourceFile, ResourceKind, Result, TaskResume, VerifyMode, ensure_free_space,
+    part_path,
 };
 use shaul_http::HttpBackend;
 use tokio::io::AsyncWriteExt;
@@ -676,15 +676,6 @@ async fn concat_live(
     Ok(written)
 }
 
-struct NoopCheckpoint;
-
-#[async_trait]
-impl ResumeCheckpoint for NoopCheckpoint {
-    async fn save(&self, _resume: &TaskResume) -> Result<()> {
-        Ok(())
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn download_one(
     http: &HttpBackend,
@@ -695,57 +686,16 @@ async fn download_one(
     file_name: &str,
     events: &EventSink,
 ) -> Result<u64> {
-    let file = ResourceFile {
-        path: file_name.to_string(),
-        url: segment.url.clone(),
-        size: None,
-        checksum: None,
-        headers: Vec::new(),
-        metadata: BTreeMap::new(),
-        use_response_filename: false,
-    };
-    let resource = Resource {
-        kind: ResourceKind::Http,
-        name: file_name.to_string(),
-        files: vec![file.clone()],
-        request: options.request.clone(),
-        checksum: None,
-        revision: None,
-        metadata: BTreeMap::new(),
-    };
-    let mut segment_options = options.clone();
-    segment_options.output = None;
-    segment_options.connections = 1;
-    segment_options.file_jobs = 1;
-    segment_options.checksum = None;
-    segment_options.verify = VerifyMode::Disabled;
-    segment_options.extract = false;
-    segment_options.content_cache = false;
-    segment_options.mirrors.clear();
-    segment_options.resume = false;
-    segment_options.overwrite = true;
-    segment_options.rename_on_conflict = false;
-    segment_options.request.method = None;
-    segment_options.request.body = None;
-    let mut resume = TaskResume::default();
-    let segment_request = DownloadRequest {
-        task_id: request.task_id,
-        resource,
-        destination: destination.to_path_buf(),
-        options: segment_options,
-        resume: None,
-        cancel: request.cancel.clone(),
-        events: events.clone(),
-        checkpoint: Arc::new(NoopCheckpoint),
-    };
-    if let Some(range) = segment.range {
-        http.download_range(&segment_request, &file, range, &destination.join(file_name))
-            .await
-    } else {
-        http.download_file(&segment_request, &file, &mut resume)
-            .await
-            .map(|outcome| outcome.size)
-    }
+    http.download_segment(
+        request,
+        options,
+        &segment.url,
+        destination,
+        file_name,
+        segment.range,
+        events,
+    )
+    .await
 }
 
 fn request_for_origin(request: &RequestOptions, trust: &Url, target: &Url) -> RequestOptions {
