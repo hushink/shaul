@@ -200,6 +200,12 @@ jobs:
         run: |
           choco install llvm -y
           "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Prefer MSVC link.exe over Git's link.exe
+        if: matrix.target == 'aarch64-pc-windows-msvc'
+        shell: pwsh
+        run: |
+          $path = ($env:PATH -split ';' | Where-Object { $_ -notmatch '\\Git\\usr\\bin' }) -join ';'
+          "PATH=$path" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Build CLI
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
