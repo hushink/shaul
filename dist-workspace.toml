@@ -5,6 +5,9 @@ members = ["cargo:."]
 [dist]
 # The preferred dist version to use in CI (Cargo.toml SemVer syntax)
 cargo-dist-version = "0.34.0"
+# The cargo-xwin container pins Rust 1.89, below the workspace MSRV. Ask dist
+# to install the MSRV toolchain in release builds.
+rust-toolchain-version = "1.95.0"
 # CI backends to support
 ci = "github"
 # The installers to generate for each app
