@@ -100,6 +100,8 @@ pub struct NetworkConfig {
     pub proxy: Option<String>,
     /// Comma-separated hosts that bypass the configured proxy.
     pub no_proxy: Option<String>,
+    /// Path to a PEM bundle of additional root certificates.
+    pub ca_certificate: Option<PathBuf>,
 }
 
 /// How HTTP clients should resolve proxy settings.
@@ -199,6 +201,7 @@ impl Default for NetworkConfig {
             allow_cross_origin_auth: false,
             proxy: None,
             no_proxy: None,
+            ca_certificate: None,
         }
     }
 }
@@ -543,6 +546,9 @@ impl Config {
         {
             self.network.no_proxy = Some(value);
         }
+        if let Some(value) = env("SHAUL_CA_CERTIFICATE") {
+            self.network.ca_certificate = non_empty_path(PathBuf::from(value));
+        }
 
         if let Some(value) = env("HF_HOME") {
             self.hub.hf_cache = Some(PathBuf::from(value).join("hub"));
@@ -699,6 +705,12 @@ impl Config {
             "network.allow_cross_origin_auth" => self.network.allow_cross_origin_auth.to_string(),
             "network.proxy" => self.network.proxy.clone().unwrap_or_default(),
             "network.no_proxy" => self.network.no_proxy.clone().unwrap_or_default(),
+            "network.ca_certificate" => self
+                .network
+                .ca_certificate
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default(),
             "hub.use_cache" => self.hub.use_cache.to_string(),
             "hub.hf_cache" => self.hf_cache_dir()?.display().to_string(),
             "hub.modelscope_cache" => self.modelscope_cache_dir()?.display().to_string(),
@@ -784,6 +796,13 @@ impl Config {
                 self.network.allow_cross_origin_auth = parse_value(value)?
             }
             "network.proxy" => self.network.proxy = Some(value.to_string()),
+            "network.ca_certificate" => {
+                self.network.ca_certificate = if value.trim().is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(value))
+                }
+            }
             "network.no_proxy" => {
                 self.network.no_proxy = if value.trim().is_empty() {
                     None
@@ -1025,6 +1044,8 @@ struct PartialNetwork {
     proxy: Option<String>,
     #[serde(default)]
     no_proxy: Option<String>,
+    #[serde(default)]
+    ca_certificate: Option<PathBuf>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1136,6 +1157,9 @@ impl PartialConfig {
             if let Some(value) = network.no_proxy {
                 config.network.no_proxy = (!value.trim().is_empty()).then_some(value);
             }
+            if let Some(value) = network.ca_certificate {
+                config.network.ca_certificate = non_empty_path(value);
+            }
         }
         if let Some(hub) = self.hub {
             if let Some(value) = hub.use_cache {
@@ -1221,6 +1245,20 @@ mod tests {
             Config::default().modelscope_cache_dir().unwrap(),
             root.join("cache").join("modelscope")
         );
+    }
+
+    #[test]
+    fn sets_and_gets_a_ca_certificate() {
+        let mut config = Config::default();
+        config
+            .set_value("network.ca_certificate", "/tmp/ca.pem")
+            .unwrap();
+        assert_eq!(
+            config.get_value("network.ca_certificate").unwrap(),
+            Path::new("/tmp/ca.pem").display().to_string()
+        );
+        config.set_value("network.ca_certificate", "").unwrap();
+        assert_eq!(config.get_value("network.ca_certificate").unwrap(), "");
     }
 
     #[test]

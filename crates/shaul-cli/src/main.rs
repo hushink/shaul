@@ -57,6 +57,7 @@ async fn run(cli: Cli) -> Result<()> {
         timeout,
         connect_timeout,
         user_agent,
+        cacert,
         command,
     } = cli;
     let (mut config, config_path) = Config::load(config_arg.as_deref())?;
@@ -87,6 +88,9 @@ async fn run(cli: Cli) -> Result<()> {
     }
     if let Some(user_agent) = user_agent {
         config.network.user_agent = user_agent;
+    }
+    if let Some(cacert) = cacert {
+        config.network.ca_certificate = Some(cacert);
     }
 
     match command {

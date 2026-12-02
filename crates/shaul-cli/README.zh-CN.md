@@ -89,7 +89,7 @@ $ shaul completions bash
 `--file-jobs`、`--mirror`、`--priority`、`--live-duration`、
 `--live-segments`、`--global-connections`、`--per-host-active`、
 `--per-host-limit`、`--retries`、`--timeout`、`--connect-timeout`、
-`--user-agent`、`--json`、`--force`、`--overwrite` 与 `--rename`。
+`--user-agent`、`--cacert`、`--json`、`--force`、`--overwrite` 与 `--rename`。
 
 `pause` / `resume` / `cancel` 支持多个 id 或 `--all`。`--all` 对 pause 和
 cancel 默认选择 pending/running/paused，对 resume 默认选择 paused/failed；

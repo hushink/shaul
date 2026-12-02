@@ -326,6 +326,7 @@ user_agent = "shaul/1.4.0"
 allow_cross_origin_auth = false
 # proxy = "http://127.0.0.1:8080"
 # no_proxy = "localhost,127.0.0.1"
+# ca_certificate = "/etc/ssl/certs/corporate-ca.pem"
 
 [hub]
 use_cache = false
@@ -354,7 +355,8 @@ persistence = true
 常用环境变量包括 `SHAUL_CONFIG`、`SHAUL_DIR`、`SHAUL_STATE_DIR`、
 `SHAUL_CONNECTIONS`、`SHAUL_RATE_LIMIT`、`SHAUL_PER_HOST_RATE_LIMIT`、
 `SHAUL_FILE_JOBS`、`SHAUL_CONTENT_CACHE`、`SHAUL_CONTENT_CACHE_DIR`、
-`SHAUL_DISK_SPACE_CHECK`、`SHAUL_PROXY`、`SHAUL_NO_PROXY`、`HF_TOKEN` 与
+`SHAUL_DISK_SPACE_CHECK`、`SHAUL_PROXY`、`SHAUL_NO_PROXY`、
+`SHAUL_CA_CERTIFICATE`、`HF_TOKEN` 与
 `MODELSCOPE_API_TOKEN`。完整配置项可通过 `shaul config` 命令查看。
 
 provider token 在运行时解析，不会写入任务 sidecar。Unix 上 sidecar 以 0600

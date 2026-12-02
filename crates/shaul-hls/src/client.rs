@@ -40,6 +40,7 @@ impl HlsClient {
         } else if matches!(config.proxy_setting(), ProxySetting::Disabled) {
             builder = builder.no_proxy();
         }
+        builder = shaul_http::configure_tls(builder, config)?;
         let client = builder
             .build()
             .map_err(|error| Error::Backend(format!("failed to build HLS client: {error}")))?;

@@ -14,7 +14,33 @@ mod rate;
 pub use backend::HttpBackend;
 pub use parser::DirectLinkParser;
 
-use shaul_core::{Config, ParserRegistry, Result, Router, backend_arc, parser_arc};
+use shaul_core::{Config, Error, ParserRegistry, Result, Router, backend_arc, parser_arc};
+
+/// Applies `network.ca_certificate` to a reqwest client builder. The file may
+/// contain one or more PEM-encoded root certificates.
+pub fn configure_tls(
+    builder: reqwest::ClientBuilder,
+    config: &Config,
+) -> Result<reqwest::ClientBuilder> {
+    let Some(path) = &config.network.ca_certificate else {
+        return Ok(builder);
+    };
+    let pem = std::fs::read(path).map_err(|error| {
+        Error::Config(format!(
+            "could not read CA certificate {}: {error}",
+            path.display()
+        ))
+    })?;
+    let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|error| {
+        Error::Config(format!(
+            "invalid CA certificate {}: {error}",
+            path.display()
+        ))
+    })?;
+    Ok(certs
+        .into_iter()
+        .fold(builder, |builder, cert| builder.add_root_certificate(cert)))
+}
 
 /// Build a router containing only the default direct-link HTTP stack.
 pub fn default_router(config: &Config) -> Result<Router> {

@@ -30,3 +30,5 @@ uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+rcgen = "0.14"
+tokio-rustls = "0.26"

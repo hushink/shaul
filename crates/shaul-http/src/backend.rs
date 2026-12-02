@@ -89,6 +89,7 @@ impl HttpBackend {
         } else if matches!(config.proxy_setting(), ProxySetting::Disabled) {
             builder = builder.no_proxy();
         }
+        builder = crate::configure_tls(builder, config)?;
         let client = builder
             .build()
             .map_err(|error| Error::Backend(format!("failed to build HTTP client: {error}")))?;
@@ -2821,6 +2822,212 @@ mod tests {
             1,
             "a whole-object segment must not send a Range probe"
         );
+    }
+
+    async fn spawn_tls_server(body: Vec<u8>) -> (String, tempfile::TempDir) {
+        use std::net::{IpAddr, Ipv4Addr};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio_rustls::TlsAcceptor;
+        use tokio_rustls::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+
+        let mut params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+        params
+            .subject_alt_names
+            .push(rcgen::SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let cert_pem = cert.pem();
+        let cert_der = CertificateDer::from(cert.der().to_vec());
+        let key_der = PrivatePkcs8KeyDer::from(key.serialize_der());
+        let config = tokio_rustls::rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der.into())
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+
+        let cert_dir = tempfile::tempdir().unwrap();
+        let cert_path = cert_dir.path().join("ca.pem");
+        std::fs::write(&cert_path, cert_pem).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let acceptor = acceptor.clone();
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let Ok(mut stream) = acceptor.accept(socket).await else {
+                        return;
+                    };
+                    let mut buffer = [0u8; 4096];
+                    let _ = stream.read(&mut buffer).await;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (format!("https://127.0.0.1:{}/file", addr.port()), cert_dir)
+    }
+
+    async fn download_from_tls(url: &str, ca_certificate: Option<&std::path::Path>) -> Result<u64> {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.network.retries = 0;
+        config.network.timeout_secs = 5;
+        config.network.ca_certificate = ca_certificate.map(std::path::Path::to_path_buf);
+        let backend = HttpBackend::new(&config)?;
+        let options = config
+            .resolve(dir.path(), &shaul_core::TaskOptions::default())
+            .unwrap();
+        let url = Url::parse(url).unwrap();
+        let resource = Resource::http_file(url.clone(), options.request.clone(), None).unwrap();
+        let request = DownloadRequest {
+            task_id: uuid::Uuid::now_v7(),
+            resource,
+            destination: dir.path().to_path_buf(),
+            options: options.clone(),
+            resume: None,
+            cancel: CancellationToken::new(),
+            events: EventSink::default(),
+            checkpoint: Arc::new(TestCheckpoint),
+        };
+        let size = backend
+            .download_segment(
+                &request,
+                &options,
+                &url,
+                dir.path(),
+                "file.bin",
+                None,
+                &EventSink::default(),
+            )
+            .await?;
+        assert_eq!(
+            std::fs::read(dir.path().join("file.bin")).unwrap().len(),
+            size as usize
+        );
+        Ok(size)
+    }
+
+    async fn spawn_proxy_server(
+        status: &'static str,
+        body: Vec<u8>,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_count = count.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let body = body.clone();
+                let count = server_count.clone();
+                tokio::spawn(async move {
+                    let mut buffer = [0u8; 8192];
+                    let _ = socket.read(&mut buffer).await;
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                });
+            }
+        });
+        (format!("http://{addr}"), count)
+    }
+
+    async fn download_with_proxy(url: &str, proxy: &str, no_proxy: Option<&str>) -> Result<u64> {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.network.retries = 0;
+        config.network.timeout_secs = 5;
+        config.network.proxy = Some(proxy.to_string());
+        config.network.no_proxy = no_proxy.map(str::to_string);
+        let backend = HttpBackend::new(&config)?;
+        let options = config
+            .resolve(dir.path(), &shaul_core::TaskOptions::default())
+            .unwrap();
+        let url = Url::parse(url).unwrap();
+        let resource = Resource::http_file(url.clone(), options.request.clone(), None).unwrap();
+        let request = DownloadRequest {
+            task_id: uuid::Uuid::now_v7(),
+            resource,
+            destination: dir.path().to_path_buf(),
+            options: options.clone(),
+            resume: None,
+            cancel: CancellationToken::new(),
+            events: EventSink::default(),
+            checkpoint: Arc::new(TestCheckpoint),
+        };
+        backend
+            .download_segment(
+                &request,
+                &options,
+                &url,
+                dir.path(),
+                "file.bin",
+                None,
+                &EventSink::default(),
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn no_proxy_bypasses_the_configured_proxy() {
+        let body = b"direct payload".to_vec();
+        let (target, target_count) = spawn_counting_server(body.clone()).await;
+        let (proxy, proxy_count) = spawn_proxy_server("502 Bad Gateway", Vec::new()).await;
+        let size = download_with_proxy(&target, &proxy, Some("127.0.0.1"))
+            .await
+            .unwrap();
+        assert_eq!(size, body.len() as u64);
+        assert_eq!(target_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(proxy_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn proxy_authentication_errors_are_reported() {
+        let (target, target_count) = spawn_counting_server(b"unused".to_vec()).await;
+        let (proxy, proxy_count) =
+            spawn_proxy_server("407 Proxy Authentication Required", Vec::new()).await;
+        let error = download_with_proxy(&target, &proxy, None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("407"), "{error}");
+        assert_eq!(proxy_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(target_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn ca_certificate_allows_a_private_https_server() {
+        let body = b"secure payload".to_vec();
+        let (url, cert_dir) = spawn_tls_server(body.clone()).await;
+        let size = download_from_tls(&url, Some(&cert_dir.path().join("ca.pem")))
+            .await
+            .unwrap();
+        assert_eq!(size, body.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn private_https_requires_a_ca_certificate() {
+        let (url, _cert_dir) = spawn_tls_server(b"secure payload".to_vec()).await;
+        assert!(download_from_tls(&url, None).await.is_err());
     }
 
     #[test]

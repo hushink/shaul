@@ -69,6 +69,10 @@ pub struct Cli {
     #[arg(long = "user-agent", global = true, value_name = "VALUE")]
     pub user_agent: Option<String>,
 
+    /// Additional root CA certificates in PEM format
+    #[arg(long = "cacert", global = true, value_name = "PATH")]
+    pub cacert: Option<PathBuf>,
+
     #[command(subcommand)]
     pub command: Commands,
 }
