@@ -12,10 +12,13 @@ use serde::{Deserialize, Serialize};
 use shaul_core::{
     BackendCapabilities, ByteRange, Checksum, DownloadBackend, DownloadOutcome, DownloadRequest,
     Error, EventKind, EventSink, FileOutcome, FileResume, RequestOptions, ResolvedOptions,
-    Resource, ResourceFile, ResourceKind, Result, TaskResume, VerifyMode, ensure_free_space,
-    part_path,
+    Resource, ResourceFile, ResourceKind, Result, VerifyMode, ensure_free_space, part_path,
 };
 use shaul_http::HttpBackend;
+use shaul_http::segment::{
+    CheckpointWriter, concat, copy_file, emit_progress, resumed_bytes, scan_completed,
+    segment_name, segment_path, stored_state, total_bytes,
+};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 use url::Url;
@@ -143,29 +146,6 @@ struct ResumeState {
     segment_count: usize,
 }
 
-struct CheckpointWriter {
-    task_resume: TaskResume,
-    file_resume: FileResume,
-    key: String,
-}
-
-impl CheckpointWriter {
-    async fn save_progress(&mut self, request: &DownloadRequest, progress: u64) -> Result<()> {
-        // HLS resume is driven by the segment files; `completed` is kept in
-        // sync only so `status`/`list` show a useful byte count.
-        self.file_resume.completed = if progress > 0 {
-            vec![ByteRange::new(0, progress)?]
-        } else {
-            Vec::new()
-        };
-        self.file_resume.normalize();
-        self.task_resume
-            .files
-            .insert(self.key.clone(), self.file_resume.clone());
-        request.checkpoint.save(&self.task_resume).await
-    }
-}
-
 #[async_trait]
 impl DownloadBackend for HlsBackend {
     fn name(&self) -> &'static str {
@@ -255,7 +235,7 @@ impl DownloadBackend for HlsBackend {
         let can_resume = stored
             .as_ref()
             .is_some_and(|stored| stored.final_path == expected_final)
-            && stored_state(stored.as_ref()).is_some_and(|state| {
+            && stored_state(stored.as_ref(), STATE_KEY).is_some_and(|state: ResumeState| {
                 state.fingerprint == current_state.fingerprint
                     && state.segment_count == current_state.segment_count
             });
@@ -318,11 +298,11 @@ impl DownloadBackend for HlsBackend {
             ]),
             updated_at_ms: 0,
         };
-        let writer = Arc::new(Mutex::new(CheckpointWriter {
-            task_resume: request.resume.clone().unwrap_or_default(),
+        let writer = Arc::new(Mutex::new(CheckpointWriter::new(
+            request.resume.clone().unwrap_or_default(),
             file_resume,
-            key: key.clone(),
-        }));
+            key.clone(),
+        )));
         writer
             .lock()
             .await
@@ -437,17 +417,7 @@ impl DownloadBackend for HlsBackend {
 
         {
             let mut writer = writer.lock().await;
-            writer.file_resume.total_size = Some(written);
-            writer.file_resume.completed = if written > 0 {
-                vec![ByteRange::new(0, written)?]
-            } else {
-                Vec::new()
-            };
-            writer.file_resume.normalize();
-            let key = writer.key.clone();
-            let entry = writer.file_resume.clone();
-            writer.task_resume.files.insert(key, entry);
-            request.checkpoint.save(&writer.task_resume).await?;
+            writer.save_total(&request, written).await?;
         }
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;
 
@@ -523,11 +493,11 @@ impl HlsBackend {
             ]),
             updated_at_ms: 0,
         };
-        let writer = Arc::new(Mutex::new(CheckpointWriter {
-            task_resume: request.resume.clone().unwrap_or_default(),
+        let writer = Arc::new(Mutex::new(CheckpointWriter::new(
+            request.resume.clone().unwrap_or_default(),
             file_resume,
-            key: key.clone(),
-        }));
+            key.clone(),
+        )));
         writer.lock().await.save_progress(&request, 0).await?;
 
         // Fetch keys only after the temp directory is registered, so a key
@@ -654,17 +624,7 @@ impl HlsBackend {
 
         {
             let mut writer = writer.lock().await;
-            writer.file_resume.total_size = Some(written);
-            writer.file_resume.completed = if written > 0 {
-                vec![ByteRange::new(0, written)?]
-            } else {
-                Vec::new()
-            };
-            writer.file_resume.normalize();
-            let key = writer.key.clone();
-            let entry = writer.file_resume.clone();
-            writer.task_resume.files.insert(key, entry);
-            request.checkpoint.save(&writer.task_resume).await?;
+            writer.save_total(&request, written).await?;
         }
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;
 
@@ -817,112 +777,6 @@ fn origin_url(url: &Url) -> Url {
     Url::parse(&url.origin().ascii_serialization()).unwrap_or_else(|_| url.clone())
 }
 
-fn stored_state(stored: Option<&FileResume>) -> Option<ResumeState> {
-    stored
-        .and_then(|stored| stored.metadata.get(STATE_KEY))
-        .and_then(|value| serde_json::from_str(value).ok())
-}
-
-async fn scan_completed(temp_dir: &Path, count: usize) -> Vec<usize> {
-    let mut completed = Vec::new();
-    let Ok(mut entries) = tokio::fs::read_dir(temp_dir).await else {
-        return completed;
-    };
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        if !entry
-            .file_type()
-            .await
-            .map(|file_type| file_type.is_file())
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        let Some(index) = name
-            .strip_prefix("segment-")
-            .and_then(|name| name.strip_suffix(".bin"))
-            .and_then(|name| name.parse::<usize>().ok())
-        else {
-            continue;
-        };
-        if index < count {
-            completed.push(index);
-        }
-    }
-    completed.sort_unstable();
-    completed.dedup();
-    completed
-}
-
-async fn resumed_bytes(temp_dir: &Path, completed: &[usize], init: Option<&Path>) -> Result<u64> {
-    let mut total = 0;
-    if let Some(init) = init
-        && let Ok(metadata) = tokio::fs::metadata(init).await
-    {
-        total += metadata.len();
-    }
-    for index in completed {
-        if let Ok(metadata) = tokio::fs::metadata(segment_path(temp_dir, *index)).await {
-            total += metadata.len();
-        }
-    }
-    Ok(total)
-}
-
-async fn total_bytes(temp_dir: &Path, count: usize, init: Option<&Path>) -> Result<u64> {
-    let mut total = 0;
-    if let Some(init) = init {
-        total += tokio::fs::metadata(init).await?.len();
-    }
-    for index in 0..count {
-        total += tokio::fs::metadata(segment_path(temp_dir, index))
-            .await?
-            .len();
-    }
-    Ok(total)
-}
-
-async fn concat(
-    final_path: &Path,
-    temp_dir: &Path,
-    init: Option<&Path>,
-    count: usize,
-) -> Result<u64> {
-    let part = part_path(final_path);
-    ensure_parent(&part).await?;
-    remove_if_exists(&part).await?;
-    let mut output = tokio::fs::File::create(&part).await?;
-    let mut written = 0u64;
-    if let Some(init) = init {
-        written += copy_file(init, &mut output).await?;
-    }
-    for index in 0..count {
-        written += copy_file(&segment_path(temp_dir, index), &mut output).await?;
-    }
-    output.flush().await?;
-    output.sync_all().await?;
-    drop(output);
-    remove_if_exists(final_path).await?;
-    tokio::fs::rename(&part, final_path).await?;
-    Ok(written)
-}
-
-async fn copy_file(path: &Path, output: &mut tokio::fs::File) -> Result<u64> {
-    let mut input = tokio::fs::File::open(path).await?;
-    Ok(tokio::io::copy(&mut input, output).await?)
-}
-
-fn segment_name(index: usize) -> String {
-    format!("segment-{index:05}.bin")
-}
-
-fn segment_path(temp_dir: &Path, index: usize) -> PathBuf {
-    temp_dir.join(segment_name(index))
-}
-
 fn encrypted_segment_name(index: usize) -> String {
     format!("segment-{index:05}.enc")
 }
@@ -1042,15 +896,6 @@ fn decrypt_aes128(key: &[u8; 16], iv: &[u8; 16], ciphertext: &[u8]) -> Result<Ve
         .decrypt_padded::<Pkcs7>(&mut buffer)
         .map_err(|_| Error::Backend("invalid AES-128 HLS padding or key".to_string()))?;
     Ok(plaintext.to_vec())
-}
-
-fn emit_progress(request: &DownloadRequest, relative: &str, progress: &AtomicU64) {
-    request.events.emit(EventKind::Progress {
-        task_id: request.task_id,
-        file: relative.to_string(),
-        downloaded_bytes: progress.load(Ordering::Relaxed),
-        total_bytes: None,
-    });
 }
 
 fn default_output_path(file: &ResourceFile, extension: &str) -> PathBuf {

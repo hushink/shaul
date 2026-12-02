@@ -10,6 +10,8 @@ mod filename;
 /// Parser for direct HTTP/HTTPS links.
 pub mod parser;
 mod rate;
+/// Shared checkpoint and concatenation helpers for segment-based backends.
+pub mod segment;
 
 pub use backend::HttpBackend;
 pub use parser::DirectLinkParser;
