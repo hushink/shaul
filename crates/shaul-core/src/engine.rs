@@ -718,14 +718,17 @@ impl DownloadEngine {
     }
 
     /// Moves a task back to `Pending` and clears its error so the next run
-    /// retries it, reusing any saved resume manifest. Resuming an already
-    /// completed task is an error.
+    /// retries it, reusing any saved resume manifest. Resuming a running or
+    /// already completed task is an error.
     pub async fn resume(&self, id: TaskId) -> Result<Task> {
         let task = self
             .store
             .update(
                 id,
                 Box::new(|task| {
+                    if task.state == TaskState::Running {
+                        return Err(Error::InvalidState("task is already running".to_string()));
+                    }
                     if task.state == TaskState::Completed {
                         return Err(Error::InvalidState("task already completed".to_string()));
                     }
@@ -946,6 +949,29 @@ mod tests {
         assert_eq!(
             engine.status(abandoned.id).await.unwrap().state,
             TaskState::Pending
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_rejects_a_running_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, store) = engine_with_store(dir.path());
+        let mut task = Task::new(
+            Link::new("https://example.com/file").unwrap(),
+            PathBuf::from("."),
+            TaskOptions::default(),
+        );
+        task.state = TaskState::Running;
+        store.save(&task).await.unwrap();
+
+        let error = engine.resume(task.id).await.unwrap_err();
+        assert!(
+            error.to_string().contains("running"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            engine.status(task.id).await.unwrap().state,
+            TaskState::Running
         );
     }
 
