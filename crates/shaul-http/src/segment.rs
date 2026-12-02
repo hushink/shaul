@@ -5,9 +5,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::de::DeserializeOwned;
 use shaul_core::{
-    ByteRange, DownloadRequest, Error, EventKind, FileResume, Result, TaskResume, part_path,
+    ByteRange, DownloadRequest, Error, EventKind, FileResume, RequestOptions, ResolvedOptions,
+    ResourceFile, Result, TaskResume, part_path,
 };
 use tokio::io::AsyncWriteExt;
+use url::Url;
 
 /// Accumulates segment progress and writes it through the task checkpoint.
 pub struct CheckpointWriter {
@@ -181,7 +183,94 @@ pub fn emit_progress(request: &DownloadRequest, relative: &str, progress: &Atomi
     });
 }
 
-async fn ensure_parent(path: &Path) -> Result<()> {
+/// Derives the output path for a media resource from its file path and
+/// extension.
+pub fn default_output_path(file: &ResourceFile, extension: &str) -> PathBuf {
+    let path = Path::new(&file.path);
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or("stream");
+    path.with_file_name(format!("{stem}.{extension}"))
+}
+
+/// Resolves the final output path and its destination-relative form.
+pub fn resolve_final_path(
+    request: &DownloadRequest,
+    file: &ResourceFile,
+    extension: &str,
+) -> Result<(PathBuf, String)> {
+    let relative = default_output_path(file, extension);
+    let final_path = if let Some(output) = &request.options.output {
+        if output.is_dir() {
+            output.join(&relative)
+        } else {
+            output.clone()
+        }
+    } else {
+        request.destination.join(&relative)
+    };
+    Ok((
+        final_path.clone(),
+        relative_path(&request.destination, &final_path),
+    ))
+}
+
+/// Applies overwrite or rename-on-conflict policy to an existing destination.
+pub async fn apply_conflict_policy(path: PathBuf, options: &ResolvedOptions) -> Result<PathBuf> {
+    if !tokio::fs::try_exists(&path).await? {
+        return Ok(path);
+    }
+    if options.overwrite {
+        remove_if_exists(&path).await?;
+        return Ok(path);
+    }
+    if options.rename_on_conflict {
+        return unique_path(&path).await;
+    }
+    Err(Error::Backend(format!(
+        "destination already exists: {} (use --force or --rename)",
+        path.display()
+    )))
+}
+
+/// Finds the first free `<stem>-N<extension>` path.
+pub async fn unique_path(path: &Path) -> Result<PathBuf> {
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_string())
+        .unwrap_or_else(|| "download".to_string());
+    let extension = path
+        .extension()
+        .map(|extension| format!(".{}", extension.to_string_lossy()))
+        .unwrap_or_default();
+    for index in 1..10_000 {
+        let candidate = path.with_file_name(format!("{stem}-{index}{extension}"));
+        if !tokio::fs::try_exists(&candidate).await? {
+            return Ok(candidate);
+        }
+    }
+    Err(Error::Backend(
+        "could not find a free destination name".to_string(),
+    ))
+}
+
+/// Formats `path` relative to `destination` with forward slashes.
+pub fn relative_path(destination: &Path, path: &Path) -> String {
+    path.strip_prefix(destination)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+/// Alias used when storing paths in resume manifests.
+pub fn path_for_manifest(destination: &Path, path: &Path) -> String {
+    relative_path(destination, path)
+}
+
+/// Creates the parent directory of `path` when it has one.
+pub async fn ensure_parent(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -190,10 +279,45 @@ async fn ensure_parent(path: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn remove_if_exists(path: &Path) -> Result<()> {
+/// Removes a file, treating a missing file as success.
+pub async fn remove_if_exists(path: &Path) -> Result<()> {
     match tokio::fs::remove_file(path).await {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(Error::Io(error)),
     }
+}
+
+/// Removes a directory tree, treating a missing directory as success.
+pub async fn remove_dir_all_if_exists(path: &Path) -> Result<()> {
+    match tokio::fs::remove_dir_all(path).await {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(Error::Io(error)),
+    }
+}
+
+/// Creates a directory tree.
+pub async fn create_dir_all(path: &Path) -> Result<()> {
+    tokio::fs::create_dir_all(path).await?;
+    Ok(())
+}
+
+/// Returns request options safe to use for `target`: credentials and
+/// credential-bearing headers are removed on cross-origin hops unless the
+/// policy allows them.
+pub fn request_for_origin(request: &RequestOptions, trust: &Url, target: &Url) -> RequestOptions {
+    request.for_origin(trust, target)
+}
+
+/// Adapts resolved options for a cross-origin target.
+pub fn options_for_origin(options: &ResolvedOptions, trust: &Url, target: &Url) -> ResolvedOptions {
+    let mut options = options.clone();
+    options.request = request_for_origin(&options.request, trust, target);
+    options
+}
+
+/// Returns `url`'s origin as a URL.
+pub fn origin_url(url: &Url) -> Url {
+    Url::parse(&url.origin().ascii_serialization()).unwrap_or_else(|_| url.clone())
 }

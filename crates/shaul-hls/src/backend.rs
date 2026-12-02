@@ -11,19 +11,21 @@ use futures_util::stream::{self, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use shaul_core::{
     BackendCapabilities, ByteRange, Checksum, DownloadBackend, DownloadOutcome, DownloadRequest,
-    Error, EventKind, EventSink, FileOutcome, FileResume, RequestOptions, ResolvedOptions,
-    Resource, ResourceFile, ResourceKind, Result, VerifyMode, ensure_free_space, part_path,
+    Error, EventKind, EventSink, FileOutcome, FileResume, ResolvedOptions, Resource, ResourceFile,
+    ResourceKind, Result, VerifyMode, ensure_free_space, part_path,
 };
 use shaul_http::HttpBackend;
 use shaul_http::segment::{
-    CheckpointWriter, concat, copy_file, emit_progress, resumed_bytes, scan_completed,
-    segment_name, segment_path, stored_state, total_bytes,
+    CheckpointWriter, apply_conflict_policy, concat, copy_file, create_dir_all, emit_progress,
+    ensure_parent, options_for_origin, origin_url, path_for_manifest, relative_path,
+    remove_dir_all_if_exists, remove_if_exists, request_for_origin, resolve_final_path,
+    resumed_bytes, scan_completed, segment_name, segment_path, stored_state, total_bytes,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 use url::Url;
 
-use crate::client::{HlsClient, same_origin};
+use crate::client::HlsClient;
 use crate::parser::{HLS_PROTOCOL, validate_live_media, validate_media};
 use crate::playlist::{ByteRange as HlsByteRange, MediaPlaylist, Playlist, Segment, fingerprint};
 
@@ -758,25 +760,6 @@ async fn download_one(
         .await
 }
 
-fn request_for_origin(request: &RequestOptions, trust: &Url, target: &Url) -> RequestOptions {
-    let mut request = request.clone();
-    if !same_origin(trust, target) && !request.allow_cross_origin_auth {
-        request.headers.retain(|header| !header.is_sensitive());
-        request.auth = None;
-    }
-    request
-}
-
-fn options_for_origin(options: &ResolvedOptions, trust: &Url, target: &Url) -> ResolvedOptions {
-    let mut options = options.clone();
-    options.request = request_for_origin(&options.request, trust, target);
-    options
-}
-
-fn origin_url(url: &Url) -> Url {
-    Url::parse(&url.origin().ascii_serialization()).unwrap_or_else(|_| url.clone())
-}
-
 fn encrypted_segment_name(index: usize) -> String {
     format!("segment-{index:05}.enc")
 }
@@ -898,119 +881,11 @@ fn decrypt_aes128(key: &[u8; 16], iv: &[u8; 16], ciphertext: &[u8]) -> Result<Ve
     Ok(plaintext.to_vec())
 }
 
-fn default_output_path(file: &ResourceFile, extension: &str) -> PathBuf {
-    let path = Path::new(&file.path);
-    let stem = path
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .filter(|stem| !stem.is_empty())
-        .unwrap_or("stream");
-    path.with_file_name(format!("{stem}.{extension}"))
-}
-
-fn resolve_final_path(
-    request: &DownloadRequest,
-    file: &ResourceFile,
-    extension: &str,
-) -> Result<(PathBuf, String)> {
-    let relative = default_output_path(file, extension);
-    let final_path = if let Some(output) = &request.options.output {
-        if output.is_dir() {
-            output.join(&relative)
-        } else {
-            output.clone()
-        }
-    } else {
-        request.destination.join(&relative)
-    };
-    Ok((
-        final_path.clone(),
-        relative_path(&request.destination, &final_path),
-    ))
-}
-
-async fn apply_conflict_policy(path: PathBuf, options: &ResolvedOptions) -> Result<PathBuf> {
-    if !tokio::fs::try_exists(&path).await? {
-        return Ok(path);
-    }
-    if options.overwrite {
-        remove_if_exists(&path).await?;
-        return Ok(path);
-    }
-    if options.rename_on_conflict {
-        return unique_path(&path).await;
-    }
-    Err(Error::Backend(format!(
-        "destination already exists: {} (use --force or --rename)",
-        path.display()
-    )))
-}
-
-async fn unique_path(path: &Path) -> Result<PathBuf> {
-    let stem = path
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().to_string())
-        .unwrap_or_else(|| "download".to_string());
-    let extension = path
-        .extension()
-        .map(|extension| format!(".{}", extension.to_string_lossy()))
-        .unwrap_or_default();
-    for index in 1..10_000 {
-        let candidate = path.with_file_name(format!("{stem}-{index}{extension}"));
-        if !tokio::fs::try_exists(&candidate).await? {
-            return Ok(candidate);
-        }
-    }
-    Err(Error::Backend(
-        "could not find a free destination name".to_string(),
-    ))
-}
-
-fn relative_path(destination: &Path, path: &Path) -> String {
-    path.strip_prefix(destination)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/")
-}
-
-fn path_for_manifest(destination: &Path, path: &Path) -> String {
-    relative_path(destination, path)
-}
-
-async fn ensure_parent(path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    Ok(())
-}
-
-async fn remove_if_exists(path: &Path) -> Result<()> {
-    match tokio::fs::remove_file(path).await {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(Error::Io(error)),
-    }
-}
-
-async fn remove_dir_all_if_exists(path: &Path) -> Result<()> {
-    match tokio::fs::remove_dir_all(path).await {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(Error::Io(error)),
-    }
-}
-
-async fn create_dir_all(path: &Path) -> Result<()> {
-    tokio::fs::create_dir_all(path).await?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use cbc::cipher::BlockModeEncrypt;
+    use shaul_core::RequestOptions;
 
     #[test]
     fn decrypts_aes_128_cbc_with_pkcs7() {
