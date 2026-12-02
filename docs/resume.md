@@ -71,7 +71,8 @@ When implementing `DownloadBackend`:
 1. Return `BackendCapabilities::new(segmented, resume, multi_file)` accurately.
 2. If `resume = true`, honor `DownloadRequest::resume` and
    `ResolvedOptions::resume`; checkpoint through
-   `DownloadRequest::checkpoint`.
+   `DownloadRequest::checkpoint`. Saves may be throttled, but the engine
+   flushes the latest manifest before leaving a task paused or failed.
 3. If `resume = false`, ignore the manifest and truncate any partial output
    before writing.
 4. Treat a backend as the authority for its own format; the engine does not
@@ -95,6 +96,8 @@ The full request type and extension guide are in [extending.md](extending.md).
 - A terminal checksum mismatch quarantines the output as `<name>.shaul.failed`.
 - Checkpoints sync the partial file before the sidecar records the completed
   ranges.
+- Sidecar writes are throttled to at most one per second or every 32 MiB; the
+  engine flushes the latest manifest on pause, cancel and failure.
 - Tasks are claimed atomically and protected by a per-task OS lock; a second
   process cannot run an active task.
 - The OS releases a runner's lock when its process exits, so a crashed
@@ -109,6 +112,9 @@ The full request type and extension guide are in [extending.md](extending.md).
   checksums are the remaining defenses.
 - Resume data is local. If the part file is edited or damaged between runs,
   only a checksum can prove correctness.
+- A hard crash can lose the last throttle window (up to about one second or
+  32 MiB of completed ranges). The partial data is synced before the sidecar
+  records it, so resume restarts from the last persisted checkpoint.
 - Disk corruption, filesystem quota changes and external cleanup can remove
   part data; shaul restarts when it cannot validate it.
 - Custom backends are responsible for implementing the contract; the engine

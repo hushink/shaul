@@ -287,6 +287,7 @@ impl DownloadEngine {
         let checkpoint = Arc::new(StoreCheckpoint {
             store: self.store.clone(),
             task_id: id,
+            state: tokio::sync::Mutex::new(CheckpointState::default()),
         });
         let request = DownloadRequest {
             task_id: id,
@@ -448,12 +449,15 @@ impl DownloadEngine {
                     }
                 }
                 Ok(DownloadOutcome::Paused) => {
+                    let _ = request.checkpoint.flush().await;
                     return self.mark_paused(request.task_id).await;
                 }
                 Err(error) if error.is_cancelled() => {
+                    let _ = request.checkpoint.flush().await;
                     return self.mark_paused(request.task_id).await;
                 }
                 Err(error) => {
+                    let _ = request.checkpoint.flush().await;
                     self.fail(request.task_id, &error).await?;
                     return Err(error);
                 }
@@ -788,14 +792,24 @@ fn pending_task_ids(mut tasks: Vec<Task>) -> Vec<TaskId> {
     tasks.into_iter().map(|task| task.id).collect()
 }
 
+const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
+const CHECKPOINT_BYTES: u64 = 32 * 1024 * 1024;
+
+#[derive(Default)]
+struct CheckpointState {
+    last_saved: Option<Instant>,
+    last_bytes: u64,
+    pending: Option<TaskResume>,
+}
+
 struct StoreCheckpoint {
     store: Arc<dyn TaskStore>,
     task_id: TaskId,
+    state: tokio::sync::Mutex<CheckpointState>,
 }
 
-#[async_trait]
-impl ResumeCheckpoint for StoreCheckpoint {
-    async fn save(&self, resume: &TaskResume) -> Result<()> {
+impl StoreCheckpoint {
+    async fn write(&self, resume: &TaskResume) -> Result<()> {
         let resume = resume.clone();
         self.store
             .update(
@@ -807,6 +821,42 @@ impl ResumeCheckpoint for StoreCheckpoint {
                 }),
             )
             .await?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ResumeCheckpoint for StoreCheckpoint {
+    async fn save(&self, resume: &TaskResume) -> Result<()> {
+        let mut state = self.state.lock().await;
+        state.pending = Some(resume.clone());
+        let now = Instant::now();
+        let bytes = resume.downloaded();
+        let time_due = state
+            .last_saved
+            .is_none_or(|last| now.duration_since(last) >= CHECKPOINT_INTERVAL);
+        let bytes_due = bytes.saturating_sub(state.last_bytes) >= CHECKPOINT_BYTES;
+        if !time_due && !bytes_due {
+            return Ok(());
+        }
+        let Some(pending) = state.pending.take() else {
+            return Ok(());
+        };
+        self.write(&pending).await?;
+        state.last_saved = Some(now);
+        state.last_bytes = bytes;
+        Ok(())
+    }
+
+    async fn flush(&self) -> Result<()> {
+        let mut state = self.state.lock().await;
+        let Some(pending) = state.pending.take() else {
+            return Ok(());
+        };
+        let bytes = pending.downloaded();
+        self.write(&pending).await?;
+        state.last_saved = Some(Instant::now());
+        state.last_bytes = bytes;
         Ok(())
     }
 }
@@ -975,6 +1025,197 @@ mod tests {
         );
     }
 
+    fn resume_with_bytes(url: &str, bytes: u64, total: u64) -> TaskResume {
+        let mut resume = TaskResume::default();
+        resume.upsert(
+            url.to_string(),
+            crate::task::FileResume {
+                url: url.to_string(),
+                final_path: "file.bin".to_string(),
+                part_path: "file.bin.part".to_string(),
+                validator: crate::task::Validator::default(),
+                total_size: Some(total),
+                segment_size: 8,
+                completed: vec![crate::range::ByteRange::new(0, bytes).unwrap()],
+                checksum: None,
+                metadata: std::collections::BTreeMap::new(),
+                updated_at_ms: 0,
+            },
+        );
+        resume
+    }
+
+    async fn checkpoint_harness(
+        dir: &std::path::Path,
+    ) -> (Arc<SidecarStore>, Task, StoreCheckpoint) {
+        let (_engine, store) = engine_with_store(dir);
+        let task = Task::new(
+            Link::new("https://example.com/file").unwrap(),
+            dir.to_path_buf(),
+            TaskOptions::default(),
+        );
+        store.save(&task).await.unwrap();
+        let checkpoint = StoreCheckpoint {
+            store: store.clone(),
+            task_id: task.id,
+            state: Default::default(),
+        };
+        (store, task, checkpoint)
+    }
+
+    #[tokio::test]
+    async fn checkpoints_are_throttled_and_flush_persists_the_latest() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, task, checkpoint) = checkpoint_harness(dir.path()).await;
+
+        checkpoint
+            .save(&resume_with_bytes("u", 10, 100))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .load(task.id)
+                .await
+                .unwrap()
+                .resume
+                .unwrap()
+                .downloaded(),
+            10
+        );
+
+        checkpoint
+            .save(&resume_with_bytes("u", 20, 100))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .load(task.id)
+                .await
+                .unwrap()
+                .resume
+                .unwrap()
+                .downloaded(),
+            10,
+            "a checkpoint inside the interval must not rewrite the sidecar"
+        );
+
+        checkpoint.flush().await.unwrap();
+        assert_eq!(
+            store
+                .load(task.id)
+                .await
+                .unwrap()
+                .resume
+                .unwrap()
+                .downloaded(),
+            20,
+            "flush must persist the latest manifest"
+        );
+    }
+
+    #[tokio::test]
+    async fn checkpoints_write_when_the_byte_threshold_is_reached() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, task, checkpoint) = checkpoint_harness(dir.path()).await;
+        let total = 100 * 1024 * 1024;
+        let threshold = 32 * 1024 * 1024;
+
+        checkpoint
+            .save(&resume_with_bytes("u", 1, total))
+            .await
+            .unwrap();
+        checkpoint
+            .save(&resume_with_bytes("u", threshold + 1, total))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .load(task.id)
+                .await
+                .unwrap()
+                .resume
+                .unwrap()
+                .downloaded(),
+            threshold + 1,
+            "a large byte delta must bypass the time throttle"
+        );
+    }
+
+    struct PausingBackend {
+        first: TaskResume,
+        second: TaskResume,
+    }
+
+    #[async_trait]
+    impl DownloadBackend for PausingBackend {
+        fn name(&self) -> &'static str {
+            "pausing"
+        }
+
+        fn capabilities(&self) -> crate::backend::BackendCapabilities {
+            crate::backend::BackendCapabilities::default()
+        }
+
+        fn supports(&self, _resource: &Resource) -> bool {
+            true
+        }
+
+        async fn download(&self, request: DownloadRequest) -> Result<DownloadOutcome> {
+            request.checkpoint.save(&self.first).await?;
+            // Inside the throttle interval: only a flush will persist this.
+            request.checkpoint.save(&self.second).await?;
+            Ok(DownloadOutcome::Paused)
+        }
+    }
+
+    #[tokio::test]
+    async fn paused_tasks_flush_the_latest_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, store) = engine_with_store(dir.path());
+        let mut task = Task::new(
+            Link::new("https://example.com/file").unwrap(),
+            dir.path().to_path_buf(),
+            TaskOptions::default(),
+        );
+        task.state = TaskState::Running;
+        store.save(&task).await.unwrap();
+
+        let options = Config::default()
+            .resolve(&task.destination, &task.options)
+            .unwrap();
+        let resource = Resource::http_file(
+            url::Url::parse("https://example.com/file").unwrap(),
+            options.request.clone(),
+            None,
+        )
+        .unwrap();
+        let request = DownloadRequest {
+            task_id: task.id,
+            resource,
+            destination: task.destination.clone(),
+            options: options.clone(),
+            resume: None,
+            cancel: CancellationToken::new(),
+            events: EventSink::default(),
+            checkpoint: Arc::new(StoreCheckpoint {
+                store: store.clone(),
+                task_id: task.id,
+                state: tokio::sync::Mutex::new(CheckpointState::default()),
+            }),
+        };
+        let backend = Arc::new(PausingBackend {
+            first: resume_with_bytes("u", 10, 100),
+            second: resume_with_bytes("u", 20, 100),
+        });
+
+        let task = engine
+            .run_attempts(&request, backend, &options)
+            .await
+            .unwrap();
+        assert_eq!(task.state, TaskState::Paused);
+        assert_eq!(task.resume.unwrap().downloaded(), 20);
+    }
+
     struct CountingBackend {
         calls: Arc<std::sync::atomic::AtomicUsize>,
     }
@@ -1053,6 +1294,7 @@ mod tests {
             checkpoint: Arc::new(StoreCheckpoint {
                 store: store.clone(),
                 task_id: task.id,
+                state: tokio::sync::Mutex::new(CheckpointState::default()),
             }),
         };
 
