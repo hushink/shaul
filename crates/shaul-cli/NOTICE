@@ -660,15 +660,15 @@ Apache License 2.0
 ================================================================================
 
 Used by:
-- shaul 1.4.0 - https://github.com/hushink/shaul
-- shaul-bt 1.4.0 - https://github.com/hushink/shaul
-- shaul-cli 1.4.0 - https://github.com/hushink/shaul
-- shaul-core 1.4.0 - https://github.com/hushink/shaul
-- shaul-dash 1.4.0 - https://github.com/hushink/shaul
-- shaul-ftp 1.4.0 - https://github.com/hushink/shaul
-- shaul-hls 1.4.0 - https://github.com/hushink/shaul
-- shaul-http 1.4.0 - https://github.com/hushink/shaul
-- shaul-hub 1.4.0 - https://github.com/hushink/shaul
+- shaul 2.0.0 - https://github.com/hushink/shaul
+- shaul-bt 2.0.0 - https://github.com/hushink/shaul
+- shaul-cli 2.0.0 - https://github.com/hushink/shaul
+- shaul-core 2.0.0 - https://github.com/hushink/shaul
+- shaul-dash 2.0.0 - https://github.com/hushink/shaul
+- shaul-ftp 2.0.0 - https://github.com/hushink/shaul
+- shaul-hls 2.0.0 - https://github.com/hushink/shaul
+- shaul-http 2.0.0 - https://github.com/hushink/shaul
+- shaul-hub 2.0.0 - https://github.com/hushink/shaul
 - chardetng 1.0.0 - https://github.com/hsivonen/chardetng
 - encode_unicode 1.0.0 - https://github.com/tormol/encode_unicode
 - encoding_rs 0.8.44 - https://github.com/hsivonen/encoding_rs

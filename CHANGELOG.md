@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0](https://github.com/hushink/shaul/compare/shaul-v1.4.0...shaul-v2.0.0) - 2026-12-02
+
+### Added
+
+- harden transfer security and add network controls
+- *(core)* store resume manifests in per-task files
+- *(core)* declare TaskStore run-lock support
+- *(core)* report per-file download states
+- add CA certificate support and test TLS/proxy paths
+- *(core)* [**breaking**] default config and state paths to ~/.shaul
+
+### Fixed
+
+- *(core)* saturate range splitting at u64::MAX
+- harden archive extraction and resume reuse
+- *(core)* reject resuming a running task
+- *(core)* make ParserRegistry first-claim authoritative
+- *(http)* accept HTTP-date Retry-After headers
+- *(dash)* cap total segments across Periods
+- *(cli)* redact bearer and provider tokens in messages
+
+### Other
+
+- *(licenses)* cover new targets and refresh notices
+- *(core)* clamp the extraction space budget
+- *(core)* throttle resume checkpoints and flush on pause
+- share HLS/DASH/Hub client helpers
+- share HLS/DASH path and origin helpers
+- share HLS/DASH segment checkpoint and concat helpers
+- *(http)* cover HTTPS CONNECT through a proxy
+- *(http)* fetch whole media segments without a Range probe
+
 ## [1.4.0](https://github.com/hushink/shaul/compare/shaul-v1.3.0...shaul-v1.4.0) - 2026-11-30
 
 ### Other
