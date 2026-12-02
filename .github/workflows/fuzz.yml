@@ -2,6 +2,9 @@ name: Fuzz
 
 on:
   workflow_dispatch:
+  pull_request:
+    paths:
+      - "fuzz/**"
   schedule:
     # Weekly short fuzz run on Monday 04:00 UTC.
     - cron: "0 4 * * 1"
