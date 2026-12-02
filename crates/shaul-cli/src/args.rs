@@ -17,7 +17,7 @@ use crate::support::{
     disable_help_subcommand = true
 )]
 pub struct Cli {
-    /// Path to config.toml (overrides SHAUL_CONFIG and the platform default)
+    /// Path to config.toml (overrides SHAUL_CONFIG and the ~/.shaul default)
     #[arg(long, global = true, value_name = "PATH")]
     pub config: Option<PathBuf>,
 

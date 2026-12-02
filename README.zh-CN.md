@@ -292,10 +292,11 @@ size 的文件可以从内容寻址缓存复用。命中会再次校验；只有
 CLI 参数 > 配置文件 > 环境变量 > 默认值
 ```
 
-`shaul config path` 打印实际路径；`--config PATH` 或 `SHAUL_CONFIG` 可覆盖；
-`shaul config init|show|get|set|edit` 管理配置。未知键会被拒绝；配置文件以
-原子方式写入，在 Unix 上权限为 0600。`config set` 会原地修改文件，保留注释和
-键顺序。
+`shaul config path` 打印实际路径；`--config PATH` 或 `SHAUL_CONFIG` 可覆盖。
+默认路径为 `~/.shaul/config.toml`，任务状态默认保存在 `~/.shaul/tasks`，
+缓存默认位于 `~/.shaul/cache`。`shaul config init|show|get|set|edit` 管理配置。
+未知键会被拒绝；配置文件以原子方式写入，在 Unix 上权限为 0600。
+`config set` 会原地修改文件，保留注释和键顺序。
 
 ```toml
 [download]

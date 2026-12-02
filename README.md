@@ -315,10 +315,12 @@ CLI flags > config file > environment variables > defaults
 ```
 
 `shaul config path` prints the resolved config path. `--config PATH` or
-`SHAUL_CONFIG` overrides it. `shaul config init|show|get|set|edit` manage the
-file. Unknown keys are rejected, and the file is written atomically; on Unix
-it is created with mode 0600. `config set` edits the file in place and
-preserves comments and key order.
+`SHAUL_CONFIG` overrides it. The default is `~/.shaul/config.toml`; task state
+defaults to `~/.shaul/tasks` and caches to `~/.shaul/cache`.
+`shaul config init|show|get|set|edit` manage the file. Unknown keys are
+rejected, and the file is written atomically; on Unix it is created with mode
+0600. `config set` edits the file in place and preserves comments and key
+order.
 
 ```toml
 [download]

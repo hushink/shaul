@@ -92,7 +92,7 @@ headers are stored in the sidecar; prefer `${env:NAME}` placeholders.
 It is an opt-in cache for files with a known checksum and size, independent of
 the Hub provider cache. Enable it with `download.content_cache = true`,
 `SHAUL_CONTENT_CACHE=1`, `--content-cache`, or `TaskOptions::content_cache`.
-The root defaults to the platform cache directory and can be changed with
+The root defaults to `~/.shaul/cache/content` and can be changed with
 `download.content_cache_dir` / `SHAUL_CONTENT_CACHE_DIR`.
 
 A hit is re-hashed before use; corrupt or truncated entries are discarded. New
@@ -291,8 +291,9 @@ default priority is 0.
 
 **CLI flags > config file > environment variables > defaults.**
 
-`shaul config path` prints the resolved file. `--config PATH` or
-`SHAUL_CONFIG` overrides the location. Common environment variables include
+`shaul config path` prints the resolved file (default
+`~/.shaul/config.toml`). `--config PATH` or `SHAUL_CONFIG` overrides the
+location. Common environment variables include
 `SHAUL_DIR`, `SHAUL_CONNECTIONS`, `SHAUL_RATE_LIMIT`, `SHAUL_FILE_JOBS`,
 `SHAUL_CONTENT_CACHE`, `SHAUL_CONTENT_CACHE_DIR`, `SHAUL_DISK_SPACE_CHECK`,
 `SHAUL_PER_HOST_ACTIVE`, `SHAUL_PER_HOST_RATE_LIMIT`, `SHAUL_GLOBAL`,

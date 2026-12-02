@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
-use directories::{BaseDirs, ProjectDirs};
+use directories::BaseDirs;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
@@ -25,7 +25,7 @@ pub struct Config {
     pub hub: HubConfig,
     /// BitTorrent backend settings.
     pub bt: BtConfig,
-    /// Directory for task sidecars; defaults to the platform data directory.
+    /// Directory for task sidecars; defaults to `~/.shaul/tasks`.
     pub state_dir: Option<PathBuf>,
     /// Default headers applied to every request; values may use `${env:NAME}`
     /// placeholders.
@@ -278,20 +278,17 @@ pub struct ResolvedOptions {
 }
 
 impl Config {
-    /// Platform default config file path (`config.toml` in the user config
-    /// directory).
+    /// Default config file path (`~/.shaul/config.toml`).
     pub fn default_config_path() -> Result<PathBuf> {
-        let dirs = project_dirs()?;
-        Ok(dirs.config_dir().join("config.toml"))
+        Ok(shaul_home()?.join("config.toml"))
     }
 
-    /// Platform default directory for task sidecars.
+    /// Default directory for task sidecars (`~/.shaul/tasks`).
     pub fn default_state_dir() -> Result<PathBuf> {
-        let dirs = project_dirs()?;
-        Ok(dirs.data_dir().join("tasks"))
+        Ok(shaul_home()?.join("tasks"))
     }
 
-    /// Configured state directory, or the platform default.
+    /// Configured state directory, or `~/.shaul/tasks`.
     pub fn state_dir(&self) -> Result<PathBuf> {
         match &self.state_dir {
             Some(dir) => Ok(dir.clone()),
@@ -314,24 +311,24 @@ impl Config {
             .join("hub"))
     }
 
-    /// Resolved ModelScope cache root: configured override or the platform
-    /// cache directory.
+    /// Resolved ModelScope cache root: configured override or
+    /// `~/.shaul/cache/modelscope`.
     pub fn modelscope_cache_dir(&self) -> Result<PathBuf> {
         if let Some(dir) = &self.hub.modelscope_cache {
             return Ok(dir.clone());
         }
-        Ok(project_dirs()?.cache_dir().join("modelscope"))
+        Ok(shaul_home()?.join("cache").join("modelscope"))
     }
 
-    /// Resolved content-addressed cache root: configured override or the
-    /// platform cache directory under `shaul/content`.
+    /// Resolved content-addressed cache root: configured override or
+    /// `~/.shaul/cache/content`.
     pub fn content_cache_dir(&self) -> Result<PathBuf> {
         if let Some(dir) = &self.download.content_cache_dir
             && !dir.as_os_str().is_empty()
         {
             return Ok(dir.clone());
         }
-        Ok(project_dirs()?.cache_dir().join("content"))
+        Ok(shaul_home()?.join("cache").join("content"))
     }
 
     /// Resolve the proxy mode from `network.proxy`. An empty configured value
@@ -362,7 +359,7 @@ impl Config {
     }
 
     /// Resolve the config path from an explicit argument, `SHAUL_CONFIG`, or
-    /// the platform default.
+    /// `~/.shaul/config.toml`.
     pub fn resolve_path(explicit: Option<&Path>) -> Result<PathBuf> {
         if let Some(path) = explicit {
             return Ok(path.to_path_buf());
@@ -864,9 +861,10 @@ impl Config {
     }
 }
 
-fn project_dirs() -> Result<ProjectDirs> {
-    ProjectDirs::from("", "", "shaul")
-        .ok_or_else(|| Error::Config("cannot determine platform config directory".to_string()))
+fn shaul_home() -> Result<PathBuf> {
+    let base = BaseDirs::new()
+        .ok_or_else(|| Error::Config("cannot determine home directory".to_string()))?;
+    Ok(base.home_dir().join(".shaul"))
 }
 
 fn env(name: &str) -> Option<String> {
@@ -1204,6 +1202,25 @@ mod tests {
         let partial: PartialConfig = toml::from_str("[download]\nconnections = 11\n").unwrap();
         partial.apply(&mut config).unwrap();
         assert_eq!(config.download.connections, 11);
+    }
+
+    #[test]
+    fn default_paths_use_home_dot_shaul() {
+        let home = BaseDirs::new().unwrap().home_dir().to_path_buf();
+        let root = home.join(".shaul");
+        assert_eq!(
+            Config::default_config_path().unwrap(),
+            root.join("config.toml")
+        );
+        assert_eq!(Config::default_state_dir().unwrap(), root.join("tasks"));
+        assert_eq!(
+            Config::default().content_cache_dir().unwrap(),
+            root.join("cache").join("content")
+        );
+        assert_eq!(
+            Config::default().modelscope_cache_dir().unwrap(),
+            root.join("cache").join("modelscope")
+        );
     }
 
     #[test]

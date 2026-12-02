@@ -60,7 +60,7 @@ async fn build_engine() -> shaul::Result<()> {
 }
 ```
 
-`Config::default()` writes task sidecars under the platform data directory.
+`Config::default()` writes task sidecars under `~/.shaul/tasks`.
 `Config::load` reads the same sources as the CLI:
 
 ```rust
@@ -133,7 +133,7 @@ is known and fails the task before transferring if free space is insufficient.
 
 `download.content_cache` is opt-in and only applies when both a checksum and a
 size are known. Set `download.content_cache_dir` to move the cache away from
-the platform cache directory. The same switch is available per task as
+`~/.shaul/cache`. The same switch is available per task as
 `TaskOptions::content_cache`.
 
 ```rust

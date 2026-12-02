@@ -124,8 +124,8 @@ SegmentTemplate；动态录制使用同样的 `--live-duration` / `--live-segmen
 优先级为 **命令行参数 > 配置文件 > 环境变量 > 默认值**。
 
 `shaul config path` 打印解析后的配置路径。`--config PATH` 或 `SHAUL_CONFIG`
-可覆盖它。任务状态保存在每用户的数据目录中；同一时间只有一个
-`shaul run` worker 持有某个状态目录。
+可覆盖它；默认路径为 `~/.shaul/config.toml`。任务状态保存在
+`~/.shaul/tasks`；同一时间只有一个 `shaul run` worker 持有某个状态目录。
 
 在 Unix 上，任务 sidecar 以 0600 权限写入。从环境变量或官方凭据文件读取的
 provider token 永不持久化。`--json` 输出会对敏感请求头做脱敏，并从任务视图

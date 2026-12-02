@@ -103,6 +103,19 @@ fn reports_version_and_config_path() {
 }
 
 #[test]
+fn default_config_path_uses_home_dot_shaul() {
+    let output = run(shaul().args(["config", "path"]));
+    let printed = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let expected = shaul::Config::default_config_path().unwrap();
+    assert_eq!(printed, expected.to_string_lossy());
+    assert!(
+        expected.ends_with(std::path::Path::new(".shaul").join("config.toml")),
+        "config path should live under ~/.shaul: {}",
+        expected.display()
+    );
+}
+
+#[test]
 fn config_file_wins_over_environment() {
     let dir = tempfile::tempdir().unwrap();
     let path = write_config(&dir, "connections = 11\nper_host = 12\n");
