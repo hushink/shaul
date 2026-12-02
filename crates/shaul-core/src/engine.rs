@@ -258,6 +258,7 @@ impl DownloadEngine {
                     }
                     task.state = TaskState::Running;
                     task.error = None;
+                    mark_unfinished_files(task, FileState::Downloading);
                     Ok(())
                 }),
             )
@@ -544,7 +545,7 @@ impl DownloadEngine {
                     task.resume = None;
                     for file in &mut task.files {
                         file.downloaded = 0;
-                        file.state = FileState::Pending;
+                        file.state = FileState::Downloading;
                     }
                     Ok(())
                 }),
@@ -570,6 +571,7 @@ impl DownloadEngine {
                     if task.state == TaskState::Running {
                         task.state = TaskState::Failed;
                         task.error = Some(stored.clone());
+                        mark_unfinished_files(task, FileState::Failed);
                     }
                     Ok(())
                 }),
@@ -600,6 +602,7 @@ impl DownloadEngine {
                         id,
                         Box::new(|task| {
                             task.state = TaskState::Paused;
+                            reset_downloading_files(task);
                             Ok(())
                         }),
                     )
@@ -656,6 +659,7 @@ impl DownloadEngine {
                         if task.state == TaskState::Running {
                             task.state = TaskState::Pending;
                         }
+                        reset_downloading_files(task);
                         Ok(())
                     }),
                 )
@@ -685,6 +689,7 @@ impl DownloadEngine {
                         return Err(Error::InvalidState("task already completed".to_string()));
                     }
                     task.state = TaskState::Paused;
+                    reset_downloading_files(task);
                     Ok(())
                 }),
             )
@@ -710,6 +715,7 @@ impl DownloadEngine {
                         return Err(Error::InvalidState("task already completed".to_string()));
                     }
                     task.state = TaskState::Cancelled;
+                    reset_downloading_files(task);
                     Ok(())
                 }),
             )
@@ -738,6 +744,7 @@ impl DownloadEngine {
                     }
                     task.state = TaskState::Pending;
                     task.error = None;
+                    reset_downloading_files(task);
                     Ok(())
                 }),
             )
@@ -778,6 +785,22 @@ fn required_download_bytes(request: &DownloadRequest) -> Option<u64> {
         })
         .unwrap_or(0);
     Some(total.saturating_sub(completed))
+}
+
+fn mark_unfinished_files(task: &mut Task, state: FileState) {
+    for file in &mut task.files {
+        if file.state != FileState::Completed {
+            file.state = state.clone();
+        }
+    }
+}
+
+fn reset_downloading_files(task: &mut Task) {
+    for file in &mut task.files {
+        if file.state == FileState::Downloading {
+            file.state = FileState::Pending;
+        }
+    }
 }
 
 fn pending_task_ids(mut tasks: Vec<Task>) -> Vec<TaskId> {
@@ -883,7 +906,7 @@ fn _assert_resource(_: &Resource) {}
 mod tests {
     use super::*;
     use crate::link::Link;
-    use crate::parser::ParserRegistry;
+    use crate::parser::{LinkParser, ParserRegistry};
     use crate::store::SidecarStore;
     use crate::task::VerifyMode;
 
@@ -1139,6 +1162,142 @@ mod tests {
             threshold + 1,
             "a large byte delta must bypass the time throttle"
         );
+    }
+
+    struct SingleFileParser;
+
+    #[async_trait]
+    impl LinkParser for SingleFileParser {
+        fn name(&self) -> &'static str {
+            "single"
+        }
+
+        fn supports(&self, _link: &Link) -> bool {
+            true
+        }
+
+        async fn parse(&self, link: &Link, options: &ParseOptions) -> Result<Resource> {
+            Resource::http_file(
+                url::Url::parse(link.as_str()).unwrap(),
+                options.request.clone(),
+                None,
+            )
+        }
+    }
+
+    struct RecordingBackend {
+        store: Arc<SidecarStore>,
+        observed: Arc<std::sync::Mutex<Option<FileState>>>,
+    }
+
+    #[async_trait]
+    impl DownloadBackend for RecordingBackend {
+        fn name(&self) -> &'static str {
+            "recording"
+        }
+
+        fn capabilities(&self) -> crate::backend::BackendCapabilities {
+            crate::backend::BackendCapabilities::default()
+        }
+
+        fn supports(&self, _resource: &Resource) -> bool {
+            true
+        }
+
+        async fn download(&self, request: DownloadRequest) -> Result<DownloadOutcome> {
+            let task = self.store.load(request.task_id).await?;
+            *self.observed.lock().unwrap() = task.files.first().map(|file| file.state.clone());
+            Err(Error::Backend("boom".to_string()))
+        }
+    }
+
+    #[tokio::test]
+    async fn file_states_track_downloading_and_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let observed = Arc::new(std::sync::Mutex::new(None));
+        let (engine, store) = {
+            let store = Arc::new(SidecarStore::new(dir.path()).unwrap());
+            let backend = Arc::new(RecordingBackend {
+                store: store.clone(),
+                observed: observed.clone(),
+            });
+            let router = Router::new(
+                ParserRegistry::new().with(Arc::new(SingleFileParser)),
+                vec![backend],
+            );
+            let engine = DownloadEngine::new(Arc::new(router), store.clone(), Config::default());
+            (engine, store)
+        };
+        let task = engine
+            .add(
+                Link::new("https://example.com/file.bin").unwrap(),
+                dir.path().to_path_buf(),
+                TaskOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        engine.run_task(task.id).await.unwrap_err();
+
+        assert_eq!(
+            *observed.lock().unwrap(),
+            Some(FileState::Downloading),
+            "the backend must observe Downloading while the run is active"
+        );
+        let task = store.load(task.id).await.unwrap();
+        assert_eq!(task.state, TaskState::Failed);
+        assert_eq!(task.files[0].state, FileState::Failed);
+    }
+
+    #[tokio::test]
+    async fn pause_and_cancel_reset_downloading_files_to_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SidecarStore::new(dir.path()).unwrap());
+        let backend = Arc::new(RecordingBackend {
+            store: store.clone(),
+            observed: Arc::new(std::sync::Mutex::new(None)),
+        });
+        let router = Router::new(
+            ParserRegistry::new().with(Arc::new(SingleFileParser)),
+            vec![backend],
+        );
+        let engine = DownloadEngine::new(Arc::new(router), store.clone(), Config::default());
+        let task = engine
+            .add(
+                Link::new("https://example.com/file.bin").unwrap(),
+                dir.path().to_path_buf(),
+                TaskOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        store
+            .update(
+                task.id,
+                Box::new(|task| {
+                    task.state = TaskState::Running;
+                    task.files[0].state = FileState::Downloading;
+                    Ok(())
+                }),
+            )
+            .await
+            .unwrap();
+        let paused = engine.pause(task.id).await.unwrap();
+        assert_eq!(paused.files[0].state, FileState::Pending);
+
+        store
+            .update(
+                task.id,
+                Box::new(|task| {
+                    task.state = TaskState::Running;
+                    task.files[0].state = FileState::Downloading;
+                    Ok(())
+                }),
+            )
+            .await
+            .unwrap();
+        let cancelled = engine.cancel(task.id).await.unwrap();
+        assert_eq!(cancelled.files[0].state, FileState::Pending);
     }
 
     struct PausingBackend {
