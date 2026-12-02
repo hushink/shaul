@@ -10,3 +10,6 @@ __pycache__/
 .ruff_cache/
 *.shaul.part
 .shaul/
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts
