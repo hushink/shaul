@@ -96,6 +96,10 @@ The full request type and extension guide are in [extending.md](extending.md).
 - A terminal checksum mismatch quarantines the output as `<name>.shaul.failed`.
 - Checkpoints sync the partial file before the sidecar records the completed
   ranges.
+- Resume manifests live in `<task-id>.resume.json` next to the task sidecar and
+  are written under a per-task lock, so checkpoints do not rewrite task
+  metadata or contend on the global store lock.
+- Legacy inline manifests are migrated to the separate file on the next save.
 - Sidecar writes are throttled to at most one per second or every 32 MiB; the
   engine flushes the latest manifest on pause, cancel and failure.
 - Tasks are claimed atomically and protected by a per-task OS lock; a second

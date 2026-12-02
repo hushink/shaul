@@ -843,18 +843,7 @@ struct StoreCheckpoint {
 
 impl StoreCheckpoint {
     async fn write(&self, resume: &TaskResume) -> Result<()> {
-        let resume = resume.clone();
-        self.store
-            .update(
-                self.task_id,
-                Box::new(move |task| {
-                    task.resume = Some(resume.clone());
-                    task.refresh_from_resume();
-                    Ok(())
-                }),
-            )
-            .await?;
-        Ok(())
+        self.store.save_resume(self.task_id, Some(resume)).await
     }
 }
 
