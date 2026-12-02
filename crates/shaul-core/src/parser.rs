@@ -73,27 +73,89 @@ impl ParserRegistry {
         self.parsers.is_empty()
     }
 
-    /// Try parsers in registration order. A parser that claims a link but
-    /// fails does not prevent a later parser from being tried.
+    /// Parses `link` with the first parser that claims it. A claimed link is
+    /// authoritative: a parse error is returned instead of asking later
+    /// parsers, so a Hub metadata failure cannot silently fall through to a
+    /// generic HTTP download.
     pub async fn parse(&self, link: &Link, options: &ParseOptions) -> Result<Resource> {
-        let mut last_error = None;
-        let mut claimed = false;
+        self.parse_claimed(link, options)
+            .await?
+            .map(|(_, resource)| resource)
+            .ok_or_else(|| Error::NoParser(link.to_string()))
+    }
+
+    /// Returns the first claiming parser's name and resource, or `None` when
+    /// no parser claimed the link.
+    pub(crate) async fn parse_claimed(
+        &self,
+        link: &Link,
+        options: &ParseOptions,
+    ) -> Result<Option<(&'static str, Resource)>> {
         for parser in &self.parsers {
-            if !parser.supports(link) {
-                continue;
-            }
-            claimed = true;
-            match parser.parse(link, options).await {
-                Ok(resource) => return Ok(resource),
-                Err(error) => last_error = Some(error),
+            if parser.supports(link) {
+                let resource = parser.parse(link, options).await?;
+                return Ok(Some((parser.name(), resource)));
             }
         }
-        Err(last_error.unwrap_or_else(|| {
-            if claimed {
-                Error::InvalidLink(link.to_string())
-            } else {
-                Error::NoParser(link.to_string())
-            }
-        }))
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FailingParser;
+
+    #[async_trait]
+    impl LinkParser for FailingParser {
+        fn name(&self) -> &'static str {
+            "failing"
+        }
+
+        fn supports(&self, _link: &Link) -> bool {
+            true
+        }
+
+        async fn parse(&self, _link: &Link, _options: &ParseOptions) -> Result<Resource> {
+            Err(Error::Backend("first claimed".to_string()))
+        }
+    }
+
+    struct SuccessParser;
+
+    #[async_trait]
+    impl LinkParser for SuccessParser {
+        fn name(&self) -> &'static str {
+            "success"
+        }
+
+        fn supports(&self, _link: &Link) -> bool {
+            true
+        }
+
+        async fn parse(&self, link: &Link, options: &ParseOptions) -> Result<Resource> {
+            Resource::http_file(
+                url::Url::parse(link.as_str()).unwrap(),
+                options.request.clone(),
+                None,
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn first_claiming_parser_is_authoritative() {
+        let registry = ParserRegistry::new()
+            .with(Arc::new(FailingParser))
+            .with(Arc::new(SuccessParser));
+        let link = Link::new("https://example.com/file").unwrap();
+        let error = registry
+            .parse(&link, &ParseOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("first claimed"),
+            "unexpected error: {error}"
+        );
     }
 }
