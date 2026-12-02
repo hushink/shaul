@@ -20,7 +20,7 @@ pub fn ensure_free_space(destination: &Path, required: u64) -> Result<()> {
     let Some(probe) = nearest_existing_path(start) else {
         return Ok(());
     };
-    let available = match fs2::available_space(&probe) {
+    let available = match fs4::available_space(&probe) {
         Ok(available) => available,
         Err(error) => {
             tracing::debug!(path = %probe.display(), %error, "could not determine free disk space");

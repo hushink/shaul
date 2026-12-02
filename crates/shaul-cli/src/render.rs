@@ -9,6 +9,21 @@ use tokio_util::sync::CancellationToken;
 
 use crate::support::{human_bytes, redact_link_text, redact_message, short_id};
 
+/// Replaces control characters so remote filenames cannot inject terminal
+/// escape sequences into human-readable output.
+pub(crate) fn printable(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                '\u{FFFD}'
+            } else {
+                character
+            }
+        })
+        .collect()
+}
+
 pub fn spawn(
     json: bool,
     quiet: bool,
@@ -143,7 +158,7 @@ async fn render_plain(
                     eprintln!(
                         "[{}] {}{}{}  {}/s",
                         short_id(&entry.task_id),
-                        entry.file,
+                        printable(&entry.file),
                         total,
                         percent,
                         human_bytes(speed)
@@ -159,7 +174,11 @@ async fn render_plain(
                 } => {
                     progress.remove(&format!("{task_id}:{file}"));
                     if !quiet {
-                        println!("[{}] saved {}", short_id(&task_id), path.display());
+                        println!(
+                            "[{}] saved {}",
+                            short_id(&task_id),
+                            printable(&path.to_string_lossy())
+                        );
                     }
                 }
                 EventKind::TaskCompleted {
@@ -274,7 +293,7 @@ async fn render_progress(
                         let _ = multi.println(format!(
                             "[{}] saved {}",
                             short_id(&task_id),
-                            path.display()
+                            printable(&path.to_string_lossy())
                         ));
                     }
                     EventKind::ExtractionStarted {
@@ -283,9 +302,10 @@ async fn render_progress(
                         target,
                     } => {
                         let _ = multi.println(format!(
-                            "[{}] extracting {file} -> {}",
+                            "[{}] extracting {} -> {}",
                             short_id(&task_id),
-                            target.display()
+                            printable(&file),
+                            printable(&target.to_string_lossy())
                         ));
                     }
                     EventKind::ExtractionCompleted {
@@ -297,7 +317,7 @@ async fn render_progress(
                         let _ = multi.println(format!(
                             "[{}] extracted {files_extracted} file(s) to {}",
                             short_id(&task_id),
-                            target.display()
+                            printable(&target.to_string_lossy())
                         ));
                     }
                     EventKind::VerificationCompleted {
@@ -307,8 +327,9 @@ async fn render_progress(
                         actual,
                     } => {
                         let _ = multi.println(format!(
-                            "[{}] checksum mismatch for {file}: {actual}",
-                            short_id(&task_id)
+                            "[{}] checksum mismatch for {}: {actual}",
+                            short_id(&task_id),
+                            printable(&file)
                         ));
                     }
                     EventKind::TaskCompleted {
@@ -370,7 +391,20 @@ fn new_bar(multi: &MultiProgress, file: &str, total: Option<u64>) -> ProgressBar
         .unwrap_or_else(|_| ProgressStyle::default_bar())
         .progress_chars("=>-");
     pb.set_style(style);
-    pb.set_message(file.to_string());
+    pb.set_message(printable(file));
     pb.enable_steady_tick(Duration::from_millis(100));
     pb
+}
+
+#[cfg(test)]
+mod tests {
+    use super::printable;
+
+    #[test]
+    fn replaces_control_characters_for_terminal_output() {
+        let rendered = printable("safe\u{1b}[31mtext\nline");
+        assert!(!rendered.contains('\u{1b}'));
+        assert!(!rendered.contains('\n'));
+        assert!(rendered.contains('\u{FFFD}'));
+    }
 }

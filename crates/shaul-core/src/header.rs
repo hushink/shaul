@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 
 use http::{HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 use crate::error::{Error, Result};
 
@@ -187,6 +188,33 @@ impl RequestOptions {
             && self.body.is_none()
     }
 
+    /// Whether this request can be sent more than once without duplicating
+    /// server-side effects: a bodyless `GET` (the default). Requests with a
+    /// non-GET method or a body are single-shot.
+    pub fn is_replay_safe(&self) -> bool {
+        self.body.is_none()
+            && self
+                .method
+                .as_deref()
+                .is_none_or(|method| method.eq_ignore_ascii_case("GET"))
+    }
+
+    /// Adapts these options for a request to `target`. When `target` is
+    /// cross-origin relative to `trust` and `allow_cross_origin_auth` is
+    /// false, credentials and credential-bearing headers are removed.
+    pub fn for_origin(&self, trust: &Url, target: &Url) -> Self {
+        if self.allow_cross_origin_auth || trust.origin() == target.origin() {
+            return self.clone();
+        }
+        let sensitive = self.sensitive_header_names();
+        let mut filtered = self.clone();
+        filtered
+            .headers
+            .retain(|header| !sensitive.contains(&header.name.to_ascii_lowercase()));
+        filtered.auth = None;
+        filtered
+    }
+
     /// Merge global defaults with task overrides. Task headers win on name
     /// collisions (case-insensitive). Task-level auth wins over a default
     /// `Authorization` header, while an explicit task `Authorization` header
@@ -224,12 +252,18 @@ impl RequestOptions {
 
     /// Header names that must never be forwarded across origins.
     pub fn sensitive_header_names(&self) -> BTreeSet<String> {
-        self.headers
+        let mut names: BTreeSet<String> = self
+            .headers
             .iter()
             .filter(|header| header.is_sensitive())
             .map(|header| header.name.to_ascii_lowercase())
-            .chain(["authorization".to_string(), "cookie".to_string()])
-            .collect()
+            .collect();
+        if let Some(Auth::Header(header)) = &self.auth {
+            names.insert(header.name.to_ascii_lowercase());
+        }
+        names.insert("authorization".to_string());
+        names.insert("cookie".to_string());
+        names
     }
 }
 
@@ -249,6 +283,41 @@ mod tests {
     fn accepts_placeholder_header_values() {
         let header = Header::new("Authorization", "Bearer ${env:PATH}").unwrap();
         assert!(header.is_sensitive());
+    }
+
+    #[test]
+    fn sensitive_header_names_includes_auth_header() {
+        let request = RequestOptions {
+            auth: Some(Auth::Header(
+                Header::new("X-Custom-Secret", "value").unwrap(),
+            )),
+            ..RequestOptions::default()
+        };
+        assert!(request.sensitive_header_names().contains("x-custom-secret"));
+    }
+
+    #[test]
+    fn for_origin_strips_credentials_across_origins() {
+        let request = RequestOptions {
+            headers: vec![Header::new("Private-Token", "secret").unwrap()],
+            auth: Some(Auth::bearer("token")),
+            ..RequestOptions::default()
+        };
+        let trust = url::Url::parse("https://a.example/file").unwrap();
+        let same = url::Url::parse("https://a.example/other").unwrap();
+        let other = url::Url::parse("https://b.example/other").unwrap();
+
+        let kept = request.for_origin(&trust, &same);
+        assert!(kept.auth.is_some());
+        assert_eq!(kept.headers.len(), 1);
+
+        let stripped = request.for_origin(&trust, &other);
+        assert!(stripped.auth.is_none());
+        assert!(stripped.headers.is_empty());
+
+        let mut allowed = request.clone();
+        allowed.allow_cross_origin_auth = true;
+        assert!(allowed.for_origin(&trust, &other).auth.is_some());
     }
 
     #[test]

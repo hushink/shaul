@@ -26,7 +26,7 @@ shaul = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 # Optional: BitTorrent, FTP, HLS, DASH and Hugging Face Xet support.
-# shaul = { version = "1.2", features = ["bt", "dash", "ftp", "hls", "xet"] }
+# shaul = { version = "1.4", features = ["bt", "dash", "ftp", "hls", "xet"] }
 ```
 
 The async API needs a Tokio runtime. The blocking facade

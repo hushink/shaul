@@ -2,7 +2,7 @@
 
 发布由 `.github/workflows/release-plz.yml` 驱动，配置在 `release-plz.toml`。
 
-当前状态：1.3.0 已发布（2026-11-25）；九个 crate 均已在 crates.io 可见，
+当前状态：1.4.0 已发布（2026-11-30）；九个 crate 均已在 crates.io 可见，
 包括首次发布的 `shaul-hls` 与 `shaul-dash`。`shaul-ftp` 的首次发布已完成，
 trusted publishing 已接管。Xet 作为 `shaul-hub/xet` 与 `shaul/xet` 的可选
 feature 发布，没有新增顶层 crate。`shaul-hls` / `shaul-dash` 的 trusted

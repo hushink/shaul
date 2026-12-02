@@ -53,6 +53,22 @@ pub struct Cli {
     #[arg(long = "per-host-limit", global = true, value_name = "RATE")]
     pub per_host_limit: Option<String>,
 
+    /// Retry attempts for failed transfers
+    #[arg(long, global = true, value_name = "N")]
+    pub retries: Option<u32>,
+
+    /// Total request timeout in seconds
+    #[arg(long, global = true, value_name = "SECS")]
+    pub timeout: Option<u64>,
+
+    /// Connection timeout in seconds
+    #[arg(long = "connect-timeout", global = true, value_name = "SECS")]
+    pub connect_timeout: Option<u64>,
+
+    /// User-Agent header sent with every request
+    #[arg(long = "user-agent", global = true, value_name = "VALUE")]
+    pub user_agent: Option<String>,
+
     #[command(subcommand)]
     pub command: Commands,
 }

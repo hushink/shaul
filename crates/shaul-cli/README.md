@@ -87,8 +87,9 @@ Common flags: `--dir`, `--output`, `--checksum`, `--verify/--no-verify`,
 `--data-file`, `--revision`, `--include`,
 `--exclude`, `--cache/--no-cache`, `--content-cache/--no-content-cache`,
 `--file-jobs`, `--mirror`, `--priority`, `--live-duration`, `--live-segments`,
-`--global-connections`, `--per-host-active`, `--per-host-limit`, `--json`,
-`--force`, `--overwrite` and `--rename`.
+`--global-connections`, `--per-host-active`, `--per-host-limit`, `--retries`,
+`--timeout`, `--connect-timeout`, `--user-agent`, `--json`, `--force`,
+`--overwrite` and `--rename`.
 
 `pause` / `resume` / `cancel` accept several ids, or `--all`. `--all` defaults
 to pending/running/paused tasks for pause and cancel, and to paused/failed

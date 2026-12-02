@@ -58,7 +58,7 @@ impl DashClient {
         request: &RequestOptions,
         cancel: &CancellationToken,
     ) -> Result<(String, Url)> {
-        let (bytes, final_url) = self.fetch_body(url, request, cancel).await?;
+        let (bytes, final_url) = self.fetch_body(url, request, cancel, MAX_MPD_BYTES).await?;
         let text = String::from_utf8(bytes)
             .map_err(|_| Error::Backend("DASH manifest is not valid UTF-8".to_string()))?;
         Ok((text, final_url))
@@ -69,6 +69,7 @@ impl DashClient {
         url: &Url,
         request: &RequestOptions,
         cancel: &CancellationToken,
+        max_bytes: usize,
     ) -> Result<(Vec<u8>, Url)> {
         if !matches!(url.scheme(), "http" | "https") {
             return Err(Error::Backend(format!(
@@ -77,7 +78,7 @@ impl DashClient {
         }
         let mut attempt = 0u32;
         loop {
-            match self.fetch_once(url, request, cancel).await {
+            match self.fetch_once(url, request, cancel, max_bytes).await {
                 Ok(result) => return Ok(result),
                 Err(FetchError::Fatal(error)) => return Err(error),
                 Err(FetchError::Retryable(error)) => {
@@ -101,6 +102,7 @@ impl DashClient {
         url: &Url,
         request: &RequestOptions,
         cancel: &CancellationToken,
+        max_bytes: usize,
     ) -> std::result::Result<(Vec<u8>, Url), FetchError> {
         let mut current = url.clone();
         let mut headers = build_headers(request).map_err(FetchError::Fatal)?;
@@ -169,40 +171,64 @@ impl DashClient {
                 return Err(FetchError::Fatal(Error::Backend(format!("HTTP {status}"))));
             }
             if let Some(length) = response.content_length()
-                && length > MAX_MPD_BYTES as u64
+                && length > max_bytes as u64
             {
                 return Err(FetchError::Fatal(Error::Backend(format!(
                     "DASH manifest is too large: {length} bytes"
                 ))));
             }
-            let bytes = tokio::select! {
-                _ = cancel.cancelled() => return Err(FetchError::Fatal(Error::Cancelled)),
-                result = tokio::time::timeout(self.timeout, response.bytes()) => match result {
-                    Ok(bytes) => bytes.map_err(|error| {
-                        FetchError::Retryable(Error::Backend(format!(
-                            "could not read DASH response: {}",
-                            error.without_url()
-                        )))
-                    })?,
-                    Err(_) => {
-                        return Err(FetchError::Retryable(Error::Backend(
-                            "DASH request timed out while reading the response".to_string(),
-                        )));
-                    }
-                },
-            };
-            if bytes.len() > MAX_MPD_BYTES {
-                return Err(FetchError::Fatal(Error::Backend(format!(
-                    "DASH manifest is too large: {} bytes",
-                    bytes.len()
-                ))));
-            }
-            return Ok((bytes.to_vec(), current));
+            let bytes =
+                read_limited_body(response, max_bytes, self.timeout, cancel, "DASH").await?;
+            return Ok((bytes, current));
         }
         Err(FetchError::Fatal(Error::Backend(
             "too many DASH redirects".to_string(),
         )))
     }
+}
+
+async fn read_limited_body(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    label: &str,
+) -> std::result::Result<Vec<u8>, FetchError> {
+    let mut body = Vec::new();
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(FetchError::Retryable(Error::Backend(format!(
+                "{label} request timed out while reading the response"
+            ))));
+        }
+        let chunk = tokio::select! {
+            _ = cancel.cancelled() => return Err(FetchError::Fatal(Error::Cancelled)),
+            result = tokio::time::timeout(remaining, response.chunk()) => match result {
+                Ok(Ok(Some(chunk))) => chunk,
+                Ok(Ok(None)) => break,
+                Ok(Err(error)) => {
+                    return Err(FetchError::Retryable(Error::Backend(format!(
+                        "could not read {label} response: {}",
+                        error.without_url()
+                    ))));
+                }
+                Err(_) => {
+                    return Err(FetchError::Retryable(Error::Backend(format!(
+                        "{label} request timed out while reading the response"
+                    ))));
+                }
+            },
+        };
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(FetchError::Fatal(Error::Backend(format!(
+                "{label} response is too large: more than {max_bytes} bytes"
+            ))));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 fn build_headers(request: &RequestOptions) -> Result<HeaderMap> {
@@ -320,5 +346,55 @@ mod tests {
         let other = Url::parse("https://cdn.example.com/b").unwrap();
         assert!(same_origin(&left, &right));
         assert!(!same_origin(&left, &other));
+    }
+
+    async fn spawn_oversized_server() -> Url {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buffer = [0u8; 4096];
+            let _ = socket.read(&mut buffer).await;
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n",
+                )
+                .await;
+            let chunk = vec![b'a'; 4096];
+            let header = format!("{:x}\r\n", chunk.len());
+            let _ = socket.write_all(header.as_bytes()).await;
+            let _ = socket.write_all(&chunk).await;
+            let _ = socket.write_all(b"\r\n").await;
+            // Keep the connection open so a buffering reader waits for EOF.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        Url::parse(&format!("http://{addr}/manifest.mpd")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_metadata_before_buffering_it() {
+        let url = spawn_oversized_server().await;
+        let mut config = Config::default();
+        config.network.timeout_secs = 1;
+        config.network.retries = 0;
+        let client = DashClient::new(&config).unwrap();
+        let error = client
+            .fetch_body(
+                &url,
+                &RequestOptions::default(),
+                &CancellationToken::new(),
+                64,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("too large"),
+            "unexpected error: {error}"
+        );
     }
 }

@@ -5,6 +5,10 @@ use sha2::{Digest, Sha256};
 use shaul_core::{Error, Result};
 use url::Url;
 
+/// Upper bound on media segments in one playlist. A 16 MiB manifest can hold
+/// far more segments than a real stream, so reject before building them.
+const MAX_SEGMENTS: usize = 100_000;
+
 /// A parsed HLS playlist.
 #[derive(Clone, Debug)]
 #[allow(clippy::large_enum_variant)]
@@ -284,6 +288,11 @@ impl Playlist {
                     "HLS segment has no #EXTINF: {line}"
                 )));
             };
+            if media.segments.len() >= MAX_SEGMENTS {
+                return Err(Error::InvalidLink(format!(
+                    "HLS playlist has more than {MAX_SEGMENTS} segments"
+                )));
+            }
             let uri = resolve_uri(base, line)?;
             let sequence = media.media_sequence + media.segments.len() as u64;
             media.segments.push(Segment {
@@ -860,6 +869,13 @@ seg.ts
     fn rejects_non_http_uris() {
         let text = "#EXTM3U\n#EXTINF:4.0,\nfile:///tmp/seg.ts\n#EXT-X-ENDLIST\n";
         assert!(Playlist::parse(&base(), text).is_err());
+    }
+
+    #[test]
+    fn rejects_playlists_with_too_many_segments() {
+        let mut text = String::from("#EXTM3U\n");
+        text.push_str(&"#EXTINF:4.0,\nseg.ts\n".repeat(100_001));
+        assert!(Playlist::parse(&base(), &text).is_err());
     }
 
     #[test]

@@ -159,7 +159,7 @@ impl HttpBackend {
             .checksum
             .clone()
             .or_else(|| file.checksum.clone());
-        let single_shot = !is_plain_get(&request.options.request);
+        let single_shot = !request.options.request.is_replay_safe();
         if single_shot
             && let Some(outcome) = self.completed_outcome(request, file, task_resume).await?
         {
@@ -194,6 +194,22 @@ impl HttpBackend {
         for (index, url) in urls.iter().enumerate() {
             let mut candidate = file.clone();
             candidate.url = url.clone();
+            let mirror_request;
+            let request = if request.options.request.allow_cross_origin_auth
+                || url.origin() == file.url.origin()
+            {
+                request
+            } else {
+                // A mirror on another origin must not receive the primary
+                // URL's credentials or credential-bearing file headers.
+                candidate.headers.retain(|header| !header.is_sensitive());
+                mirror_request = {
+                    let mut filtered = request.clone();
+                    filtered.options.request = request.options.request.for_origin(&file.url, url);
+                    filtered
+                };
+                &mirror_request
+            };
             let probe = match self.probe(request, &candidate).await {
                 Ok(probe) => probe,
                 Err(error) if error.is_cancelled() => return Err(error),
@@ -2051,17 +2067,6 @@ fn method_is_idempotent(method: &Method) -> bool {
     )
 }
 
-/// A plain GET can be split into ranges and resumed. A non-GET method or a
-/// request body must be sent once as a single request, because replaying it
-/// for every range may duplicate server-side effects.
-fn is_plain_get(request: &shaul_core::RequestOptions) -> bool {
-    request.body.is_none()
-        && request
-            .method
-            .as_deref()
-            .is_none_or(|method| method.eq_ignore_ascii_case("GET"))
-}
-
 fn should_switch_to_get(method: &Method, status: StatusCode) -> bool {
     if method == Method::HEAD {
         return false;
@@ -2540,6 +2545,16 @@ impl Drop for TrackedPermit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reqwest_is_built_with_http2_support() {
+        // `http2_prior_knowledge` only exists when reqwest's `http2` feature
+        // is enabled.
+        let _client = reqwest::Client::builder()
+            .http2_prior_knowledge()
+            .build()
+            .unwrap();
+    }
 
     #[test]
     fn proxy_configuration_distinguishes_disabled_and_ambient() {

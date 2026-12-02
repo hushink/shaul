@@ -192,34 +192,57 @@ impl HlsClient {
                     "HLS response is too large: {length} bytes"
                 ))));
             }
-            let bytes = tokio::select! {
-                _ = cancel.cancelled() => return Err(FetchError::Fatal(Error::Cancelled)),
-                result = tokio::time::timeout(self.timeout, response.bytes()) => match result {
-                    Ok(bytes) => bytes.map_err(|error| {
-                        FetchError::Retryable(Error::Backend(format!(
-                            "could not read HLS response: {}",
-                            error.without_url()
-                        )))
-                    })?,
-                    Err(_) => {
-                        return Err(FetchError::Retryable(Error::Backend(
-                            "HLS request timed out while reading the response".to_string(),
-                        )));
-                    }
-                },
-            };
-            if bytes.len() > max_bytes {
-                return Err(FetchError::Fatal(Error::Backend(format!(
-                    "HLS response is too large: {} bytes",
-                    bytes.len()
-                ))));
-            }
-            return Ok((bytes.to_vec(), current));
+            let bytes = read_limited_body(response, max_bytes, self.timeout, cancel, "HLS").await?;
+            return Ok((bytes, current));
         }
         Err(FetchError::Fatal(Error::Backend(
             "too many HLS redirects".to_string(),
         )))
     }
+}
+
+async fn read_limited_body(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    label: &str,
+) -> std::result::Result<Vec<u8>, FetchError> {
+    let mut body = Vec::new();
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(FetchError::Retryable(Error::Backend(format!(
+                "{label} request timed out while reading the response"
+            ))));
+        }
+        let chunk = tokio::select! {
+            _ = cancel.cancelled() => return Err(FetchError::Fatal(Error::Cancelled)),
+            result = tokio::time::timeout(remaining, response.chunk()) => match result {
+                Ok(Ok(Some(chunk))) => chunk,
+                Ok(Ok(None)) => break,
+                Ok(Err(error)) => {
+                    return Err(FetchError::Retryable(Error::Backend(format!(
+                        "could not read {label} response: {}",
+                        error.without_url()
+                    ))));
+                }
+                Err(_) => {
+                    return Err(FetchError::Retryable(Error::Backend(format!(
+                        "{label} request timed out while reading the response"
+                    ))));
+                }
+            },
+        };
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(FetchError::Fatal(Error::Backend(format!(
+                "{label} response is too large: more than {max_bytes} bytes"
+            ))));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 fn build_headers(request: &RequestOptions) -> Result<HeaderMap> {
@@ -337,5 +360,55 @@ mod tests {
         let other = Url::parse("https://cdn.example.com/b").unwrap();
         assert!(same_origin(&left, &right));
         assert!(!same_origin(&left, &other));
+    }
+
+    async fn spawn_oversized_server() -> Url {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buffer = [0u8; 4096];
+            let _ = socket.read(&mut buffer).await;
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n",
+                )
+                .await;
+            let chunk = vec![b'a'; 4096];
+            let header = format!("{:x}\r\n", chunk.len());
+            let _ = socket.write_all(header.as_bytes()).await;
+            let _ = socket.write_all(&chunk).await;
+            let _ = socket.write_all(b"\r\n").await;
+            // Keep the connection open so a buffering reader waits for EOF.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        Url::parse(&format!("http://{addr}/playlist.m3u8")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_metadata_before_buffering_it() {
+        let url = spawn_oversized_server().await;
+        let mut config = Config::default();
+        config.network.timeout_secs = 1;
+        config.network.retries = 0;
+        let client = HlsClient::new(&config).unwrap();
+        let error = client
+            .fetch_body(
+                &url,
+                &RequestOptions::default(),
+                &CancellationToken::new(),
+                64,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("too large"),
+            "unexpected error: {error}"
+        );
     }
 }

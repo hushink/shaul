@@ -116,6 +116,51 @@ fn default_config_path_uses_home_dot_shaul() {
 }
 
 #[test]
+fn network_flags_override_config_and_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_config(
+        &dir,
+        "[network]\nretries = 2\ntimeout_secs = 10\nconnect_timeout_secs = 5\nuser_agent = \"file-agent\"\n",
+    );
+    for (flag, value, key, expected) in [
+        ("--retries", "7", "network.retries", "7"),
+        ("--timeout", "30", "network.timeout_secs", "30"),
+        (
+            "--connect-timeout",
+            "3",
+            "network.connect_timeout_secs",
+            "3",
+        ),
+        (
+            "--user-agent",
+            "cli-agent",
+            "network.user_agent",
+            "cli-agent",
+        ),
+    ] {
+        let output = run(shaul()
+            .args([
+                "--config",
+                path.to_str().unwrap(),
+                flag,
+                value,
+                "config",
+                "get",
+                key,
+            ])
+            .env("SHAUL_RETRIES", "9")
+            .env("SHAUL_TIMEOUT_SECS", "99")
+            .env("SHAUL_CONNECT_TIMEOUT_SECS", "99")
+            .env("SHAUL_USER_AGENT", "env-agent"));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            expected,
+            "{flag} should win over config and environment"
+        );
+    }
+}
+
+#[test]
 fn config_file_wins_over_environment() {
     let dir = tempfile::tempdir().unwrap();
     let path = write_config(&dir, "connections = 11\nper_host = 12\n");

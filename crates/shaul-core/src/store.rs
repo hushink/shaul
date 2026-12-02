@@ -2,7 +2,6 @@ use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
-use fs2::FileExt;
 use serde_json::Error as JsonError;
 
 use crate::error::{Error, Result};
@@ -72,10 +71,16 @@ pub struct SidecarStore {
 
 impl SidecarStore {
     /// Creates a store rooted at `root`, creating the directory if it does not
-    /// exist yet.
+    /// exist yet. On Unix the directory is restricted to mode 0700 because
+    /// sidecars can contain credentials and request bodies.
     pub fn new(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
         std::fs::create_dir_all(&root)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
+        }
         Ok(Self { root })
     }
 
@@ -99,26 +104,23 @@ impl SidecarStore {
             .write(true)
             .truncate(false)
             .open(self.lock_path())?;
-        lock.lock_exclusive()?;
+        lock.lock()?;
         let result = f();
-        let _ = FileExt::unlock(&lock);
+        let _ = lock.unlock();
         result
     }
 
     fn save_sync(&self, task: &Task) -> Result<()> {
         let path = self.task_path(task.id);
-        let temp = self.root.join(format!("{}.json.tmp", task.id));
+        let temp = self
+            .root
+            .join(format!("{}.json.{}.tmp", task.id, uuid::Uuid::new_v4()));
         let data = serde_json::to_vec_pretty(task)?;
         {
-            let mut file = File::create(&temp)?;
+            let mut file = create_private_temp_file(&temp)?;
             use std::io::Write;
             file.write_all(&data)?;
             file.sync_all()?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600));
-            }
         }
         // `rename` replaces an existing file atomically on Unix and on Windows
         // (MoveFileEx with MOVEFILE_REPLACE_EXISTING). Deleting the destination
@@ -207,21 +209,15 @@ impl SidecarStore {
             .write(true)
             .truncate(false)
             .open(&path)?;
-        match file.try_lock_exclusive() {
+        match file.try_lock() {
             Ok(()) => {
                 let guard: RunLockGuard = Box::new(RunLock { _file: file });
                 Ok(Some(guard))
             }
-            Err(error) if lock_is_contended(&error) => Ok(None),
-            Err(error) => Err(Error::Io(error)),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(error)) => Err(Error::Io(error)),
         }
     }
-}
-
-fn lock_is_contended(error: &std::io::Error) -> bool {
-    error.kind() == std::io::ErrorKind::WouldBlock
-        || (error.raw_os_error().is_some()
-            && error.raw_os_error() == fs2::lock_contended_error().raw_os_error())
 }
 
 struct RunLock {
@@ -281,6 +277,19 @@ impl TaskStore for SidecarStore {
     }
 }
 
+/// Creates a new temporary sidecar file that only the current user can read on
+/// Unix. `create_new` also prevents two writers from sharing a temp path.
+fn create_private_temp_file(path: &Path) -> Result<File> {
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    Ok(options.open(path)?)
+}
+
 #[allow(dead_code)]
 fn _assert_json_error(_: JsonError) {}
 
@@ -289,6 +298,48 @@ mod tests {
     use super::*;
     use crate::link::Link;
     use crate::task::{Task, TaskOptions, TaskState};
+
+    #[test]
+    fn temporary_sidecars_are_created_exclusively() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("task.json.tmp");
+        let _file = create_private_temp_file(&path).unwrap();
+        assert!(create_private_temp_file(&path).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temporary_sidecars_are_created_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("task.json.tmp");
+        let _file = create_private_temp_file(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn state_directory_and_sidecars_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("state");
+        let store = SidecarStore::new(&root).unwrap();
+        let mode = std::fs::metadata(&root).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+
+        let task = Task::new(
+            Link::new("https://example.com/file").unwrap(),
+            dir.path().to_path_buf(),
+            TaskOptions::default(),
+        );
+        store.save(&task).await.unwrap();
+        let path = root.join(format!("{}.json", task.id));
+        let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
 
     #[tokio::test]
     async fn saves_loads_and_updates() {
@@ -315,6 +366,21 @@ mod tests {
             .unwrap();
         assert_eq!(updated.state, TaskState::Paused);
         assert_eq!(store.list().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_stale_temp_file_does_not_block_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SidecarStore::new(dir.path()).unwrap();
+        let task = Task::new(
+            Link::new("https://example.com/file").unwrap(),
+            dir.path().to_path_buf(),
+            TaskOptions::default(),
+        );
+        std::fs::write(dir.path().join(format!("{}.json.tmp", task.id)), b"stale").unwrap();
+
+        store.save(&task).await.unwrap();
+        assert_eq!(store.load(task.id).await.unwrap().id, task.id);
     }
 
     #[tokio::test]

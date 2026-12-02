@@ -388,9 +388,8 @@ impl DownloadEngine {
                 && let Some(required) = required_download_bytes(request)
                 && let Err(error) = ensure_free_space(&request.destination, required)
             {
-                let message = error.to_string();
-                self.fail(request.task_id, error).await?;
-                return Err(Error::Backend(message));
+                self.fail(request.task_id, &error).await?;
+                return Err(error);
             }
             let outcome = backend.download(request.clone()).await;
             match outcome {
@@ -423,7 +422,9 @@ impl DownloadEngine {
                             });
                             return Ok(task);
                         }
-                        Err(Error::Verification { .. }) if verification_retries < 1 => {
+                        Err(Error::Verification { .. })
+                            if verification_retries < 1 && options.request.is_replay_safe() =>
+                        {
                             verification_retries += 1;
                             tracing::warn!(
                                 task_id = %request.task_id,
@@ -441,9 +442,8 @@ impl DownloadEngine {
                             if matches!(error, Error::Verification { .. }) {
                                 self.quarantine_outputs(request.task_id, &files).await;
                             }
-                            let message = error.to_string();
-                            self.fail(request.task_id, error).await?;
-                            return Err(Error::Backend(message));
+                            self.fail(request.task_id, &error).await?;
+                            return Err(error);
                         }
                     }
                 }
@@ -454,9 +454,8 @@ impl DownloadEngine {
                     return self.mark_paused(request.task_id).await;
                 }
                 Err(error) => {
-                    let message = error.to_string();
-                    self.fail(request.task_id, error).await?;
-                    return Err(Error::Backend(message));
+                    self.fail(request.task_id, &error).await?;
+                    return Err(error);
                 }
             }
         }
@@ -556,7 +555,7 @@ impl DownloadEngine {
         skip(self, error),
         fields(task_id = %id)
     )]
-    async fn fail(&self, id: TaskId, error: Error) -> Result<()> {
+    async fn fail(&self, id: TaskId, error: &Error) -> Result<()> {
         let message = error.to_string();
         tracing::warn!(task_id = %id, error = %message, "task failed");
         let stored = message.clone();
@@ -833,6 +832,7 @@ mod tests {
     use crate::link::Link;
     use crate::parser::ParserRegistry;
     use crate::store::SidecarStore;
+    use crate::task::VerifyMode;
 
     fn engine_with_store(dir: &std::path::Path) -> (DownloadEngine, Arc<SidecarStore>) {
         let store = Arc::new(SidecarStore::new(dir).unwrap());
@@ -946,6 +946,114 @@ mod tests {
         assert_eq!(
             engine.status(abandoned.id).await.unwrap().state,
             TaskState::Pending
+        );
+    }
+
+    struct CountingBackend {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl DownloadBackend for CountingBackend {
+        fn name(&self) -> &'static str {
+            "counting"
+        }
+
+        fn capabilities(&self) -> crate::backend::BackendCapabilities {
+            crate::backend::BackendCapabilities::default()
+        }
+
+        fn supports(&self, _resource: &Resource) -> bool {
+            true
+        }
+
+        async fn download(&self, request: DownloadRequest) -> Result<DownloadOutcome> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let path = request.destination.join("file.bin");
+            let body = b"wrong contents";
+            tokio::fs::write(&path, body).await?;
+            Ok(DownloadOutcome::Completed(vec![FileOutcome::new(
+                path,
+                "file.bin".to_string(),
+                body.len() as u64,
+                None,
+                false,
+            )]))
+        }
+    }
+
+    async fn verification_retry_result(method: Option<&str>) -> (usize, Error) {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, store) = engine_with_store(dir.path());
+        let expected =
+            crate::checksum::Checksum::parse(&format!("sha256:{}", "0".repeat(64))).unwrap();
+        let mut task = Task::new(
+            Link::new("https://example.com/file.bin").unwrap(),
+            dir.path().to_path_buf(),
+            TaskOptions {
+                checksum: Some(expected.clone()),
+                ..TaskOptions::default()
+            },
+        );
+        task.state = TaskState::Running;
+        store.save(&task).await.unwrap();
+
+        let mut options = Config::default()
+            .resolve(&task.destination, &task.options)
+            .unwrap();
+        options.verify = VerifyMode::Require;
+        options.request.method = method.map(str::to_string);
+        options.checksum = Some(expected.clone());
+
+        let resource = Resource::http_file(
+            url::Url::parse("https://example.com/file.bin").unwrap(),
+            options.request.clone(),
+            Some(expected),
+        )
+        .unwrap();
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let backend = Arc::new(CountingBackend {
+            calls: calls.clone(),
+        });
+        let request = DownloadRequest {
+            task_id: task.id,
+            resource,
+            destination: task.destination.clone(),
+            options: options.clone(),
+            resume: None,
+            cancel: CancellationToken::new(),
+            events: EventSink::default(),
+            checkpoint: Arc::new(StoreCheckpoint {
+                store: store.clone(),
+                task_id: task.id,
+            }),
+        };
+
+        let error = engine
+            .run_attempts(&request, backend, &options)
+            .await
+            .unwrap_err();
+        (calls.load(std::sync::atomic::Ordering::SeqCst), error)
+    }
+
+    #[tokio::test]
+    async fn retries_verification_failure_once_for_plain_get() {
+        let (calls, error) = verification_retry_result(None).await;
+        assert_eq!(calls, 2);
+        assert!(
+            matches!(error, Error::Verification { .. }),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn does_not_retry_verification_failure_for_non_idempotent_request() {
+        let (calls, error) = verification_retry_result(Some("POST")).await;
+        assert_eq!(calls, 1);
+        assert!(
+            matches!(error, Error::Verification { .. }),
+            "unexpected error: {error}"
         );
     }
 }

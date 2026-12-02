@@ -70,14 +70,14 @@ Prebuilt archives and installers are attached to the
 
 ```toml
 [dependencies]
-shaul = "1.2"
+shaul = "1.4"
 ```
 
 Optional protocol support:
 
 ```toml
 [dependencies]
-shaul = { version = "1.2", features = ["bt", "dash", "ftp", "hls", "xet"] }
+shaul = { version = "1.4", features = ["bt", "dash", "ftp", "hls", "xet"] }
 ```
 
 `shaul` has an empty default feature set; every protocol feature is opt-in.
@@ -346,7 +346,7 @@ delete_archive = false
 timeout_secs = 60
 connect_timeout_secs = 15
 retries = 5            # HTTP transfers
-user_agent = "shaul/1.2.1"
+user_agent = "shaul/1.4.0"
 allow_cross_origin_auth = false
 # proxy = "http://127.0.0.1:8080"
 # no_proxy = "localhost,127.0.0.1"

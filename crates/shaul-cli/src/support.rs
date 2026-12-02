@@ -1,7 +1,6 @@
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
-use fs2::FileExt;
 use shaul::{Auth, Checksum, DownloadEngine, Error, Header, Link, Result, TaskId, TaskState};
 use uuid::Uuid;
 
@@ -175,9 +174,13 @@ pub fn acquire_run_lock(state_dir: &Path) -> Result<std::fs::File> {
         .write(true)
         .truncate(false)
         .open(state_dir.join("run.lock"))?;
-    file.try_lock_exclusive()
-        .map_err(|_| Error::Other("another `shaul run` worker is already active".to_string()))?;
-    Ok(file)
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(Error::Other(
+            "another `shaul run` worker is already active".to_string(),
+        )),
+        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+    }
 }
 
 /// UUIDv7 values created in the same millisecond share their timestamp
