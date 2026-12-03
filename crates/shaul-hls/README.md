@@ -59,9 +59,10 @@ backend is protocol-isolated: `shaul-core` does not depend on HLS.
   `live_segments` (`--live-segments`); the backend polls at the target
   duration, records new media sequence numbers, and stops at the limit or
   `#EXT-X-ENDLIST`
-- Alternate audio renditions (`#EXT-X-MEDIA`) for VOD: the `DEFAULT`, then
-  `AUTOSELECT`, then first rendition is downloaded and muxed with the video by
-  an external `ffmpeg` (`SHAUL_FFMPEG` overrides the executable path)
+- Alternate audio renditions (`#EXT-X-MEDIA`) for VOD with `--mux-audio` (or
+  `TaskOptions::mux_audio`): the `DEFAULT`, then `AUTOSELECT`, then first
+  rendition is downloaded and muxed with the video by an external `ffmpeg`
+  (`SHAUL_FFMPEG` overrides the executable path)
 
 Not supported yet:
 

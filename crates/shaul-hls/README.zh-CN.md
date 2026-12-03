@@ -54,8 +54,9 @@ $ shaul download https://example.com/live/index.m3u8 --live-segments 300
 - 有界直播录制：`live_duration_secs`（`--live-duration`）或
   `live_segments`（`--live-segments`）；后端按 target duration 轮询，只录制
   新的 media sequence，达到上限或出现 `#EXT-X-ENDLIST` 时停止
-- 点播交替音轨（`#EXT-X-MEDIA`）：按 `DEFAULT`、`AUTOSELECT`、声明顺序选择
-  音轨，并通过外部 `ffmpeg` 与视频混流（`SHAUL_FFMPEG` 可覆盖可执行文件路径）
+- 点播交替音轨（`#EXT-X-MEDIA`）配合 `--mux-audio`（或
+  `TaskOptions::mux_audio`）：按 `DEFAULT`、`AUTOSELECT`、声明顺序选择音轨，
+  并通过外部 `ffmpeg` 与视频混流（`SHAUL_FFMPEG` 可覆盖可执行文件路径）
 
 暂不支持：
 

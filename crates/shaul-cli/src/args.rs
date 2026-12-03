@@ -264,6 +264,10 @@ pub struct DownloadArgs {
     #[arg(long)]
     pub exclude: Vec<String>,
 
+    /// Mux a separate HLS/DASH audio rendition into the output with ffmpeg
+    #[arg(long)]
+    pub mux_audio: bool,
+
     /// HTTP method for direct HTTP(S) downloads (default GET)
     #[arg(long, value_name = "METHOD")]
     pub method: Option<String>,
@@ -564,6 +568,7 @@ impl DownloadArgs {
             resume,
             live_duration_secs,
             live_segments,
+            mux_audio: self.mux_audio.then_some(true),
             verify,
             checksum,
             extract,

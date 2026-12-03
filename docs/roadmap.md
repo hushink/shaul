@@ -286,7 +286,8 @@ pub struct ExtractorFinalizer { /* registry */ }
       Representation id，要求 MIME/codecs 一致且 init 相同或都缺失。
 - [x] HLS VOD 交替音轨：自动选择 `DEFAULT`/`AUTOSELECT` 音轨，通过外部
   `ffmpeg` 与视频混流（`SHAUL_FFMPEG` 可覆盖路径）。
-- [ ] DASH 交替音轨混流。
+- [x] DASH VOD 交替音轨：`--mux-audio` 选择最佳音频 AdaptationSet，
+  通过外部 `ffmpeg` 与视频混流。
 - [ ] 手动多音轨选择与 HLS/DASH 直播交替音轨。
 - DASH 专属后续项（动态/不同 init 的多 Period、DRM、低延迟等）见
   [shaul-dash README](../crates/shaul-dash/README.zh-CN.md#todo--future-work)。

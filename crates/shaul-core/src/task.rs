@@ -210,6 +210,10 @@ pub struct TaskOptions {
     /// Stop a live stream capture after this many segments.
     #[serde(default)]
     pub live_segments: Option<usize>,
+    /// Mux a separate HLS/DASH audio rendition into the video output with an
+    /// external `ffmpeg`.
+    #[serde(default)]
+    pub mux_audio: Option<bool>,
     /// Checksum verification policy for this task.
     #[serde(default)]
     pub verify: Option<VerifyMode>,

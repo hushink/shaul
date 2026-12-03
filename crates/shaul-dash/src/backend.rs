@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -26,12 +26,16 @@ use url::Url;
 use crate::client::DashClient;
 use crate::mpd::{DashManifest, SegmentRef, SegmentTiming, SelectedRepresentation, fingerprint};
 use crate::parser::DASH_PROTOCOL;
+use crate::remux::{FfmpegRemuxer, Remuxer};
 
 const STATE_KEY: &str = "dash.state";
 const TEMP_DIR_KEY: &str = "dash.temp_dir";
+const AUDIO_TEMP_DIR_KEY: &str = "dash.audio_temp_dir";
 const LIVE_KEY: &str = "dash.live";
 const ORIGIN_KEY: &str = "dash.origin";
 const SEGMENT_DIR_SUFFIX: &str = ".shaul.dash.parts";
+const VIDEO_TRACK_NAME: &str = "video.track";
+const AUDIO_TRACK_NAME: &str = "audio.track";
 const INIT_NAME: &str = "init.bin";
 
 /// DASH backend. Segments are downloaded concurrently through a shared
@@ -40,13 +44,121 @@ const INIT_NAME: &str = "init.bin";
 pub struct DashBackend {
     client: Arc<DashClient>,
     http: HttpBackend,
+    remuxer: Arc<dyn Remuxer>,
 }
 
 impl DashBackend {
     /// Creates a DASH backend that uses `client` for manifests and `http` for
     /// segment transfers.
     pub fn new(client: Arc<DashClient>, http: HttpBackend) -> Self {
-        Self { client, http }
+        Self {
+            client,
+            http,
+            remuxer: Arc::new(FfmpegRemuxer::from_environment()),
+        }
+    }
+
+    /// Overrides the `ffmpeg` executable used to mux a separate audio
+    /// AdaptationSet into the video output.
+    pub fn with_ffmpeg(mut self, binary: impl Into<PathBuf>) -> Self {
+        self.remuxer = Arc::new(FfmpegRemuxer::new(binary));
+        self
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn download_audio_track(
+        &self,
+        request: &DownloadRequest,
+        trust_origin: &Url,
+        selected: &SelectedRepresentation,
+        temp_dir: &Path,
+        completed: &[usize],
+        progress: &Arc<AtomicU64>,
+        writer: &Arc<Mutex<CheckpointWriter>>,
+        relative: &str,
+        segment_events: &EventSink,
+    ) -> Result<()> {
+        let init_path = selected
+            .initialization
+            .as_ref()
+            .map(|_| temp_dir.join(INIT_NAME));
+        let init_done = match &init_path {
+            Some(path) => tokio::fs::try_exists(path).await.unwrap_or(false),
+            None => true,
+        };
+        if let Some(init) = &selected.initialization
+            && !init_done
+        {
+            let options = options_for_origin(&request.options, trust_origin, &init.url);
+            let size = download_one(
+                &self.http,
+                request,
+                &options,
+                init,
+                temp_dir,
+                INIT_NAME,
+                segment_events,
+            )
+            .await?;
+            let current = progress.fetch_add(size, Ordering::Relaxed) + size;
+            emit_progress(request, relative, progress);
+            writer.lock().await.save_progress(request, current).await?;
+        }
+
+        let pending: Vec<usize> = (0..selected.segments.len())
+            .filter(|index| !completed.contains(index))
+            .collect();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let concurrency = request.options.connections.max(1).min(pending.len());
+        let http = &self.http;
+        let request_ref = request;
+        let temp_dir_ref = temp_dir.to_path_buf();
+        let segment_events = segment_events.clone();
+        let progress = progress.clone();
+        let relative = relative.to_string();
+        let writer = writer.clone();
+        let segments = &selected.segments;
+        stream::iter(pending)
+            .map(|index| {
+                let segment = &segments[index];
+                let options = options_for_origin(&request_ref.options, trust_origin, &segment.url);
+                let segment_events = segment_events.clone();
+                let progress = progress.clone();
+                let relative = relative.clone();
+                let temp_dir = temp_dir_ref.clone();
+                let writer = writer.clone();
+                async move {
+                    let size = download_one(
+                        http,
+                        request_ref,
+                        &options,
+                        segment,
+                        &temp_dir,
+                        &segment_name(index),
+                        &segment_events,
+                    )
+                    .await?;
+                    let current = progress.fetch_add(size, Ordering::Relaxed) + size;
+                    request_ref.events.emit(EventKind::Progress {
+                        task_id: request_ref.task_id,
+                        file: relative,
+                        downloaded_bytes: current,
+                        total_bytes: None,
+                    });
+                    writer
+                        .lock()
+                        .await
+                        .save_progress(request_ref, current)
+                        .await?;
+                    Ok::<usize, Error>(index)
+                }
+            })
+            .buffer_unordered(concurrency)
+            .try_collect::<Vec<_>>()
+            .await?;
+        Ok(())
     }
 }
 
@@ -55,6 +167,10 @@ struct ResumeState {
     fingerprint: String,
     representation: String,
     segment_count: usize,
+    #[serde(default)]
+    audio_representation: Option<String>,
+    #[serde(default)]
+    audio_segment_count: usize,
 }
 
 #[async_trait]
@@ -111,7 +227,17 @@ impl DownloadBackend for DashBackend {
             .await?;
         let manifest = DashManifest::parse(&manifest_url, &text)?;
         let selected = manifest.select(&request.options.include, &request.options.exclude)?;
+        let audio = if request.options.mux_audio {
+            manifest.select_audio(&[], &[])?
+        } else {
+            None
+        };
         if manifest.is_dynamic() {
+            if request.options.mux_audio && manifest.has_audio() {
+                return Err(Error::Backend(
+                    "alternate audio for live DASH is not supported yet".to_string(),
+                ));
+            }
             return self
                 .download_live(
                     request,
@@ -130,12 +256,21 @@ impl DownloadBackend for DashBackend {
         let part = part_path(&final_path);
         let temp_relative = format!("{relative}{SEGMENT_DIR_SUFFIX}");
         let temp_dir = request.destination.join(&temp_relative);
+        let audio_temp_relative = audio
+            .as_ref()
+            .map(|_| format!("{relative}.audio{SEGMENT_DIR_SUFFIX}"));
+        let audio_temp_dir = audio_temp_relative
+            .as_ref()
+            .map(|relative| request.destination.join(relative));
 
         let segment_count = selected.segments.len();
+        let audio_segment_count = audio.as_ref().map_or(0, |audio| audio.segments.len());
         let current_state = ResumeState {
             fingerprint: fingerprint(&text),
             representation: selected.id.clone(),
             segment_count,
+            audio_representation: audio.as_ref().map(|audio| audio.id.clone()),
+            audio_segment_count,
         };
         let stored = request
             .resume
@@ -150,6 +285,8 @@ impl DownloadBackend for DashBackend {
                 state.fingerprint == current_state.fingerprint
                     && state.representation == current_state.representation
                     && state.segment_count == current_state.segment_count
+                    && state.audio_representation == current_state.audio_representation
+                    && state.audio_segment_count == current_state.audio_segment_count
             });
         if let Some(stored) = &stored {
             let old_temp = request
@@ -158,16 +295,38 @@ impl DownloadBackend for DashBackend {
             if old_temp != temp_dir {
                 remove_dir_all_if_exists(&old_temp).await?;
             }
+            if let Some(old_relative) = stored.metadata.get(AUDIO_TEMP_DIR_KEY) {
+                let old_audio = request.destination.join(old_relative);
+                if Some(&old_audio) != audio_temp_dir.as_ref() {
+                    remove_dir_all_if_exists(&old_audio).await?;
+                }
+            }
         }
         if !can_resume {
             remove_dir_all_if_exists(&temp_dir).await?;
+            if let Some(audio_temp_dir) = &audio_temp_dir {
+                remove_dir_all_if_exists(audio_temp_dir).await?;
+            }
         }
         create_dir_all(&temp_dir).await?;
+        if let Some(audio_temp_dir) = &audio_temp_dir {
+            create_dir_all(audio_temp_dir).await?;
+        }
 
         let completed = if can_resume {
             scan_completed(&temp_dir, segment_count).await
         } else {
             Vec::new()
+        };
+        let audio_completed = match (&audio, can_resume) {
+            (Some(audio), true) => {
+                scan_completed(
+                    audio_temp_dir.as_ref().expect("audio temp dir"),
+                    audio.segments.len(),
+                )
+                .await
+            }
+            _ => Vec::new(),
         };
         let init_path = selected
             .initialization
@@ -183,11 +342,30 @@ impl DownloadBackend for DashBackend {
             file: relative.clone(),
             total_bytes: None,
         });
-        let progress = Arc::new(AtomicU64::new(
-            resumed_bytes(&temp_dir, &completed, init_path.as_deref()).await?,
-        ));
+        let mut resumed = resumed_bytes(&temp_dir, &completed, init_path.as_deref()).await?;
+        if let Some(audio) = &audio {
+            let audio_dir = audio_temp_dir.as_ref().expect("audio temp dir");
+            let audio_init = audio
+                .initialization
+                .as_ref()
+                .map(|_| audio_dir.join(INIT_NAME));
+            resumed += resumed_bytes(audio_dir, &audio_completed, audio_init.as_deref()).await?;
+        }
+        let progress = Arc::new(AtomicU64::new(resumed));
         emit_progress(&request, &relative, &progress);
 
+        let mut resume_metadata = BTreeMap::from([
+            (
+                STATE_KEY.to_string(),
+                serde_json::to_string(&current_state).map_err(|error| {
+                    Error::Backend(format!("could not serialize DASH state: {error}"))
+                })?,
+            ),
+            (TEMP_DIR_KEY.to_string(), temp_relative),
+        ]);
+        if let Some(relative) = &audio_temp_relative {
+            resume_metadata.insert(AUDIO_TEMP_DIR_KEY.to_string(), relative.clone());
+        }
         let file_resume = FileResume {
             url: key.clone(),
             final_path: expected_final,
@@ -197,15 +375,7 @@ impl DownloadBackend for DashBackend {
             segment_size: request.options.segment_size,
             completed: Vec::new(),
             checksum: checksum.clone(),
-            metadata: BTreeMap::from([
-                (
-                    STATE_KEY.to_string(),
-                    serde_json::to_string(&current_state).map_err(|error| {
-                        Error::Backend(format!("could not serialize DASH state: {error}"))
-                    })?,
-                ),
-                (TEMP_DIR_KEY.to_string(), temp_relative),
-            ]),
+            metadata: resume_metadata,
             updated_at_ms: 0,
         };
         let writer = Arc::new(Mutex::new(CheckpointWriter::new(
@@ -295,17 +465,79 @@ impl DownloadBackend for DashBackend {
                 .await?;
         }
 
-        let total = total_bytes(&temp_dir, segment_count, init_path.as_deref()).await?;
+        if let Some(audio) = &audio {
+            let audio_dir = audio_temp_dir.as_ref().expect("audio temp dir");
+            self.download_audio_track(
+                &request,
+                &trust_origin,
+                audio,
+                audio_dir,
+                &audio_completed,
+                &progress,
+                &writer,
+                &relative,
+                &segment_events,
+            )
+            .await?;
+        }
+
+        let mut total = total_bytes(&temp_dir, segment_count, init_path.as_deref()).await?;
+        if let Some(audio) = &audio {
+            let audio_dir = audio_temp_dir.as_ref().expect("audio temp dir");
+            let audio_init = audio
+                .initialization
+                .as_ref()
+                .map(|_| audio_dir.join(INIT_NAME));
+            total += total_bytes(audio_dir, audio.segments.len(), audio_init.as_deref()).await?;
+        }
         if request.options.disk_space_check {
             ensure_free_space(&request.destination, total)?;
         }
-        let written = concat(&final_path, &temp_dir, init_path.as_deref(), segment_count).await?;
+        let written = if let Some(audio) = &audio {
+            let audio_dir = audio_temp_dir.as_ref().expect("audio temp dir");
+            let video_track = temp_dir.join(VIDEO_TRACK_NAME);
+            let audio_track = audio_dir.join(AUDIO_TRACK_NAME);
+            concat(&video_track, &temp_dir, init_path.as_deref(), segment_count).await?;
+            let audio_init = audio
+                .initialization
+                .as_ref()
+                .map(|_| audio_dir.join(INIT_NAME));
+            concat(
+                &audio_track,
+                audio_dir,
+                audio_init.as_deref(),
+                audio.segments.len(),
+            )
+            .await?;
+            let output_part = part_path(&final_path);
+            let remuxer = self.remuxer.clone();
+            let video = video_track.clone();
+            let audio_path = audio_track.clone();
+            let output = output_part.clone();
+            let result =
+                tokio::task::spawn_blocking(move || remuxer.remux(&video, &audio_path, &output))
+                    .await
+                    .map_err(|error| Error::Backend(format!("ffmpeg task failed: {error}")))?;
+            if let Err(error) = result {
+                let _ = remove_if_exists(&output_part).await;
+                return Err(error);
+            }
+            let written = tokio::fs::metadata(&output_part).await?.len();
+            remove_if_exists(&final_path).await?;
+            tokio::fs::rename(&output_part, &final_path).await?;
+            written
+        } else {
+            concat(&final_path, &temp_dir, init_path.as_deref(), segment_count).await?
+        };
 
         {
             let mut writer = writer.lock().await;
             writer.save_total(&request, written).await?;
         }
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+        if let Some(audio_dir) = &audio_temp_dir {
+            let _ = tokio::fs::remove_dir_all(audio_dir).await;
+        }
 
         request.events.emit(EventKind::Progress {
             task_id: request.task_id,
@@ -665,8 +897,161 @@ async fn download_one(
 
 #[cfg(test)]
 mod tests {
+    use shaul_core::{
+        CancellationToken, CoreConfig, DownloadBackend, DownloadRequest, EventSink, Header,
+        RequestOptions, Resource, ResourceFile, ResourceKind, ResumeCheckpoint, TaskId,
+        TaskOptions, TaskResume,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
     use super::*;
-    use shaul_core::{Header, RequestOptions};
+
+    const AUDIO_MANIFEST: &str = r#"<?xml version="1.0"?>
+<MPD type="static" mediaPresentationDuration="PT8S">
+  <Period>
+    <AdaptationSet id="video" mimeType="video/mp4" contentType="video">
+      <SegmentTemplate initialization="v-init.mp4" media="v$Number$.m4s"
+          duration="4" timescale="1" startNumber="0"/>
+      <Representation id="v" bandwidth="1000"/>
+    </AdaptationSet>
+    <AdaptationSet id="audio" mimeType="audio/mp4" contentType="audio" lang="en">
+      <SegmentTemplate initialization="a-init.mp4" media="a$Number$.m4s"
+          duration="4" timescale="1" startNumber="0"/>
+      <Representation id="a" bandwidth="100"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+
+    struct NoopCheckpoint;
+
+    #[async_trait]
+    impl ResumeCheckpoint for NoopCheckpoint {
+        async fn save(&self, _resume: &TaskResume) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeRemuxer {
+        calls: Arc<AtomicU64>,
+    }
+
+    impl Remuxer for FakeRemuxer {
+        fn remux(&self, video: &Path, audio: &Path, output: &Path) -> Result<()> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let mut bytes = std::fs::read(video).map_err(Error::Io)?;
+            bytes.extend(std::fs::read(audio).map_err(Error::Io)?);
+            std::fs::write(output, bytes).map_err(Error::Io)
+        }
+    }
+
+    async fn spawn_media_server() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 4096];
+                    let read = stream.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..read]);
+                    let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let (status, content_type, body): (&str, &str, Vec<u8>) = match path.as_str() {
+                        "/manifest.mpd" => (
+                            "200 OK",
+                            "application/dash+xml",
+                            AUDIO_MANIFEST.as_bytes().to_vec(),
+                        ),
+                        "/v-init.mp4" => ("200 OK", "video/mp4", b"VINIT".to_vec()),
+                        "/v0.m4s" => ("200 OK", "video/mp4", b"V0".to_vec()),
+                        "/v1.m4s" => ("200 OK", "video/mp4", b"V1".to_vec()),
+                        "/a-init.mp4" => ("200 OK", "audio/mp4", b"AINIT".to_vec()),
+                        "/a0.m4s" => ("200 OK", "audio/mp4", b"A0".to_vec()),
+                        "/a1.m4s" => ("200 OK", "audio/mp4", b"A1".to_vec()),
+                        _ => ("404 Not Found", "text/plain", Vec::new()),
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+        (origin, handle)
+    }
+
+    #[tokio::test]
+    async fn downloads_and_remuxes_a_separate_audio_adaptation_set() {
+        let (origin, server) = spawn_media_server().await;
+        let destination = tempfile::tempdir().unwrap();
+        let core = CoreConfig::default();
+        let client = Arc::new(DashClient::new(&core).unwrap());
+        let http = HttpBackend::new(&core).unwrap();
+        let calls = Arc::new(AtomicU64::new(0));
+        let mut backend = DashBackend::new(client, http);
+        backend.remuxer = Arc::new(FakeRemuxer {
+            calls: calls.clone(),
+        });
+
+        let metadata = BTreeMap::from([(ORIGIN_KEY.to_string(), origin.clone())]);
+        let file = ResourceFile {
+            path: "out".to_string(),
+            url: format!("{origin}/manifest.mpd").parse().unwrap(),
+            size: None,
+            checksum: None,
+            headers: Vec::new(),
+            metadata: metadata.clone(),
+            use_response_filename: false,
+        };
+        let resource = Resource {
+            kind: ResourceKind::Custom {
+                protocol: DASH_PROTOCOL.to_string(),
+            },
+            name: "out".to_string(),
+            files: vec![file],
+            request: Default::default(),
+            checksum: None,
+            revision: None,
+            metadata,
+        };
+        let options = core
+            .resolve(
+                destination.path(),
+                &TaskOptions {
+                    mux_audio: Some(true),
+                    ..TaskOptions::default()
+                },
+            )
+            .unwrap();
+        let request = DownloadRequest {
+            task_id: TaskId::nil(),
+            resource,
+            destination: destination.path().to_path_buf(),
+            options,
+            resume: None,
+            cancel: CancellationToken::new(),
+            events: EventSink::default(),
+            checkpoint: Arc::new(NoopCheckpoint),
+        };
+
+        let outcome = backend.download(request).await.unwrap();
+        let DownloadOutcome::Completed(files) = outcome else {
+            panic!("expected a completed download");
+        };
+        assert_eq!(files.len(), 1);
+        assert_eq!(
+            std::fs::read(&files[0].path).unwrap(),
+            b"VINITV0V1AINITA0A1"
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        server.abort();
+    }
 
     #[test]
     fn strips_credentials_for_cross_origin_segment_urls() {

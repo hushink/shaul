@@ -193,6 +193,8 @@ pub struct ResolvedOptions {
     pub live_duration_secs: Option<u64>,
     /// Stop a live stream capture after this many segments.
     pub live_segments: Option<usize>,
+    /// Whether to mux a separate HLS/DASH audio rendition with ffmpeg.
+    pub mux_audio: bool,
     /// Effective checksum verification policy.
     pub verify: VerifyMode,
     /// Expected checksum supplied by the task, if any.
@@ -311,6 +313,7 @@ impl CoreConfig {
             resume: options.resume.unwrap_or(self.download.resume),
             live_duration_secs: options.live_duration_secs,
             live_segments: options.live_segments,
+            mux_audio: options.mux_audio.unwrap_or(false),
             verify: options.verify.unwrap_or(self.download.verify),
             checksum: options.checksum.clone(),
             extract: options.extract.unwrap_or(self.download.extract),
@@ -724,6 +727,22 @@ mod tests {
         };
         let resolved = config.resolve(Path::new("/tmp"), &options).unwrap();
         assert_eq!(resolved.cache, Some(true));
+    }
+
+    #[test]
+    fn resolves_mux_audio_opt_in() {
+        let config = CoreConfig::default();
+        let resolved = config
+            .resolve(Path::new("."), &TaskOptions::default())
+            .unwrap();
+        assert!(!resolved.mux_audio);
+
+        let options = TaskOptions {
+            mux_audio: Some(true),
+            ..TaskOptions::default()
+        };
+        let resolved = config.resolve(Path::new("."), &options).unwrap();
+        assert!(resolved.mux_audio);
     }
 
     #[test]

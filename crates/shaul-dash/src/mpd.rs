@@ -68,6 +68,8 @@ pub struct SelectedRepresentation {
     pub mime_type: Option<String>,
     /// Effective codecs string.
     pub codecs: Option<String>,
+    /// Effective `lang` attribute.
+    pub lang: Option<String>,
     /// Default output extension (`mp4` or `webm`).
     pub extension: &'static str,
     /// Whether the manifest was dynamic (`type="dynamic"`).
@@ -393,11 +395,46 @@ impl DashManifest {
     /// prefer the first Period's representation id when it is available, and
     /// require compatible MIME/codecs and identical initialization segments.
     pub fn select(&self, include: &[String], exclude: &[String]) -> Result<SelectedRepresentation> {
+        self.select_with_category(include, exclude, None)
+    }
+
+    /// Selects the best audio Representation, or `None` when the manifest has
+    /// no audio AdaptationSet. Live manifests are not auto-muxed yet.
+    pub fn select_audio(
+        &self,
+        include: &[String],
+        exclude: &[String],
+    ) -> Result<Option<SelectedRepresentation>> {
+        if self.dynamic || !self.has_audio() {
+            return Ok(None);
+        }
+        self.select_with_category(include, exclude, Some(1))
+            .map(Some)
+    }
+
+    /// Whether any Period declares an audio AdaptationSet.
+    pub fn has_audio(&self) -> bool {
+        self.periods.iter().any(|period| {
+            period.adaptation_sets.iter().any(|set| {
+                set.representations
+                    .iter()
+                    .any(|representation| media_category(set, representation) == Some(1))
+            })
+        })
+    }
+
+    fn select_with_category(
+        &self,
+        include: &[String],
+        exclude: &[String],
+        required_category: Option<u8>,
+    ) -> Result<SelectedRepresentation> {
         let include = glob_set(include)?;
         let exclude = glob_set(exclude)?;
         if self.dynamic {
             let period = &self.periods[0];
-            let (set, representation) = best_representation(period, &include, &exclude, None)?;
+            let (set, representation) =
+                best_representation(period, &include, &exclude, None, required_category)?;
             return resolve_selected(
                 self,
                 period,
@@ -415,8 +452,13 @@ impl DashManifest {
         let mut selected_id: Option<String> = None;
         let mut total_segments = 0u64;
         for (index, period) in self.periods.iter().enumerate() {
-            let (set, representation) =
-                best_representation(period, &include, &exclude, selected_id.as_deref())?;
+            let (set, representation) = best_representation(
+                period,
+                &include,
+                &exclude,
+                selected_id.as_deref(),
+                required_category,
+            )?;
             let resolved = resolve_selected(
                 self,
                 period,
@@ -479,6 +521,7 @@ impl DashManifest {
             bandwidth: first.bandwidth,
             mime_type: first.mime_type,
             codecs: first.codecs,
+            lang: first.lang,
             extension: first.extension,
             live: false,
             minimum_update_period_secs: None,
@@ -548,12 +591,15 @@ fn best_representation<'a>(
     include: &GlobSet,
     exclude: &GlobSet,
     preferred_id: Option<&str>,
+    required_category: Option<u8>,
 ) -> Result<(&'a AdaptationSet, &'a Representation)> {
     if let Some(id) = preferred_id {
         for set in &period.adaptation_sets {
             for representation in &set.representations {
                 if representation.id == id
-                    && media_category(set, representation).is_some()
+                    && media_category(set, representation).is_some_and(|category| {
+                        required_category.is_none_or(|wanted| category == wanted)
+                    })
                     && !matches_any(exclude, set, representation)
                     && (include.is_empty() || matches_any(include, set, representation))
                 {
@@ -568,6 +614,9 @@ fn best_representation<'a>(
             let Some(category) = media_category(set, representation) else {
                 continue;
             };
+            if required_category.is_some_and(|wanted| category != wanted) {
+                continue;
+            }
             if matches_any(exclude, set, representation) {
                 continue;
             }
@@ -741,6 +790,7 @@ fn resolve_selected(
         bandwidth: representation.bandwidth,
         mime_type,
         codecs,
+        lang: representation.lang.clone().or_else(|| set.lang.clone()),
         extension,
         live: dynamic,
         minimum_update_period_secs: dynamic.then_some(manifest.minimum_update_period).flatten(),
@@ -1782,6 +1832,42 @@ mod tests {
             .select(&[], &["*avc1.640028*".to_string()])
             .unwrap();
         assert_eq!(selected.id, "720p");
+    }
+
+    #[test]
+    fn selects_audio_representations_separately() {
+        let manifest = DashManifest::parse(&base(), template_manifest()).unwrap();
+        assert!(manifest.has_audio());
+        let audio = manifest.select_audio(&[], &[]).unwrap().unwrap();
+        assert_eq!(audio.id, "audio");
+        assert_eq!(audio.mime_type.as_deref(), Some("audio/mp4"));
+        assert_eq!(audio.lang.as_deref(), Some("en"));
+        assert_eq!(
+            audio.initialization.unwrap().url.as_str(),
+            "https://example.com/media/audio/init.mp4"
+        );
+        assert_eq!(audio.segments.len(), 5);
+        let audio = manifest
+            .select_audio(&["*en*".to_string()], &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(audio.lang.as_deref(), Some("en"));
+        assert!(manifest.select_audio(&["*fr*".to_string()], &[]).is_err());
+    }
+
+    #[test]
+    fn manifests_without_audio_report_no_audio_rendition() {
+        let text = r#"<MPD type="static"><Period>
+          <AdaptationSet mimeType="video/mp4" contentType="video">
+            <Representation id="v" bandwidth="1">
+              <SegmentTemplate media="s-$Number$.m4s" initialization="init.mp4"
+                  timescale="1000" duration="4000" endNumber="1"/>
+            </Representation>
+          </AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        assert!(!manifest.has_audio());
+        assert!(manifest.select_audio(&[], &[]).unwrap().is_none());
     }
 
     #[test]

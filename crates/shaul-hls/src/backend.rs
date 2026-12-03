@@ -386,8 +386,9 @@ impl DownloadBackend for HlsBackend {
             validate_media(&media)?;
         } else {
             validate_live_media(&media)?;
-            if file.metadata.contains_key(AUDIO_URI_KEY)
-                || request.resource.metadata.contains_key(AUDIO_URI_KEY)
+            if request.options.mux_audio
+                && (file.metadata.contains_key(AUDIO_URI_KEY)
+                    || request.resource.metadata.contains_key(AUDIO_URI_KEY))
             {
                 return Err(Error::Backend(
                     "alternate audio for live HLS is not supported yet".to_string(),
@@ -397,9 +398,12 @@ impl DownloadBackend for HlsBackend {
                 .download_live(request, file, checksum, trust_origin, media_url, media)
                 .await;
         }
-        let audio = self
-            .load_audio_track(&request, &file, &trust_origin)
-            .await?;
+        let audio = if request.options.mux_audio {
+            self.load_audio_track(&request, &file, &trust_origin)
+                .await?
+        } else {
+            None
+        };
 
         let extension = if media.init.is_some() { "mp4" } else { "ts" };
         let (final_path, _) = resolve_final_path(&request, &file, extension)?;
@@ -1283,7 +1287,13 @@ mod tests {
             metadata,
         };
         let options = core
-            .resolve(destination.path(), &TaskOptions::default())
+            .resolve(
+                destination.path(),
+                &TaskOptions {
+                    mux_audio: Some(true),
+                    ..TaskOptions::default()
+                },
+            )
             .unwrap();
         let request = DownloadRequest {
             task_id: TaskId::nil(),

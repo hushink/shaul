@@ -10,7 +10,12 @@ use shaul::{
 
 use crate::args::CleanArgs;
 
-const STREAM_TEMP_DIR_KEYS: [&str; 3] = ["hls.temp_dir", "hls.audio_temp_dir", "dash.temp_dir"];
+const STREAM_TEMP_DIR_KEYS: [&str; 4] = [
+    "hls.temp_dir",
+    "hls.audio_temp_dir",
+    "dash.temp_dir",
+    "dash.audio_temp_dir",
+];
 const STREAM_TEMP_SUFFIXES: [&str; 2] = [".shaul.hls.parts", ".shaul.dash.parts"];
 const LIVE_KEYS: [&str; 2] = ["hls.live", "dash.live"];
 

@@ -16,6 +16,10 @@ use crate::mpd::DashManifest;
 /// Protocol identifier stored in [`ResourceKind::Custom`] for DASH resources.
 pub const DASH_PROTOCOL: &str = "dash";
 
+pub(crate) const AUDIO_REPRESENTATION_KEY: &str = "dash.audio_representation_id";
+pub(crate) const AUDIO_LANGUAGE_KEY: &str = "dash.audio_language";
+pub(crate) const AUDIO_MIME_KEY: &str = "dash.audio_mime_type";
+
 /// Parser for HTTP(S) `.mpd` links.
 #[derive(Clone)]
 pub struct DashParser {
@@ -58,6 +62,7 @@ impl LinkParser for DashParser {
             .await?;
         let manifest = DashManifest::parse(&final_url, &text)?;
         let selected = manifest.select(&options.include, &options.exclude)?;
+        let audio = manifest.select_audio(&[], &[])?;
 
         let mut metadata = BTreeMap::new();
         metadata.insert(
@@ -73,6 +78,15 @@ impl LinkParser for DashParser {
         }
         if let Some(codecs) = &selected.codecs {
             metadata.insert("dash.codecs".to_string(), codecs.clone());
+        }
+        if let Some(audio) = &audio {
+            metadata.insert(AUDIO_REPRESENTATION_KEY.to_string(), audio.id.clone());
+            if let Some(language) = &audio.lang {
+                metadata.insert(AUDIO_LANGUAGE_KEY.to_string(), language.clone());
+            }
+            if let Some(mime_type) = &audio.mime_type {
+                metadata.insert(AUDIO_MIME_KEY.to_string(), mime_type.clone());
+            }
         }
 
         let filename = output_name(&url);
