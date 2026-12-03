@@ -930,6 +930,84 @@ async fn live_capture_requires_a_limit() {
 }
 
 #[tokio::test]
+async fn resume_keeps_the_stored_output_path_when_rename_is_enabled() {
+    let server = HlsServer::spawn(Some("/seg-002.ts")).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let engine = engine(&config);
+
+    let task = engine
+        .add(
+            Link::new(server.url("/master.m3u8")).unwrap(),
+            config.download.dir.clone(),
+            TaskOptions {
+                connections: Some(1),
+                rename_on_conflict: true,
+                ..TaskOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(engine.run_task(task.id).await.is_err());
+    let task = engine.status(task.id).await.unwrap();
+    assert_eq!(task.state, TaskState::Failed);
+
+    let temp_dir = config.download.dir.join("master.ts.shaul.hls.parts");
+    let mut completed = Vec::new();
+    if let Ok(mut entries) = tokio::fs::read_dir(&temp_dir).await {
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if name.starts_with("segment-") {
+                completed.push(name.to_string());
+            }
+        }
+    }
+    assert!(
+        !completed.is_empty(),
+        "at least one segment should have completed before the failure"
+    );
+    tokio::fs::write(config.download.dir.join("master.ts"), b"existing")
+        .await
+        .unwrap();
+
+    let _ = server.take_requests();
+    engine.resume(task.id).await.unwrap();
+    let task = engine.run_task(task.id).await.unwrap();
+    assert_eq!(task.state, TaskState::Completed);
+    assert!(
+        !config.download.dir.join("master-1.ts").exists(),
+        "resume must keep the stored output path instead of renaming"
+    );
+    assert_eq!(
+        tokio::fs::read(config.download.dir.join("master.ts"))
+            .await
+            .unwrap(),
+        [1u8; 4096]
+            .into_iter()
+            .chain([2u8; 4096])
+            .chain([3u8; 4096])
+            .collect::<Vec<_>>()
+    );
+
+    let requests = server.take_requests();
+    for name in &completed {
+        let index = name
+            .strip_prefix("segment-")
+            .and_then(|name| name.strip_suffix(".bin"))
+            .and_then(|name| name.parse::<usize>().ok())
+            .unwrap();
+        let path = format!("/seg-{index:03}.ts");
+        assert!(
+            !requests.iter().any(|request| request == &path),
+            "{path} should not be requested again"
+        );
+    }
+}
+
+#[tokio::test]
 async fn resumes_from_completed_segment_files() {
     let server = HlsServer::spawn(Some("/seg-002.ts")).await;
     let dir = tempfile::tempdir().unwrap();
