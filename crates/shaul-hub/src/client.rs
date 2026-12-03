@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use directories::BaseDirs;
-use reqwest::header::{ACCEPT, HeaderName, HeaderValue, LOCATION, USER_AGENT};
+use reqwest::header::{ACCEPT, HeaderName, HeaderValue, LINK, LOCATION, USER_AGENT};
 use reqwest::{Client, Response};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -288,41 +288,61 @@ impl HubClient {
             .append_pair("recursive", "true")
             .append_pair("expand", "true");
 
-        let response: Vec<HfEntry> = self.get_json(url, request).await?;
         let mut entries = Vec::new();
-        for entry in response {
-            if entry.kind.as_deref() != Some("file") {
-                continue;
+        let mut visited = 0_usize;
+        let mut next = Some(url);
+        let mut pages = 0_usize;
+        while let Some(page_url) = next {
+            pages += 1;
+            if pages > MAX_HUB_TREE_PAGES {
+                return Err(Error::Backend(format!(
+                    "Hugging Face tree listing exceeds {MAX_HUB_TREE_PAGES} pages"
+                )));
             }
-            let path = match validated_hub_path(&entry.path)? {
-                Some(path) => path,
-                None => continue,
-            };
-            let mut metadata = BTreeMap::new();
-            if let Some(oid) = &entry.oid {
-                metadata.insert("hub.oid".to_string(), oid.clone());
+            let (response, page_next): (Vec<HfEntry>, Option<Url>) = self
+                .get_json_limited_page(page_url, request, MAX_JSON_BYTES)
+                .await?;
+            visited += response.len();
+            if visited > MAX_HUB_TREE_ENTRIES {
+                return Err(Error::Backend(format!(
+                    "Hugging Face tree listing exceeds {MAX_HUB_TREE_ENTRIES} entries"
+                )));
             }
-            if let Some(xet_hash) = &entry.xet_hash {
-                metadata.insert("hub.xet_hash".to_string(), xet_hash.clone());
-            }
-            let (size, checksum, blob) = match entry.lfs {
-                Some(lfs) => {
-                    metadata.insert("hub.lfs".to_string(), "true".to_string());
-                    metadata.insert("hub.blob".to_string(), lfs.oid.clone());
-                    let checksum = Checksum::new(ChecksumAlgorithm::Sha256, &lfs.oid).ok();
-                    (lfs.size.or(entry.size), checksum, Some(lfs.oid))
+            next = page_next;
+            for entry in response {
+                if entry.kind.as_deref() != Some("file") {
+                    continue;
                 }
-                None => (entry.size, None, entry.oid.clone()),
-            };
-            if let Some(blob) = blob {
-                metadata.entry("hub.blob".to_string()).or_insert(blob);
+                let path = match validated_hub_path(&entry.path)? {
+                    Some(path) => path,
+                    None => continue,
+                };
+                let mut metadata = BTreeMap::new();
+                if let Some(oid) = &entry.oid {
+                    metadata.insert("hub.oid".to_string(), oid.clone());
+                }
+                if let Some(xet_hash) = &entry.xet_hash {
+                    metadata.insert("hub.xet_hash".to_string(), xet_hash.clone());
+                }
+                let (size, checksum, blob) = match entry.lfs {
+                    Some(lfs) => {
+                        metadata.insert("hub.lfs".to_string(), "true".to_string());
+                        metadata.insert("hub.blob".to_string(), lfs.oid.clone());
+                        let checksum = Checksum::new(ChecksumAlgorithm::Sha256, &lfs.oid).ok();
+                        (lfs.size.or(entry.size), checksum, Some(lfs.oid))
+                    }
+                    None => (entry.size, None, entry.oid.clone()),
+                };
+                if let Some(blob) = blob {
+                    metadata.entry("hub.blob".to_string()).or_insert(blob);
+                }
+                entries.push(HubEntry {
+                    path,
+                    size,
+                    checksum,
+                    metadata,
+                });
             }
-            entries.push(HubEntry {
-                path,
-                size,
-                checksum,
-                metadata,
-            });
         }
         Ok(entries)
     }
@@ -402,7 +422,21 @@ impl HubClient {
         request: &RequestOptions,
         max_bytes: usize,
     ) -> Result<T> {
-        let response = self.send(url, request).await?;
+        let (value, _) = self
+            .get_json_limited_page(url, request, max_bytes)
+            .await?;
+        Ok(value)
+    }
+
+    /// Fetches one JSON document and returns the `rel="next"` URL when the
+    /// response advertises a same-origin next page.
+    async fn get_json_limited_page<T: DeserializeOwned>(
+        &self,
+        url: Url,
+        request: &RequestOptions,
+        max_bytes: usize,
+    ) -> Result<(T, Option<Url>)> {
+        let response = self.send(url.clone(), request).await?;
         let status = response.status();
         if !status.is_success() {
             let error_code = response
@@ -419,9 +453,19 @@ impl HubClient {
                 "Hub API HTTP {status}{error_code}: {snippet}"
             )));
         }
+        let link = response
+            .headers()
+            .get(LINK)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
         let text = read_limited_text(response, max_bytes, self.timeout).await?;
-        serde_json::from_str(&text)
-            .map_err(|error| Error::Backend(format!("Hub API returned invalid JSON: {error}")))
+        let value = serde_json::from_str(&text)
+            .map_err(|error| Error::Backend(format!("Hub API returned invalid JSON: {error}")))?;
+        let next = match link {
+            Some(header) => next_page_url(&url, &header)?,
+            None => None,
+        };
+        Ok((value, next))
     }
 
     async fn send(&self, url: Url, request: &RequestOptions) -> Result<Response> {
@@ -494,6 +538,8 @@ impl HubClient {
 const MAX_HUB_REDIRECTS: usize = 10;
 const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+const MAX_HUB_TREE_PAGES: usize = 1_000;
+const MAX_HUB_TREE_ENTRIES: usize = 200_000;
 
 async fn read_limited_text(
     mut response: reqwest::Response,
@@ -529,6 +575,44 @@ async fn read_limited_text(
 
 fn same_origin(left: &Url, right: &Url) -> bool {
     left.origin() == right.origin()
+}
+
+/// Resolves the `rel="next"` target of a `Link` header.
+///
+/// Pagination must stay on the configured Hub origin: a malicious or
+/// compromised endpoint could otherwise redirect the authenticated listing
+/// request to an unrelated host.
+fn next_page_url(current: &Url, header: &str) -> Result<Option<Url>> {
+    let Some(link) = parse_next_link(header) else {
+        return Ok(None);
+    };
+    let next = current
+        .join(link)
+        .map_err(|error| Error::Backend(format!("invalid Hub pagination link: {error}")))?;
+    if !same_origin(current, &next) {
+        return Err(Error::Backend(
+            "Hub pagination link points to a different origin".to_string(),
+        ));
+    }
+    Ok(Some(next))
+}
+
+fn parse_next_link(header: &str) -> Option<&str> {
+    header.split(',').find_map(|part| {
+        let mut pieces = part.split(';');
+        let target = pieces.next()?.trim();
+        let target = target.strip_prefix('<')?.strip_suffix('>')?;
+        let is_next = pieces.any(|parameter| {
+            let mut pair = parameter.splitn(2, '=');
+            let name = pair.next().map(str::trim).unwrap_or_default();
+            let value = pair.next().map(str::trim).unwrap_or_default();
+            name.eq_ignore_ascii_case("rel")
+                && value
+                    .trim_matches('"')
+                    .eq_ignore_ascii_case("next")
+        });
+        is_next.then_some(target)
+    })
 }
 
 /// Drops credentials and credential-bearing headers before a cross-origin
@@ -907,6 +991,99 @@ mod tests {
                 .iter()
                 .any(|header| header.name == "Accept-Language")
         );
+    }
+
+    #[test]
+    fn parses_hub_pagination_links() {
+        let base =
+            Url::parse("https://huggingface.co/api/models/org/repo/tree/main?recursive=true")
+                .unwrap();
+        let next = next_page_url(
+            &base,
+            "<https://huggingface.co/api/models/org/repo/tree/main?cursor=abc>; rel=\"next\", \
+             <https://huggingface.co/api/models/org/repo/tree/main?cursor=prev>; rel=\"prev\"",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            next.as_str(),
+            "https://huggingface.co/api/models/org/repo/tree/main?cursor=abc"
+        );
+        assert!(
+            next_page_url(&base, "<https://evil.example/page2>; rel=\"next\"").is_err(),
+            "cross-origin pagination must be rejected"
+        );
+        assert!(
+            next_page_url(&base, "<https://huggingface.co/prev>; rel=\"prev\"")
+                .unwrap()
+                .is_none()
+        );
+        assert!(next_page_url(&base, "not a link header").unwrap().is_none());
+    }
+
+    async fn spawn_paginated_tree_server()
+    -> (Url, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let endpoint = Url::parse(&format!("http://{addr}")).unwrap();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_for_task = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buffer = [0u8; 8192];
+                let read = socket.read(&mut buffer).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]);
+                hits_for_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let (body, link) = if request.contains("cursor=page2") {
+                    (
+                        r#"[{"type":"file","path":"sub/b.bin","size":2,"oid":"def"}]"#,
+                        String::new(),
+                    )
+                } else {
+                    (
+                        r#"[{"type":"file","path":"a.bin","size":1,"oid":"abc"},
+                            {"type":"directory","path":"sub"}]"#,
+                        format!(
+                            "Link: <http://{addr}/api/models/org/repo/tree/main?cursor=page2>; rel=\"next\"\r\n"
+                        ),
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n{body}",
+                    body.len(),
+                    link
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        (endpoint, hits)
+    }
+
+    #[tokio::test]
+    async fn follows_hub_tree_pagination() {
+        let (endpoint, hits) = spawn_paginated_tree_server().await;
+        let hub = HubConfig::builder()
+            .hf_endpoint(endpoint.to_string())
+            .build();
+        let client = HubClient::new(&CoreConfig::default(), &hub).unwrap();
+        let entries = client
+            .hf_tree(
+                "org/repo",
+                HubRepoType::Model,
+                "main",
+                &RequestOptions::default(),
+            )
+            .await
+            .unwrap();
+        let paths: Vec<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
+        assert_eq!(paths, vec!["a.bin", "sub/b.bin"]);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     async fn spawn_oversized_server() -> Url {
