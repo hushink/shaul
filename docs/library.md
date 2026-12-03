@@ -3,7 +3,8 @@
 `shaul` embeds the same engine the CLI uses. You get segmented HTTP
 transfers, resume, verification/extraction finalizers, Hugging Face and
 ModelScope snapshots, HLS playlists, static DASH manifests, and (with the `bt`
-feature) BitTorrent, without going through the command line.
+and `ed2k` features) BitTorrent and ED2K, without going through the command
+line.
 
 The examples below are complete programs under
 [`crates/shaul/examples`](../crates/shaul/examples):
@@ -25,8 +26,8 @@ The examples below are complete programs under
 shaul = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
-# Optional: BitTorrent, FTP, HLS, DASH and Hugging Face Xet support.
-# shaul = { version = "1.4", features = ["bt", "dash", "ftp", "hls", "xet"] }
+# Optional: BitTorrent, ED2K, FTP, HLS, DASH and Hugging Face Xet support.
+# shaul = { version = "1.4", features = ["bt", "dash", "ed2k", "ftp", "hls", "xet"] }
 ```
 
 The async API needs a Tokio runtime. The blocking facade
@@ -47,6 +48,8 @@ opens the sidecar task store:
 - DASH (only with the `dash` feature; static single- or compatible
   multi-period manifests, and bounded dynamic captures with SegmentTemplate +
   SegmentTimeline or a constant-duration template, one concatenated output)
+- ED2K (only with the `ed2k` feature; download-only, server-list based, IPv4
+  outbound peers, Red MD4 + AICH verification)
 - direct links as the fallback
 
 ```rust

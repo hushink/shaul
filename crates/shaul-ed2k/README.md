@@ -1,0 +1,66 @@
+# shaul-ed2k
+
+ED2K (eDonkey2000) link parsing and download-only backend for
+[shaul](https://github.com/hushink/shaul).
+
+The backend is intentionally **download-only**: it never shares, seeds or
+serves file data, refuses upload requests from peers, never offers files to a
+server, and never sends source-exchange answers.
+
+## Features
+
+- `ed2k://|file|...` links, including optional AICH roots (`h=`), part hashes
+  (`p=`) and initial sources.
+- eD2K server TCP login and source queries, plus `server.met` parsing for
+  configured server lists.
+- Direct peer downloads with MD4 part verification and the eMule Red ED2K file
+  hash. Files whose size is an exact multiple of 9,728,000 bytes get the
+  protocol's extra empty part.
+- AICH tree verification, `OP_HASHSETANSWER2` part hashes, and block-level
+  repair: corrupt 184,320-byte blocks are re-downloaded via `OP_AICHREQUEST`
+  and patched locally.
+- Resume revalidates each part against MD4/AICH hashes; a complete temporary
+  file can finish without touching the network.
+- Receive-only SX2 source exchange: high-ID sources discovered from peers that
+  advertise source-exchange version 3 or later are added to the retry queue.
+- `0xD4` zlib-compressed control packets are accepted (1 MiB decompression
+  cap); this crate never sends compressed packets or compressed file data.
+- Files above 4 GiB use the 64-bit part request/response opcodes.
+
+## Usage
+
+The CLI enables the `ed2k` feature:
+
+```console
+$ shaul ed2k add-server 'ed2k://|server|1.2.3.4|4661|/'
+$ shaul download 'ed2k://|file|example.bin|123456789|<ed2k-hash>|/'
+```
+
+Library users opt in with `features = ["ed2k"]` and configure servers through
+`Config::ed2k`:
+
+```toml
+[ed2k]
+servers = ["1.2.3.4:4661"]
+server_list = "~/.config/shaul/server.met"   # optional
+peer_limit = 8
+```
+
+## Limits
+
+- IPv4 and outbound connections only; LowID peers cannot be dialled directly.
+- Kad, UDP source queries, obfuscation, IPv6, file-data compression and
+  seeding are not implemented.
+- Servers are never bundled or fetched automatically; use
+  `shaul ed2k update-serverlist` or configure them explicitly.
+
+## Live-network test
+
+Hermetic tests never touch the network. The opt-in acceptance test is ignored
+by default and ships no content:
+
+```console
+$env:SHAUL_ED2K_TEST_LINK = 'ed2k://|file|...'
+$env:SHAUL_ED2K_TEST_SERVER = 'server.example:4661'
+cargo test -p shaul-ed2k --test live_network -- --ignored --nocapture
+```

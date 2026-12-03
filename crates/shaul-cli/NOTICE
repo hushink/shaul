@@ -11,7 +11,7 @@ graph; do not edit it manually. Regenerate with
 
 License overview
 ----------------
-- Apache License 2.0 (289)
+- Apache License 2.0 (291)
 - MIT License (94)
 - Unicode License v3 (19)
 - zlib License (7)
@@ -665,6 +665,7 @@ Used by:
 - shaul-cli 2.0.0 - https://github.com/hushink/shaul
 - shaul-core 2.0.0 - https://github.com/hushink/shaul
 - shaul-dash 2.0.0 - https://github.com/hushink/shaul
+- shaul-ed2k 2.0.0 - https://github.com/hushink/shaul
 - shaul-ftp 2.0.0 - https://github.com/hushink/shaul
 - shaul-hls 2.0.0 - https://github.com/hushink/shaul
 - shaul-http 2.0.0 - https://github.com/hushink/shaul
@@ -6731,6 +6732,7 @@ Used by:
 - hybrid-array 0.4.15 - https://github.com/RustCrypto/hybrid-array
 - inout 0.2.6 - https://github.com/RustCrypto/utils
 - md-5 0.11.0 - https://github.com/RustCrypto/hashes
+- md4 0.11.0 - https://github.com/RustCrypto/hashes
 - sha1 0.11.0 - https://github.com/RustCrypto/hashes
 - sha2 0.11.1 - https://github.com/RustCrypto/hashes
 

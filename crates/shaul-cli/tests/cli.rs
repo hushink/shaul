@@ -1446,6 +1446,64 @@ fn wait_until(mut predicate: impl FnMut() -> bool, message: &str) {
     }
 }
 
+#[test]
+fn ed2k_add_server_writes_the_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = config_path(&dir);
+    let link = "ed2k://|server|1.2.3.4|4661|/";
+
+    let output = run(shaul().args([
+        "--config",
+        path.to_str().unwrap(),
+        "ed2k",
+        "add-server",
+        link,
+    ]));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("1.2.3.4:4661"), "{stdout}");
+
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("[ed2k]"), "{text}");
+    assert_eq!(text.matches("1.2.3.4:4661").count(), 1, "{text}");
+
+    run(shaul().args([
+        "--config",
+        path.to_str().unwrap(),
+        "ed2k",
+        "add-server",
+        link,
+    ]));
+    let text = fs::read_to_string(&path).unwrap();
+    assert_eq!(text.matches("1.2.3.4:4661").count(), 1, "{text}");
+}
+
+#[test]
+fn ed2k_update_serverlist_downloads_and_validates_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = config_path(&dir);
+    let target = dir.path().join("server.met");
+    let data = vec![0xE0, 1, 0, 0, 0, 1, 2, 3, 4, 0x35, 0x12, 0, 0, 0, 0];
+    let (url, _server) = spawn_file_server(data.clone());
+    fs::write(
+        &path,
+        format!(
+            "[ed2k]\nserver_list = {:?}\nserver_list_url = {:?}\n",
+            target.display().to_string(),
+            url
+        ),
+    )
+    .unwrap();
+
+    run(shaul().args([
+        "--config",
+        path.to_str().unwrap(),
+        "ed2k",
+        "update-serverlist",
+    ]));
+
+    assert_eq!(fs::read(&target).unwrap(), data);
+}
+
 /// Minimal HTTP/1.1 server that ignores Range and always returns the full body.
 fn spawn_file_server(data: Vec<u8>) -> (String, thread::JoinHandle<()>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();

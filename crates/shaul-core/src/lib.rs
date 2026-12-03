@@ -63,7 +63,8 @@ pub use blocking::BlockingEngine;
 pub use cache::{CachePruneReport, CacheStats, ContentCache};
 pub use checksum::{Checksum, ChecksumAlgorithm, compute_file_checksum};
 pub use config::{
-    BtConfig, Config, DownloadConfig, HubConfig, NetworkConfig, ProxySetting, ResolvedOptions,
+    BtConfig, Config, DownloadConfig, Ed2kConfig, HubConfig, NetworkConfig, ProxySetting,
+    ResolvedOptions,
 };
 pub use disk::ensure_free_space;
 pub use engine::DownloadEngine;

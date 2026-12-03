@@ -268,6 +268,14 @@ librqbit under `<state_dir>/bt`. Existing destination files are never replaced
 unless `--force`/`--overwrite` is passed; resume normally works through
 librqbit's persisted state.
 
+## Does ED2K upload or seed?
+
+No. The ED2K backend is strictly download-only: file, hash-set and upload
+requests from peers are refused with `OP_FILEREQANSNOFIL`, files are never
+offered to servers or peers, and source-exchange answers are never sent. It
+uses only the configured server list and downloads from dialable IPv4 peers;
+AICH block repair re-downloads corrupt blocks and uploads nothing.
+
 ## How do `add`, `run`, `pause` and `resume` interact?
 
 `shaul add` persists a task and exits. `shaul run` is a long-running worker

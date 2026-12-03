@@ -9,7 +9,7 @@
 **English** | [简体中文](README.zh-CN.md)
 
 A resumable, pluggable download engine for Rust — one API for HTTP(S), HLS,
-DASH, Hugging Face, ModelScope, BitTorrent, FTP and optional Xet.
+DASH, Hugging Face, ModelScope, BitTorrent, FTP, ED2K and optional Xet.
 
 shaul combines segmented transfers, safe resume, checksum verification,
 archive extraction, a persistent queue and an optional content-addressed cache
@@ -17,9 +17,9 @@ behind a small set of replaceable components. Use it as a library or through
 the `shaul` command.
 
 > [!NOTE]
-> The CLI enables BitTorrent, FTP, HLS, DASH and Xet. Library users start with
-> the default feature set and opt in with `features = ["bt"]`, `["ftp"]`,
-> `["hls"]`, `["dash"]` and/or `["xet"]`.
+> The CLI enables BitTorrent, ED2K, FTP, HLS, DASH and Xet. Library users start
+> with the default feature set and opt in with `features = ["bt"]`, `["ed2k"]`,
+> `["ftp"]`, `["hls"]`, `["dash"]` and/or `["xet"]`.
 
 ## Why shaul
 
@@ -77,7 +77,7 @@ Optional protocol support:
 
 ```toml
 [dependencies]
-shaul = { version = "1.4", features = ["bt", "dash", "ftp", "hls", "xet"] }
+shaul = { version = "1.4", features = ["bt", "dash", "ed2k", "ftp", "hls", "xet"] }
 ```
 
 `shaul` has an empty default feature set; every protocol feature is opt-in.
@@ -127,6 +127,10 @@ $ shaul download ./example.torrent --include '*.mkv' --dir ./media
 
 # FTP
 $ shaul download ftp://user:password@example.com/pub/file.bin --dir ./downloads
+
+# ED2K: register a server, then download an ed2k:// file link
+$ shaul ed2k add-server 'ed2k://|server|1.2.3.4|4661|/'
+$ shaul download 'ed2k://|file|example.bin|123456789|<ed2k-hash>|/'
 
 # Proxy, bandwidth and host limits
 $ shaul download https://example.com/file.bin \
@@ -180,9 +184,9 @@ async fn main() -> shaul::Result<()> {
 ```
 
 `default_engine` registers the Hub and direct HTTP parsers/backends. Enable
-`bt`, `ftp` and/or `xet` to add those backends. Use `engine.subscribe()` for
-typed progress events, or `default_blocking_engine` when you do not own a Tokio
-runtime.
+`bt`, `ed2k`, `ftp` and/or `xet` to add those backends. Use `engine.subscribe()`
+for typed progress events, or `default_blocking_engine` when you do not own a
+Tokio runtime.
 
 ## Supported inputs
 
@@ -194,6 +198,7 @@ runtime.
 | Hugging Face | `hf://org/repo`, `hf://datasets/org/repo`, repository URLs |
 | ModelScope | `ms://org/repo`, `ms://datasets/org/repo`, repository URLs |
 | BitTorrent | magnet links, 40-character v1 info hashes, local `.torrent` files |
+| ED2K | `ed2k://` file links with a size and ED2K hash |
 | FTP | `ftp://user:password@example.com/path/file.bin` |
 | Custom protocols | `ResourceKind::Custom { protocol }` plus a custom parser/backend |
 
@@ -270,6 +275,24 @@ HTTPS URLs also accept `/tree/<rev>`, `/blob/<rev>/<path>` and
   manifests with different init segments/MIME/codecs, `availabilityTimeOffset`
   and low-latency chunked delivery, subtitles, alternate audio muxing and
   remuxing are not supported yet.
+
+### ED2K
+
+- `ed2k://|file|...` links over the eD2K server protocol: TCP login, source
+  queries, direct peer downloads and receive-only SX2 source exchange.
+- Source data is verified with the eMule Red ED2K hash and part hashes. Links
+  with an AICH root are verified against the AICH tree; corrupt parts are
+  located at 184,320-byte block level and repaired with `OP_AICHREQUEST`.
+- Resume revalidates each part against MD4/AICH hashes and can finish a
+  complete temporary file without touching the network.
+- Strictly download-only: upload requests are refused, files are never offered
+  to servers or peers, and source-exchange answers are never sent.
+- Servers come from `[ed2k]` configuration (`servers` / `server_list`) and are
+  never bundled. `shaul ed2k add-server` and `shaul ed2k update-serverlist`
+  manage the list explicitly.
+- IPv4 and outbound connections only: LowID peers cannot be dialled directly,
+  and Kad, UDP source queries, obfuscation, compression of file data and IPv6
+  are not implemented.
 
 ### Integrity and post-processing
 
@@ -426,12 +449,17 @@ redacts sensitive headers and removes query strings from HTTP task views.
   a temporary directory and renamed into place. `--rename` suffixes an
   existing extraction target; `--no-delete-archive` keeps the archive even when
   the config deletes archives.
-- `--output` is for single-file direct HTTP/FTP/HLS/DASH links. Use `--dir`
-  for Hub repositories and BitTorrent; those backends reject `--output`.
+- `--output` is for single-file direct HTTP/FTP/HLS/DASH/ED2K links. Use
+  `--dir` for Hub repositories and BitTorrent; those backends reject
+  `--output`.
 - BitTorrent is leech-only: uploads are served while downloading, then the
   torrent is paused after completion. Existing destination files are refused
   unless `--force` is passed; librqbit's persisted state normally handles
   resume.
+- ED2K is strictly download-only and uses only the configured server list. It
+  refuses peer upload requests, never publishes files, stages parts under
+  `<output>.shaul.ed2k.parts/`, and verifies the final Red ED2K hash plus AICH
+  when the link carries a root. `--mirror` and the content cache do not apply.
 
 ## Library documentation
 

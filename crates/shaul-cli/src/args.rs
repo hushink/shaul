@@ -99,6 +99,8 @@ pub enum Commands {
     Info(InfoArgs),
     /// Manage configuration
     Config(ConfigArgs),
+    /// Manage ED2K servers
+    Ed2k(Ed2kArgs),
     /// Check config, directories, proxy and provider credentials
     Doctor,
     /// Show task and content-cache statistics
@@ -388,6 +390,30 @@ pub struct IdsArgs {
 pub struct ConfigArgs {
     #[command(subcommand)]
     pub command: ConfigCmd,
+}
+
+/// ED2K server management.
+#[derive(Args, Debug)]
+pub struct Ed2kArgs {
+    /// ED2K server command.
+    #[command(subcommand)]
+    pub command: Ed2kCmd,
+}
+
+/// ED2K server management commands.
+#[derive(Subcommand, Debug)]
+pub enum Ed2kCmd {
+    /// Add an `ed2k://|server|IP|PORT|/` link to the server list
+    AddServer(AddServerArgs),
+    /// Download and validate `ed2k.server_list_url` into `ed2k.server_list`
+    UpdateServerlist,
+}
+
+/// Arguments for `ed2k add-server`.
+#[derive(Args, Debug)]
+pub struct AddServerArgs {
+    /// `ed2k://|server|IP|PORT|/` link
+    pub link: String,
 }
 
 #[derive(Subcommand, Debug)]

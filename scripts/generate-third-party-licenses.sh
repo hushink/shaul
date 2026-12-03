@@ -4,7 +4,7 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root"
 
-crates="shaul-core shaul-http shaul-hub shaul-bt shaul-ftp shaul-hls shaul-dash shaul shaul-cli"
+crates="shaul-core shaul-http shaul-hub shaul-bt shaul-ed2k shaul-ftp shaul-hls shaul-dash shaul shaul-cli"
 for crate in $crates; do
     printf 'Generating third-party licenses for %s\n' "$crate"
     cargo about generate \

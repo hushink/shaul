@@ -9,6 +9,7 @@ shaul = { version = "2.0.0", path = "crates/shaul" }
 shaul-bt = { version = "2.0.0", path = "crates/shaul-bt" }
 shaul-core = { version = "2.0.0", path = "crates/shaul-core" }
 shaul-dash = { version = "2.0.0", path = "crates/shaul-dash" }
+shaul-ed2k = { version = "2.0.0", path = "crates/shaul-ed2k" }
 shaul-ftp = { version = "2.0.0", path = "crates/shaul-ftp" }
 shaul-hls = { version = "2.0.0", path = "crates/shaul-hls" }
 shaul-hub = { version = "2.0.0", path = "crates/shaul-hub" }
@@ -33,6 +34,7 @@ http = "1"
 indicatif = "0.18"
 librqbit = { version = "9.1", default-features = false, features = ["rust-tls"] }
 md-5 = "0.11"
+md4 = "0.11"
 percent-encoding = "2"
 quick-xml = "0.42"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "socks", "http2"] }

@@ -4,8 +4,8 @@
 - 基线：`0.3.0`（commit `9e7226f`）
 - 目标：`1.0.0` 的公开 API 稳定性契约
 - 状态：`1.0.0` 于 2026-11-18 发布，`1.1.0`、`1.2.0` 于 2026-11-19 发布，`1.2.1` 于 2026-11-21 发布到 crates.io；后续按本文的 semver 规则维护
-- 范围：`shaul-core`、`shaul-http`、`shaul-hub`、`shaul-bt`、`shaul-ftp`、
-  `shaul-hls`、`shaul-dash`、`shaul`、`shaul-cli`
+- 范围：`shaul-core`、`shaul-http`、`shaul-hub`、`shaul-bt`、`shaul-ed2k`、
+  `shaul-ftp`、`shaul-hls`、`shaul-dash`、`shaul`、`shaul-cli`
 
 本文只记录**对外承诺**和**已知风险**，不重复 README 的功能说明。CLI 参数与
 `config.toml` 的兼容性也在承诺范围内，但以行为兼容为主，不承诺内部字段顺序。
@@ -18,10 +18,11 @@
 | `shaul-http` | `HttpBackend`、`DirectLinkParser`、默认 router | `filename` 已改为私有 |
 | `shaul-hub` | `HubBackend`、`HubClient`、`HubEntry`、两个 parser、默认 router | `cache` 已改为私有 |
 | `shaul-bt` | `BtBackend`、`TorrentParser`、默认 router | 不泄漏 `librqbit` 类型 |
+| `shaul-ed2k` | `Ed2kBackend`、`Ed2kParser`、link/server/hash/protocol 模块 | 下载专用；不泄漏网络实现类型 |
 | `shaul-ftp` | `FtpBackend`、`FtpParser`、默认 router | 不泄漏 `suppaftp` 类型 |
 | `shaul-hls` | `HlsBackend`、`HlsClient`、`HlsParser`、playlist 类型 | 不泄漏 `reqwest` 类型；可选 feature |
 | `shaul-dash` | `DashBackend`、`DashClient`、`DashParser`、MPD/Representation 类型 | 不泄漏 `reqwest`/`quick-xml` 类型；可选 feature |
-| `shaul` | 重新导出上述稳定项 + `default_engine`/`default_blocking_engine`/`default_router`/`BlockingEngine`/`CancellationToken` | `bt`、`ftp`、`hls`、`dash` 为可选 feature |
+| `shaul` | 重新导出上述稳定项 + `default_engine`/`default_blocking_engine`/`default_router`/`BlockingEngine`/`CancellationToken` | `bt`、`ed2k`、`ftp`、`hls`、`dash` 为可选 feature |
 | `shaul-cli` | `shaul` 二进制、命令、配置键、JSON 事件输出 | 进程边界，不是 Rust API |
 
 第三方依赖类型只出现在明确接受的位置：`tokio::sync::broadcast::Receiver`
@@ -99,10 +100,10 @@ sidecar 的**语义**仍受保护：`TASK_SCHEMA_VERSION = 1`、`TaskResume.vers
    - `shaul-core::util`、`shaul-hub::cache`、`shaul-http::filename` 改为私有，
      避免把内部 helper 变成 1.0 承诺。
 6. **feature 边界**
-   - `shaul` 的默认 features 为空；`bt` 才引入 `shaul-bt`，`ftp` 才引入
-     `shaul-ftp`，`hls` 才引入 `shaul-hls`，`dash` 才引入 `shaul-dash`，
-     `xet` 才引入 `shaul-hub/xet` 与 `hf-xet`。增加 feature 是 minor 变更，
-     删除或改变默认值是 major 变更。
+   - `shaul` 的默认 features 为空；`bt` 才引入 `shaul-bt`，`ed2k` 才引入
+     `shaul-ed2k`，`ftp` 才引入 `shaul-ftp`，`hls` 才引入 `shaul-hls`，`dash`
+     才引入 `shaul-dash`，`xet` 才引入 `shaul-hub/xet` 与 `hf-xet`。增加
+     feature 是 minor 变更，删除或改变默认值是 major 变更。
 7. **跨平台 CI**
    - `.github/workflows/ci.yml` 覆盖 Linux/Windows/macOS 测试、rustfmt、
      clippy、rustdoc、feature 组合、release build 与 MSRV 1.95。

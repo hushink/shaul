@@ -1,0 +1,1891 @@
+//! ED2K download backend for shaul.
+
+use std::collections::{HashSet, VecDeque};
+use std::net::SocketAddrV4;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use shaul_core::{
+    BackendCapabilities, CancellationToken, Config, DownloadBackend, DownloadOutcome,
+    DownloadRequest, Ed2kConfig, Error, EventKind, FileOutcome, Resource, ResourceKind, Result,
+    validate_relative_path,
+};
+use shaul_http::segment::{
+    apply_conflict_policy, create_dir_all, ensure_parent, relative_path, remove_dir_all_if_exists,
+};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::Semaphore;
+
+use crate::hash::{BLOCK_SIZE, Ed2kHash, PART_SIZE, hash_file, md4_bytes, part_count};
+use crate::link::PROTOCOL;
+use crate::metadata::{Ed2kMetadata, parse_metadata};
+use crate::peer::{PeerSession, PeerSessionConfig, SourceSink};
+use crate::protocol::{AichAnswerParse, FileIdentifier};
+use crate::server::{ServerSession, ServerSessionConfig, random_user_hash};
+use crate::server_met::read_server_met;
+
+/// Maximum time spent waiting in a peer's upload queue.
+const QUEUE_TIMEOUT_SECS: u64 = 300;
+
+/// Time allowed for a peer to answer an AICH hash-set request before falling
+/// back to the legacy MD4 hash set.
+const AICH_HASHSET_TIMEOUT_SECS: u64 = 5;
+
+/// Upper bound on ED2K sources tracked for one download, including sources
+/// discovered through source exchange.
+const MAX_ED2K_SOURCES: usize = 512;
+
+/// Download-only ED2K backend.
+pub struct Ed2kBackend {
+    config: Ed2kConfig,
+    user_hash: [u8; 16],
+    peer_slots: Arc<Semaphore>,
+}
+
+impl Ed2kBackend {
+    /// Creates a backend from the global shaul configuration.
+    pub fn new(config: &Config) -> Self {
+        let peer_limit = config.ed2k.peer_limit.unwrap_or(8).max(1);
+        Self {
+            config: config.ed2k.clone(),
+            user_hash: random_user_hash(),
+            peer_slots: Arc::new(Semaphore::new(peer_limit)),
+        }
+    }
+
+    fn peer_limit(&self) -> usize {
+        self.config.peer_limit.unwrap_or(8).max(1)
+    }
+
+    fn client_name(&self) -> String {
+        self.config
+            .client_name
+            .clone()
+            .unwrap_or_else(|| format!("shaul/{}", env!("CARGO_PKG_VERSION")))
+    }
+
+    fn server_config(&self) -> ServerSessionConfig {
+        ServerSessionConfig {
+            user_hash: self.user_hash,
+            client_id: 0,
+            tcp_port: 0,
+            client_name: self.client_name(),
+            connect_timeout: Duration::from_secs(self.config.connect_timeout_secs.max(1)),
+            io_timeout: Duration::from_secs(self.config.io_timeout_secs.max(1)),
+        }
+    }
+
+    fn peer_config(&self) -> PeerSessionConfig {
+        PeerSessionConfig {
+            user_hash: self.user_hash,
+            client_id: 0,
+            tcp_port: 0,
+            client_name: self.client_name(),
+            connect_timeout: Duration::from_secs(self.config.connect_timeout_secs.max(1)),
+            io_timeout: Duration::from_secs(self.config.io_timeout_secs.max(1)),
+            queue_timeout: Duration::from_secs(QUEUE_TIMEOUT_SECS),
+        }
+    }
+
+    fn configured_servers(&self) -> Vec<SocketAddrV4> {
+        let mut servers = Vec::new();
+        let mut seen = HashSet::new();
+        for raw in &self.config.servers {
+            match SocketAddrV4::from_str(raw.trim()) {
+                Ok(address) => {
+                    if seen.insert(address) {
+                        servers.push(address);
+                    }
+                }
+                Err(_) => tracing::warn!(
+                    server = %raw,
+                    "ignoring ED2K server address that is not an IPv4 host:port"
+                ),
+            }
+        }
+        if let Some(path) = &self.config.server_list {
+            match read_server_met(path) {
+                Ok(entries) => {
+                    for entry in entries {
+                        if seen.insert(entry.address) {
+                            servers.push(entry.address);
+                        }
+                    }
+                }
+                Err(error) => tracing::warn!(
+                    path = %path.display(),
+                    %error,
+                    "could not read ED2K server list"
+                ),
+            }
+        }
+        servers
+    }
+
+    async fn collect_sources(
+        &self,
+        metadata: &Ed2kMetadata,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<SocketAddrV4>> {
+        let mut sources = Vec::new();
+        let mut seen = HashSet::new();
+        for source in &metadata.sources {
+            if seen.insert(*source) {
+                sources.push(*source);
+            }
+        }
+
+        let servers = self.configured_servers();
+        let had_servers = !servers.is_empty();
+        for server in servers {
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            match self.query_server(server, metadata).await {
+                Ok(found) => {
+                    for source in found {
+                        if seen.insert(source) {
+                            sources.push(source);
+                        }
+                    }
+                }
+                Err(error) => tracing::warn!(%server, %error, "ED2K server query failed"),
+            }
+            if !sources.is_empty() {
+                break;
+            }
+        }
+
+        if sources.is_empty() {
+            return Err(if had_servers {
+                Error::Backend("no ED2K sources found".to_string())
+            } else {
+                Error::Config("no ED2K servers configured".to_string())
+            });
+        }
+        Ok(sources)
+    }
+
+    async fn query_server(
+        &self,
+        server: SocketAddrV4,
+        metadata: &Ed2kMetadata,
+    ) -> Result<Vec<SocketAddrV4>> {
+        let mut session = ServerSession::connect(server, self.server_config())
+            .await
+            .map_err(|error| backend_error(format!("server {server}: {error}")))?;
+        session
+            .login()
+            .await
+            .map_err(|error| backend_error(format!("server {server}: {error}")))?;
+        let entries = session
+            .query_sources(*metadata.hash.as_bytes(), metadata.size)
+            .await
+            .map_err(|error| backend_error(format!("server {server}: {error}")))?;
+        Ok(entries
+            .iter()
+            .filter_map(|entry| entry.socket_addr())
+            .filter(|address| address.port() != 0)
+            .collect())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn download_from_peer(
+        &self,
+        source: SocketAddrV4,
+        metadata: &Ed2kMetadata,
+        request: &DownloadRequest,
+        temp_file: &Path,
+        relative: &str,
+        reuse_existing: bool,
+        part_indices: Option<&[usize]>,
+        shared_progress: Option<&AtomicU64>,
+        source_sink: &SourceSink,
+    ) -> Result<()> {
+        let _permit = self
+            .peer_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| backend_error("ED2K peer limiter is closed".to_string()))?;
+        let mut session = PeerSession::connect(source, self.peer_config())
+            .await
+            .map_err(|error| backend_error(format!("peer {source}: {error}")))?;
+        session.enable_source_exchange(*metadata.hash.as_bytes(), source_sink.clone());
+        session
+            .handshake()
+            .await
+            .map_err(|error| backend_error(format!("peer {source}: {error}")))?;
+        session
+            .wait_for_upload_slot(*metadata.hash.as_bytes())
+            .await
+            .map_err(|error| backend_error(format!("peer {source}: {error}")))?;
+
+        let expected_aich_parts = if metadata.size <= PART_SIZE {
+            0
+        } else {
+            metadata.size.div_ceil(PART_SIZE)
+        };
+        let mut md4_hashes = if metadata.part_hashes.is_empty() {
+            None
+        } else {
+            Some(metadata.part_hashes.clone())
+        };
+        let mut aich_part_hashes = None;
+
+        if self.config.verify_aich
+            && let Some(root) = metadata.aich
+        {
+            let identifier = FileIdentifier {
+                hash: *metadata.hash.as_bytes(),
+                size: Some(metadata.size),
+                aich: Some(*root.as_bytes()),
+            };
+            let attempt = tokio::time::timeout(
+                Duration::from_secs(AICH_HASHSET_TIMEOUT_SECS),
+                session.fetch_hashset2(&identifier, 0x03),
+            )
+            .await;
+            match attempt {
+                Ok(Ok(answer)) => {
+                    if let Some(aich) = &answer.aich {
+                        let count_ok = aich.part_hashes.len() as u64 == expected_aich_parts;
+                        let root_ok = aich.master == *root.as_bytes();
+                        let parts_ok = expected_aich_parts == 0
+                            || (count_ok
+                                && crate::aich::verify_part_hashes(
+                                    &aich.part_hashes,
+                                    root.as_bytes(),
+                                ));
+                        if root_ok && count_ok && parts_ok {
+                            if expected_aich_parts > 0 {
+                                aich_part_hashes = Some(aich.part_hashes.clone());
+                            }
+                        } else {
+                            tracing::warn!(
+                                %source,
+                                "peer AICH hash set does not match the link root"
+                            );
+                        }
+                    }
+                    if md4_hashes.is_none()
+                        && let Some(md4) = answer.md4
+                    {
+                        md4_hashes = Some(normalize_hashset(md4.hashes, metadata.size)?);
+                    }
+                }
+                Ok(Err(error)) => {
+                    tracing::warn!(%source, %error, "peer did not provide an AICH hash set");
+                }
+                Err(_) => {
+                    tracing::warn!(%source, "peer did not answer the AICH hash-set request");
+                }
+            }
+        }
+
+        let part_hashes = match md4_hashes {
+            Some(hashes) => hashes,
+            None => {
+                let hashes = session
+                    .fetch_hashset(*metadata.hash.as_bytes())
+                    .await
+                    .map_err(|error| backend_error(format!("peer {source}: {error}")))?;
+                normalize_hashset(hashes, metadata.size)?
+            }
+        };
+        let aich_flags = aich_part_hashes
+            .as_ref()
+            .map(|_| crate::aich::part_left_flags(metadata.size));
+
+        let mut file = tokio::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(temp_file)
+            .await?;
+        file.set_len(metadata.size).await?;
+        let mut local_progress = 0_u64;
+        let mut add_progress = |bytes: u64| -> u64 {
+            match shared_progress {
+                Some(shared) => shared.fetch_add(bytes, Ordering::Relaxed) + bytes,
+                None => {
+                    local_progress += bytes;
+                    local_progress
+                }
+            }
+        };
+        let indices: Vec<usize> = match part_indices {
+            Some(indices) => indices.to_vec(),
+            None => (0..part_hashes.len()).collect(),
+        };
+        for index in indices {
+            let expected = &part_hashes[index];
+            let part_start = index as u64 * PART_SIZE;
+            let part_end = (part_start + PART_SIZE).min(metadata.size);
+            let part_length = (part_end - part_start) as usize;
+            let aich_expected = aich_part_hashes
+                .as_ref()
+                .and_then(|parts| parts.get(index))
+                .copied();
+            let is_left = aich_flags.as_ref().map(|flags| flags[index]);
+
+            if reuse_existing {
+                let mut existing = vec![0_u8; part_length];
+                file.seek(std::io::SeekFrom::Start(part_start)).await?;
+                file.read_exact(&mut existing).await?;
+                if part_is_valid(&existing, expected, aich_expected.as_ref(), is_left) {
+                    let progress = add_progress(part_length as u64);
+                    request.events.emit(EventKind::Progress {
+                        task_id: request.task_id,
+                        file: relative.to_string(),
+                        downloaded_bytes: progress,
+                        total_bytes: Some(metadata.size),
+                    });
+                    continue;
+                }
+            }
+
+            let mut part = Vec::with_capacity(part_length);
+            let mut block_start = part_start;
+            while block_start < part_end {
+                if request.cancel.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                let block_end = (block_start + BLOCK_SIZE).min(part_end);
+                let data = session
+                    .download_range(*metadata.hash.as_bytes(), block_start, block_end)
+                    .await
+                    .map_err(|error| backend_error(format!("peer {source}: {error}")))?;
+                if data.len() as u64 != block_end - block_start {
+                    return Err(backend_error(format!("peer {source}: short ED2K block")));
+                }
+                file.seek(std::io::SeekFrom::Start(block_start)).await?;
+                file.write_all(&data).await?;
+                part.extend_from_slice(&data);
+                let progress = add_progress(data.len() as u64);
+                request.events.emit(EventKind::Progress {
+                    task_id: request.task_id,
+                    file: relative.to_string(),
+                    downloaded_bytes: progress,
+                    total_bytes: Some(metadata.size),
+                });
+                block_start = block_end;
+            }
+
+            if !part_is_valid(&part, expected, aich_expected.as_ref(), is_left) {
+                let repaired = match (aich_expected, is_left) {
+                    (Some(expected_aich), Some(is_left)) if part_length as u64 > BLOCK_SIZE => {
+                        self.repair_part(
+                            &mut session,
+                            source,
+                            metadata,
+                            &mut file,
+                            part_start,
+                            index,
+                            &mut part,
+                            expected_aich,
+                            is_left,
+                        )
+                        .await?
+                    }
+                    _ => false,
+                };
+                if !repaired || !part_is_valid(&part, expected, aich_expected.as_ref(), is_left) {
+                    return Err(backend_error(format!(
+                        "peer {source}: ED2K part {index} hash mismatch"
+                    )));
+                }
+            }
+        }
+        file.flush().await?;
+        file.sync_all().await?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn repair_part(
+        &self,
+        session: &mut PeerSession,
+        source: SocketAddrV4,
+        metadata: &Ed2kMetadata,
+        file: &mut tokio::fs::File,
+        part_start: u64,
+        part_index: usize,
+        part: &mut [u8],
+        expected_aich: [u8; 20],
+        is_left: bool,
+    ) -> Result<bool> {
+        let Some(master) = metadata.aich else {
+            return Ok(false);
+        };
+        let parsed = session
+            .request_aich_recovery(
+                *metadata.hash.as_bytes(),
+                part_index as u16,
+                *master.as_bytes(),
+                metadata.size > 4_290_048_000,
+            )
+            .await
+            .map_err(|error| backend_error(format!("peer {source}: AICH recovery: {error}")))?;
+        let AichAnswerParse::Success(answer) = parsed else {
+            return Ok(false);
+        };
+        if answer.hash != *metadata.hash.as_bytes()
+            || answer.part != part_index as u16
+            || answer.master != *master.as_bytes()
+        {
+            return Ok(false);
+        }
+
+        let block_count = part.len().div_ceil(BLOCK_SIZE as usize);
+        if answer.recovery.len() < block_count {
+            return Ok(false);
+        }
+        let block_hashes: Vec<[u8; 20]> = answer.recovery[answer.recovery.len() - block_count..]
+            .iter()
+            .map(|entry| entry.hash)
+            .collect();
+        if crate::aich::part_hash_from_block_hashes(&block_hashes, is_left) != expected_aich {
+            return Ok(false);
+        }
+
+        let our_blocks = crate::aich::block_hashes(part);
+        let mut repaired = false;
+        for (block_index, expected_block) in block_hashes.iter().enumerate() {
+            if our_blocks[block_index] == *expected_block {
+                continue;
+            }
+            let block_start = block_index as u64 * BLOCK_SIZE;
+            let block_end = (block_start + BLOCK_SIZE).min(part.len() as u64);
+            let data = session
+                .download_range(
+                    *metadata.hash.as_bytes(),
+                    part_start + block_start,
+                    part_start + block_end,
+                )
+                .await
+                .map_err(|error| {
+                    backend_error(format!("peer {source}: AICH block repair: {error}"))
+                })?;
+            if data.len() as u64 != block_end - block_start {
+                return Ok(false);
+            }
+            part[block_start as usize..block_end as usize].copy_from_slice(&data);
+            file.seek(std::io::SeekFrom::Start(part_start + block_start))
+                .await?;
+            file.write_all(&data).await?;
+            repaired = true;
+        }
+        Ok(repaired)
+    }
+
+    async fn verify_aich_hash(&self, path: &Path, metadata: &Ed2kMetadata) -> Result<()> {
+        if !self.config.verify_aich {
+            return Ok(());
+        }
+        let Some(expected) = metadata.aich else {
+            return Ok(());
+        };
+        let path = path.to_path_buf();
+        let actual = tokio::task::spawn_blocking(move || crate::aich::hash_file(&path))
+            .await
+            .map_err(|error| backend_error(format!("AICH hashing task failed: {error}")))?
+            .map_err(Error::Io)?;
+        if actual != *expected.as_bytes() {
+            return Err(backend_error(format!(
+                "ED2K AICH hash mismatch: expected {}, got {}",
+                hex::encode(expected.as_bytes()),
+                hex::encode(actual)
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl DownloadBackend for Ed2kBackend {
+    fn name(&self) -> &'static str {
+        "ed2k"
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities::new(false, true, false)
+    }
+
+    fn supports(&self, resource: &Resource) -> bool {
+        matches!(&resource.kind, ResourceKind::Custom { protocol } if protocol == PROTOCOL)
+    }
+
+    async fn download(&self, request: DownloadRequest) -> Result<DownloadOutcome> {
+        if request.cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let metadata = parse_metadata(&request.resource.metadata)?;
+
+        let final_path = resolve_final_path(&request, &metadata)?;
+        let final_path = apply_conflict_policy(final_path, &request.options).await?;
+        ensure_parent(&final_path).await?;
+        let relative = relative_path(&request.destination, &final_path);
+        let temp_dir = temp_dir_for(&final_path)?;
+        if !request.options.resume {
+            remove_dir_all_if_exists(&temp_dir).await?;
+        }
+        create_dir_all(&temp_dir).await?;
+        let temp_file = temp_dir.join("data.part");
+        let mut reuse_existing = request.options.resume
+            && tokio::fs::metadata(&temp_file)
+                .await
+                .map(|file_meta| file_meta.len() == metadata.size)
+                .unwrap_or(false);
+        if !reuse_existing {
+            tokio::fs::File::create(&temp_file).await?;
+        }
+
+        request.events.emit(EventKind::FileStarted {
+            task_id: request.task_id,
+            file: relative.clone(),
+            total_bytes: Some(metadata.size),
+        });
+
+        if reuse_existing
+            && !metadata.part_hashes.is_empty()
+            && all_parts_valid(&temp_file, &metadata).await?
+        {
+            request.events.emit(EventKind::Progress {
+                task_id: request.task_id,
+                file: relative.clone(),
+                downloaded_bytes: metadata.size,
+                total_bytes: Some(metadata.size),
+            });
+            verify_file_hash(&temp_file, &metadata).await?;
+            self.verify_aich_hash(&temp_file, &metadata).await?;
+            tokio::fs::rename(&temp_file, &final_path).await?;
+            let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+            return Ok(DownloadOutcome::Completed(vec![FileOutcome::new(
+                final_path,
+                relative,
+                metadata.size,
+                None,
+                true,
+            )]));
+        }
+
+        let mut sources: VecDeque<SocketAddrV4> = self
+            .collect_sources(&metadata, &request.cancel)
+            .await?
+            .into();
+        let mut known: HashSet<SocketAddrV4> = sources.iter().copied().collect();
+        let source_sink = SourceSink::default();
+        let part_total = part_count(metadata.size) as usize;
+        let worker_limit = sources.len().min(self.peer_limit()).min(part_total);
+        if worker_limit > 1 {
+            let parallel: Vec<SocketAddrV4> = sources.drain(..worker_limit).collect();
+            let mut chunks = vec![Vec::new(); worker_limit];
+            for index in 0..part_total {
+                chunks[index % worker_limit].push(index);
+            }
+            let shared_progress = Arc::new(AtomicU64::new(0));
+            let results = futures_util::future::join_all(parallel.iter().zip(chunks.iter()).map(
+                |(source, chunk)| {
+                    let progress = Arc::clone(&shared_progress);
+                    let backend = self;
+                    let metadata = &metadata;
+                    let request = &request;
+                    let temp_file = &temp_file;
+                    let relative = &relative;
+                    let source_sink = &source_sink;
+                    async move {
+                        backend
+                            .download_from_peer(
+                                *source,
+                                metadata,
+                                request,
+                                temp_file,
+                                relative,
+                                reuse_existing,
+                                Some(chunk.as_slice()),
+                                Some(progress.as_ref()),
+                                source_sink,
+                            )
+                            .await
+                    }
+                },
+            ))
+            .await;
+
+            if results.iter().all(Result::is_ok) {
+                verify_file_hash(&temp_file, &metadata).await?;
+                self.verify_aich_hash(&temp_file, &metadata).await?;
+                tokio::fs::rename(&temp_file, &final_path).await?;
+                let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+                return Ok(DownloadOutcome::Completed(vec![FileOutcome::new(
+                    final_path,
+                    relative,
+                    metadata.size,
+                    None,
+                    true,
+                )]));
+            }
+            for result in results {
+                if let Err(error) = result {
+                    tracing::warn!(%error, "ED2K parallel peer attempt failed");
+                }
+            }
+            // Retry the parallel peers once through the sequential path, now
+            // reusing any parts that were downloaded successfully.
+            for source in parallel {
+                sources.push_back(source);
+            }
+            reuse_existing = true;
+        }
+        enqueue_discovered_sources(
+            &source_sink,
+            metadata.hash.as_bytes(),
+            &mut sources,
+            &mut known,
+        );
+
+        let mut last_error = None;
+        while let Some(source) = sources.pop_front() {
+            if request.cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let attempt = self
+                .download_from_peer(
+                    source,
+                    &metadata,
+                    &request,
+                    &temp_file,
+                    &relative,
+                    reuse_existing,
+                    None,
+                    None,
+                    &source_sink,
+                )
+                .await;
+            match attempt {
+                Ok(()) => match verify_file_hash(&temp_file, &metadata).await {
+                    Ok(()) => match self.verify_aich_hash(&temp_file, &metadata).await {
+                        Ok(()) => {
+                            tokio::fs::rename(&temp_file, &final_path).await?;
+                            let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+                            return Ok(DownloadOutcome::Completed(vec![FileOutcome::new(
+                                final_path,
+                                relative,
+                                metadata.size,
+                                None,
+                                true,
+                            )]));
+                        }
+                        Err(error) => {
+                            tracing::warn!(%source, %error, "ED2K AICH verification failed");
+                            last_error = Some(error);
+                        }
+                    },
+                    Err(error) => {
+                        tracing::warn!(%source, %error, "ED2K file verification failed");
+                        last_error = Some(error);
+                    }
+                },
+                Err(error) if error.is_cancelled() => return Err(error),
+                Err(error) => {
+                    tracing::warn!(%source, %error, "ED2K peer attempt failed");
+                    reuse_existing = true;
+                    last_error = Some(error);
+                }
+            }
+            enqueue_discovered_sources(
+                &source_sink,
+                metadata.hash.as_bytes(),
+                &mut sources,
+                &mut known,
+            );
+        }
+        Err(last_error.unwrap_or_else(|| backend_error("no ED2K source succeeded".to_string())))
+    }
+}
+
+fn enqueue_discovered_sources(
+    sink: &SourceSink,
+    file_hash: &[u8; 16],
+    sources: &mut VecDeque<SocketAddrV4>,
+    known: &mut HashSet<SocketAddrV4>,
+) {
+    for answer in sink.take() {
+        if answer.hash != *file_hash {
+            continue;
+        }
+        for entry in answer.sources {
+            let Some(address) = entry.socket_addr() else {
+                continue;
+            };
+            if address.port() == 0 || known.len() >= MAX_ED2K_SOURCES {
+                continue;
+            }
+            if known.insert(address) {
+                tracing::debug!(%address, "discovered an ED2K source through source exchange");
+                sources.push_back(address);
+            }
+        }
+    }
+}
+
+fn resolve_final_path(request: &DownloadRequest, metadata: &Ed2kMetadata) -> Result<PathBuf> {
+    validate_relative_path(&metadata.name)?;
+    Ok(match &request.options.output {
+        Some(output) if output.is_dir() => output.join(&metadata.name),
+        Some(output) => output.clone(),
+        None => request.destination.join(&metadata.name),
+    })
+}
+
+fn temp_dir_for(final_path: &Path) -> Result<PathBuf> {
+    let name = final_path
+        .file_name()
+        .ok_or_else(|| backend_error("ED2K output path has no file name".to_string()))?;
+    Ok(final_path.with_file_name(format!("{}.shaul.ed2k.parts", name.to_string_lossy())))
+}
+
+fn part_is_valid(
+    part: &[u8],
+    expected_md4: &Ed2kHash,
+    expected_aich: Option<&[u8; 20]>,
+    is_left: Option<bool>,
+) -> bool {
+    if &md4_bytes(part) != expected_md4 {
+        return false;
+    }
+    match (expected_aich, is_left) {
+        (Some(expected), Some(flag)) => crate::aich::part_hash_with_flag(part, flag) == *expected,
+        _ => true,
+    }
+}
+
+fn normalize_hashset(mut hashes: Vec<[u8; 16]>, size: u64) -> Result<Vec<Ed2kHash>> {
+    let red = part_count(size);
+    let blue = size.div_ceil(PART_SIZE);
+    if hashes.len() as u64 == red {
+        return Ok(hashes.into_iter().map(Ed2kHash::from_bytes).collect());
+    }
+    if size > 0 && hashes.len() as u64 == blue && red == blue + 1 {
+        hashes.push(*Ed2kHash::md4_empty().as_bytes());
+        return Ok(hashes.into_iter().map(Ed2kHash::from_bytes).collect());
+    }
+    Err(backend_error(format!(
+        "peer hash set has {} hashes, expected {red}",
+        hashes.len()
+    )))
+}
+
+async fn all_parts_valid(path: &Path, metadata: &Ed2kMetadata) -> Result<bool> {
+    let Ok(file_meta) = tokio::fs::metadata(path).await else {
+        return Ok(false);
+    };
+    if file_meta.len() != metadata.size {
+        return Ok(false);
+    }
+    let mut file = tokio::fs::File::open(path).await?;
+    for (index, expected) in metadata.part_hashes.iter().enumerate() {
+        let start = index as u64 * PART_SIZE;
+        let end = (start + PART_SIZE).min(metadata.size);
+        let mut part = vec![0_u8; (end - start) as usize];
+        file.seek(std::io::SeekFrom::Start(start)).await?;
+        file.read_exact(&mut part).await?;
+        if &md4_bytes(&part) != expected {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+async fn verify_file_hash(path: &Path, metadata: &Ed2kMetadata) -> Result<()> {
+    let path = path.to_path_buf();
+    let actual = tokio::task::spawn_blocking(move || hash_file(&path))
+        .await
+        .map_err(|error| backend_error(format!("ED2K hashing task failed: {error}")))?
+        .map_err(Error::Io)?;
+    if actual != metadata.hash {
+        return Err(backend_error(format!(
+            "ED2K file hash mismatch: expected {}, got {actual}",
+            metadata.hash
+        )));
+    }
+    Ok(())
+}
+
+fn backend_error(message: String) -> Error {
+    Error::Backend(message)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use shaul_core::{
+        CancellationToken, Config, DownloadBackend, DownloadOutcome, DownloadRequest, EventSink,
+        RequestOptions, Resource, ResourceKind, ResumeCheckpoint, TaskOptions, TaskResume,
+    };
+    use tempfile::tempdir;
+    use tokio::net::TcpListener;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::aich;
+    use crate::hash::{BLOCK_SIZE, PART_SIZE, hash_bytes, md4_bytes, part_count};
+    use crate::parser::{META_AICH, META_HASH, META_NAME, META_PART_HASHES, META_SIZE};
+    use crate::protocol::{EmuleInfo, HelloAnswer, build_emule_info, build_hello_answer};
+    use crate::wire::{self, PROTOCOL_EDONKEY, PROTOCOL_EMULE, Packet, opcode};
+
+    struct NoopCheckpoint;
+
+    #[async_trait]
+    impl ResumeCheckpoint for NoopCheckpoint {
+        async fn save(&self, _resume: &TaskResume) -> shaul_core::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn config_for(server: SocketAddrV4) -> Config {
+        let mut config = Config::default();
+        config.ed2k.servers = vec![server.to_string()];
+        config.ed2k.connect_timeout_secs = 2;
+        config.ed2k.io_timeout_secs = 2;
+        config
+    }
+
+    fn resource(data: &[u8]) -> Resource {
+        let mut metadata = BTreeMap::new();
+        metadata.insert(META_HASH.to_string(), hash_bytes(data).to_hex());
+        metadata.insert(META_SIZE.to_string(), data.len().to_string());
+        metadata.insert(META_NAME.to_string(), "sample.bin".to_string());
+        Resource {
+            kind: ResourceKind::Custom {
+                protocol: crate::link::PROTOCOL.to_string(),
+            },
+            name: "sample.bin".to_string(),
+            files: Vec::new(),
+            request: RequestOptions::default(),
+            checksum: None,
+            revision: None,
+            metadata,
+        }
+    }
+
+    fn download_request(
+        config: &Config,
+        destination: &std::path::Path,
+        resource: Resource,
+        cancel: CancellationToken,
+    ) -> DownloadRequest {
+        let options = config
+            .resolve(destination, &TaskOptions::default())
+            .unwrap();
+        DownloadRequest {
+            task_id: Uuid::new_v4(),
+            resource,
+            destination: destination.to_path_buf(),
+            options,
+            resume: None,
+            cancel,
+            events: EventSink::default(),
+            checkpoint: Arc::new(NoopCheckpoint),
+        }
+    }
+
+    async fn spawn_server(
+        peer: SocketAddrV4,
+        hash: [u8; 16],
+    ) -> (SocketAddrV4, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = match listener.local_addr().unwrap() {
+            SocketAddr::V4(address) => address,
+            other => panic!("expected IPv4 listener, got {other}"),
+        };
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let login = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(login.protocol, PROTOCOL_EDONKEY);
+            assert_eq!(login.opcode, opcode::LOGIN_REQUEST);
+            wire::write_packet(
+                &mut stream,
+                &Packet::new(
+                    PROTOCOL_EDONKEY,
+                    opcode::ID_CHANGE,
+                    0x0102_0304_u32.to_le_bytes().to_vec(),
+                ),
+            )
+            .await
+            .unwrap();
+
+            let query = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(query.opcode, opcode::GET_SOURCES);
+            assert_eq!(&query.payload[..16], &hash);
+
+            let mut payload = Vec::from(hash);
+            payload.push(1);
+            payload.extend_from_slice(&u32::from_be_bytes(peer.ip().octets()).to_le_bytes());
+            payload.extend_from_slice(&peer.port().to_le_bytes());
+            wire::write_packet(
+                &mut stream,
+                &Packet::new(PROTOCOL_EDONKEY, opcode::FOUND_SOURCES, payload),
+            )
+            .await
+            .unwrap();
+        });
+        (address, handle)
+    }
+
+    async fn spawn_server_multi(
+        peers: Vec<SocketAddrV4>,
+        hash: [u8; 16],
+    ) -> (SocketAddrV4, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = match listener.local_addr().unwrap() {
+            SocketAddr::V4(address) => address,
+            other => panic!("expected IPv4 listener, got {other}"),
+        };
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let login = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(login.protocol, PROTOCOL_EDONKEY);
+            assert_eq!(login.opcode, opcode::LOGIN_REQUEST);
+            wire::write_packet(
+                &mut stream,
+                &Packet::new(
+                    PROTOCOL_EDONKEY,
+                    opcode::ID_CHANGE,
+                    0x0102_0304_u32.to_le_bytes().to_vec(),
+                ),
+            )
+            .await
+            .unwrap();
+
+            let query = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(query.opcode, opcode::GET_SOURCES);
+            assert_eq!(&query.payload[..16], &hash);
+
+            let mut payload = Vec::from(hash);
+            payload.push(peers.len() as u8);
+            for peer in peers {
+                payload.extend_from_slice(&u32::from_be_bytes(peer.ip().octets()).to_le_bytes());
+                payload.extend_from_slice(&peer.port().to_le_bytes());
+            }
+            wire::write_packet(
+                &mut stream,
+                &Packet::new(PROTOCOL_EDONKEY, opcode::FOUND_SOURCES, payload),
+            )
+            .await
+            .unwrap();
+        });
+        (address, handle)
+    }
+
+    async fn spawn_serving_peer(
+        data: Arc<Vec<u8>>,
+        hash: [u8; 16],
+        master: [u8; 20],
+        counter: Arc<AtomicUsize>,
+    ) -> (SocketAddrV4, tokio::task::JoinHandle<()>) {
+        let size = data.len() as u64;
+        let md4_parts: Vec<[u8; 16]> = (0..part_count(size))
+            .map(|index| {
+                let start = index as usize * PART_SIZE as usize;
+                let end = (start + PART_SIZE as usize).min(data.len());
+                *md4_bytes(&data[start..end]).as_bytes()
+            })
+            .collect();
+        let aich_parts = crate::aich::part_hashes(&data);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = match listener.local_addr().unwrap() {
+            SocketAddr::V4(address) => address,
+            other => panic!("expected IPv4 listener, got {other}"),
+        };
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let hello = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(hello.opcode, opcode::HELLO);
+            wire::write_packet(
+                &mut stream,
+                &build_hello_answer(&HelloAnswer {
+                    user_hash: [1; 16],
+                    client_id: 0x0102_0304,
+                    tcp_port: 4662,
+                    tags: Vec::new(),
+                    server_ip: Ipv4Addr::LOCALHOST,
+                    server_port: 4661,
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+            let info = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(info.opcode, opcode::EMULE_INFO);
+            wire::write_packet(
+                &mut stream,
+                &build_emule_info(
+                    &EmuleInfo {
+                        client_version: 1,
+                        protocol_version: 1,
+                        tags: Vec::new(),
+                    },
+                    true,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+            let start = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(start.opcode, opcode::START_UPLOAD_REQ);
+            wire::write_packet(
+                &mut stream,
+                &Packet::new(PROTOCOL_EDONKEY, opcode::ACCEPT_UPLOAD_REQ, Vec::new()),
+            )
+            .await
+            .unwrap();
+
+            let hashset = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(hashset.protocol, PROTOCOL_EMULE);
+            assert_eq!(hashset.opcode, opcode::HASHSET_REQUEST2);
+            let mut answer = vec![0x07];
+            answer.extend_from_slice(&hash);
+            answer.extend_from_slice(&size.to_le_bytes());
+            answer.extend_from_slice(&master);
+            answer.push(0x03);
+            answer.extend_from_slice(&hash);
+            answer.extend_from_slice(&(md4_parts.len() as u16).to_le_bytes());
+            for part in &md4_parts {
+                answer.extend_from_slice(part);
+            }
+            answer.extend_from_slice(&master);
+            answer.extend_from_slice(&(aich_parts.len() as u16).to_le_bytes());
+            for part in &aich_parts {
+                answer.extend_from_slice(part);
+            }
+            wire::write_packet(
+                &mut stream,
+                &Packet::new(PROTOCOL_EMULE, opcode::HASHSET_ANSWER2, answer),
+            )
+            .await
+            .unwrap();
+
+            while let Ok(request) = wire::read_packet(&mut stream).await {
+                if request.protocol == PROTOCOL_EDONKEY && request.opcode == opcode::REQUEST_PARTS {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    let start =
+                        u32::from_le_bytes(request.payload[16..20].try_into().unwrap()) as usize;
+                    let end =
+                        u32::from_le_bytes(request.payload[20..24].try_into().unwrap()) as usize;
+                    let mut payload = Vec::from(hash);
+                    payload.extend_from_slice(&(start as u32).to_le_bytes());
+                    payload.extend_from_slice(&(end as u32).to_le_bytes());
+                    payload.extend_from_slice(&data[start..end]);
+                    wire::write_packet(
+                        &mut stream,
+                        &Packet::new(PROTOCOL_EDONKEY, opcode::SENDING_PART, payload),
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+        });
+        (address, handle)
+    }
+
+    async fn spawn_source_exchange_peer(
+        hash: [u8; 16],
+        discovered: SocketAddrV4,
+    ) -> (SocketAddrV4, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = match listener.local_addr().unwrap() {
+            SocketAddr::V4(address) => address,
+            other => panic!("expected IPv4 listener, got {other}"),
+        };
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let hello = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(hello.opcode, opcode::HELLO);
+            wire::write_packet(
+                &mut stream,
+                &build_hello_answer(&HelloAnswer {
+                    user_hash: [2; 16],
+                    client_id: 0x0102_0304,
+                    tcp_port: 4662,
+                    tags: Vec::new(),
+                    server_ip: Ipv4Addr::LOCALHOST,
+                    server_port: 4661,
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+            let info = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(info.protocol, PROTOCOL_EMULE);
+            assert_eq!(info.opcode, opcode::EMULE_INFO);
+            wire::write_packet(
+                &mut stream,
+                &build_emule_info(
+                    &EmuleInfo {
+                        client_version: 1,
+                        protocol_version: 1,
+                        tags: vec![crate::tags::Tag {
+                            name: crate::tags::TagName::Id(
+                                crate::protocol::emule_tag_id::SOURCE_EXCHANGE,
+                            ),
+                            value: crate::tags::TagValue::U32(3),
+                        }],
+                    },
+                    true,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+            let start = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(start.opcode, opcode::START_UPLOAD_REQ);
+
+            let request = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(request.protocol, PROTOCOL_EMULE);
+            assert_eq!(request.opcode, opcode::REQUESTS_SOURCES2);
+            let mut expected = Vec::from(hash);
+            expected.push(4);
+            expected.extend_from_slice(&0_u16.to_le_bytes());
+            assert_eq!(request.payload, expected);
+
+            let mut answer = vec![4];
+            answer.extend_from_slice(&hash);
+            answer.extend_from_slice(&1_u16.to_le_bytes());
+            answer.extend_from_slice(&u32::from_be_bytes(discovered.ip().octets()).to_le_bytes());
+            answer.extend_from_slice(&discovered.port().to_le_bytes());
+            answer.extend_from_slice(&0_u32.to_le_bytes());
+            answer.extend_from_slice(&0_u16.to_le_bytes());
+            answer.extend_from_slice(&[0x44; 16]);
+            answer.push(0);
+            wire::write_packet(
+                &mut stream,
+                &Packet::new(PROTOCOL_EMULE, opcode::ANSWERS_SOURCES2, answer),
+            )
+            .await
+            .unwrap();
+
+            wire::write_packet(
+                &mut stream,
+                &Packet::new(
+                    PROTOCOL_EDONKEY,
+                    opcode::FILE_REQ_ANS_NO_FILE,
+                    hash.to_vec(),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+        (address, handle)
+    }
+
+    async fn spawn_peer(
+        data: Arc<Vec<u8>>,
+        hash: [u8; 16],
+        expect_hashset: bool,
+        aich_master: Option<[u8; 20]>,
+    ) -> (SocketAddrV4, tokio::task::JoinHandle<()>) {
+        let size = data.len() as u64;
+        let md4_parts: Vec<[u8; 16]> = (0..part_count(size))
+            .map(|index| {
+                let start = index as usize * PART_SIZE as usize;
+                let end = (start + PART_SIZE as usize).min(data.len());
+                *md4_bytes(&data[start..end]).as_bytes()
+            })
+            .collect();
+        let aich_parts: Vec<[u8; 20]> = if size <= PART_SIZE {
+            Vec::new()
+        } else {
+            crate::aich::part_hashes(&data)
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = match listener.local_addr().unwrap() {
+            SocketAddr::V4(address) => address,
+            other => panic!("expected IPv4 listener, got {other}"),
+        };
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let hello = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(hello.protocol, PROTOCOL_EDONKEY);
+            assert_eq!(hello.opcode, opcode::HELLO);
+            wire::write_packet(
+                &mut stream,
+                &build_hello_answer(&HelloAnswer {
+                    user_hash: [1; 16],
+                    client_id: 0x0102_0304,
+                    tcp_port: 4662,
+                    tags: Vec::new(),
+                    server_ip: Ipv4Addr::LOCALHOST,
+                    server_port: 4661,
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+            let info = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(info.protocol, PROTOCOL_EMULE);
+            assert_eq!(info.opcode, opcode::EMULE_INFO);
+            wire::write_packet(
+                &mut stream,
+                &build_emule_info(
+                    &EmuleInfo {
+                        client_version: 1,
+                        protocol_version: 1,
+                        tags: Vec::new(),
+                    },
+                    true,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+            let start = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(start.opcode, opcode::START_UPLOAD_REQ);
+            wire::write_packet(
+                &mut stream,
+                &Packet::new(PROTOCOL_EDONKEY, opcode::ACCEPT_UPLOAD_REQ, Vec::new()),
+            )
+            .await
+            .unwrap();
+
+            if let Some(master) = aich_master {
+                let request = wire::read_packet(&mut stream).await.unwrap();
+                assert_eq!(request.protocol, PROTOCOL_EMULE);
+                assert_eq!(request.opcode, opcode::HASHSET_REQUEST2);
+
+                let mut answer = vec![0x07];
+                answer.extend_from_slice(&hash);
+                answer.extend_from_slice(&size.to_le_bytes());
+                answer.extend_from_slice(&master);
+                answer.push(0x03);
+                answer.extend_from_slice(&hash);
+                answer.extend_from_slice(&(md4_parts.len() as u16).to_le_bytes());
+                for part in &md4_parts {
+                    answer.extend_from_slice(part);
+                }
+                answer.extend_from_slice(&master);
+                answer.extend_from_slice(&(aich_parts.len() as u16).to_le_bytes());
+                for part in &aich_parts {
+                    answer.extend_from_slice(part);
+                }
+                wire::write_packet(
+                    &mut stream,
+                    &Packet::new(PROTOCOL_EMULE, opcode::HASHSET_ANSWER2, answer),
+                )
+                .await
+                .unwrap();
+            } else if expect_hashset {
+                let hashset = wire::read_packet(&mut stream).await.unwrap();
+                assert_eq!(hashset.opcode, opcode::HASHSET_REQUEST);
+                let mut answer = (md4_parts.len() as u16).to_le_bytes().to_vec();
+                for part in &md4_parts {
+                    answer.extend_from_slice(part);
+                }
+                wire::write_packet(
+                    &mut stream,
+                    &Packet::new(PROTOCOL_EDONKEY, opcode::HASHSET_ANSWER, answer),
+                )
+                .await
+                .unwrap();
+            }
+
+            let mut block_ranges = Vec::new();
+            for part_index in 0..part_count(size) {
+                let part_start = part_index * PART_SIZE;
+                let part_end = (part_start + PART_SIZE).min(size);
+                let mut block_start = part_start;
+                while block_start < part_end {
+                    let block_end = (block_start + BLOCK_SIZE).min(part_end);
+                    block_ranges.push((block_start as u32, block_end as u32));
+                    block_start = block_end;
+                }
+            }
+
+            for (start, end) in block_ranges {
+                let request = wire::read_packet(&mut stream).await.unwrap();
+                assert_eq!(request.opcode, opcode::REQUEST_PARTS);
+                let requested_start =
+                    u32::from_le_bytes(request.payload[16..20].try_into().unwrap());
+                let requested_end = u32::from_le_bytes(request.payload[20..24].try_into().unwrap());
+                assert_eq!((requested_start, requested_end), (start, end));
+
+                let mut payload = Vec::from(hash);
+                payload.extend_from_slice(&start.to_le_bytes());
+                payload.extend_from_slice(&end.to_le_bytes());
+                payload.extend_from_slice(&data[start as usize..end as usize]);
+                wire::write_packet(
+                    &mut stream,
+                    &Packet::new(PROTOCOL_EDONKEY, opcode::SENDING_PART, payload),
+                )
+                .await
+                .unwrap();
+            }
+        });
+        (address, handle)
+    }
+
+    #[test]
+    fn supports_only_ed2k_custom_resources() {
+        let backend = Ed2kBackend::new(&Config::default());
+        assert_eq!(backend.name(), "ed2k");
+        let capabilities = backend.capabilities();
+        assert!(!capabilities.segmented);
+        assert!(capabilities.resume);
+        assert!(!capabilities.multi_file);
+        assert!(backend.supports(&resource(b"x")));
+
+        let mut other = resource(b"x");
+        other.kind = ResourceKind::Custom {
+            protocol: "other".to_string(),
+        };
+        assert!(!backend.supports(&other));
+    }
+
+    #[tokio::test]
+    async fn canceled_requests_return_cancelled() {
+        let config = Config::default();
+        let backend = Ed2kBackend::new(&config);
+        let dir = tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let error = backend
+            .download(download_request(
+                &config,
+                dir.path(),
+                resource(b"data"),
+                cancel,
+            ))
+            .await
+            .unwrap_err();
+        assert!(error.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn resumes_a_complete_temp_file_without_network() {
+        let data: Vec<u8> = (0..200_000).map(|index| (index % 251) as u8).collect();
+        let config = Config::default();
+        let backend = Ed2kBackend::new(&config);
+        let dir = tempdir().unwrap();
+
+        let temp_dir = dir.path().join("sample.bin.shaul.ed2k.parts");
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        std::fs::write(temp_dir.join("data.part"), &data).unwrap();
+
+        let mut resource = resource(&data);
+        resource
+            .metadata
+            .insert(META_PART_HASHES.to_string(), md4_bytes(&data).to_hex());
+
+        let outcome = backend
+            .download(download_request(
+                &config,
+                dir.path(),
+                resource,
+                CancellationToken::new(),
+            ))
+            .await
+            .unwrap();
+
+        let DownloadOutcome::Completed(files) = outcome else {
+            panic!("expected a completed download");
+        };
+        assert_eq!(files.len(), 1);
+        assert_eq!(std::fs::read(dir.path().join("sample.bin")).unwrap(), data);
+    }
+
+    #[tokio::test]
+    async fn resumes_a_partial_temp_file_and_redownloads_the_invalid_part() {
+        let data: Vec<u8> = (0..200_000).map(|index| (index % 251) as u8).collect();
+        let data = Arc::new(data);
+        let hash = *hash_bytes(data.as_slice()).as_bytes();
+
+        let (peer, peer_handle) = spawn_peer(Arc::clone(&data), hash, false, None).await;
+        let (server, server_handle) = spawn_server(peer, hash).await;
+
+        let config = config_for(server);
+        let backend = Ed2kBackend::new(&config);
+        let dir = tempdir().unwrap();
+        let temp_dir = dir.path().join("sample.bin.shaul.ed2k.parts");
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let mut corrupt = data.as_ref().clone();
+        corrupt[0] ^= 0xFF;
+        std::fs::write(temp_dir.join("data.part"), &corrupt).unwrap();
+
+        let mut resource = resource(data.as_slice());
+        resource.metadata.insert(
+            META_PART_HASHES.to_string(),
+            md4_bytes(data.as_slice()).to_hex(),
+        );
+
+        let outcome = backend
+            .download(download_request(
+                &config,
+                dir.path(),
+                resource,
+                CancellationToken::new(),
+            ))
+            .await
+            .unwrap();
+
+        let DownloadOutcome::Completed(files) = outcome else {
+            panic!("expected a completed download");
+        };
+        assert_eq!(files.len(), 1);
+        assert_eq!(std::fs::read(dir.path().join("sample.bin")).unwrap(), *data);
+        server_handle.await.unwrap();
+        peer_handle.await.unwrap();
+    }
+
+    fn with_aich(mut resource: Resource, root: [u8; 20]) -> Resource {
+        resource
+            .metadata
+            .insert(META_AICH.to_string(), hex::encode(root));
+        resource
+    }
+
+    #[tokio::test]
+    async fn verifies_the_aich_root_when_the_link_provides_one() {
+        let data: Vec<u8> = (0..200_000).map(|index| (index % 251) as u8).collect();
+        let data = Arc::new(data);
+        let hash = *hash_bytes(data.as_slice()).as_bytes();
+        let root = aich::master_hash(data.as_slice());
+
+        let (peer, peer_handle) = spawn_peer(Arc::clone(&data), hash, true, Some(root)).await;
+        let (server, server_handle) = spawn_server(peer, hash).await;
+
+        let config = config_for(server);
+        let backend = Ed2kBackend::new(&config);
+        let dir = tempdir().unwrap();
+        let outcome = backend
+            .download(download_request(
+                &config,
+                dir.path(),
+                with_aich(resource(data.as_slice()), root),
+                CancellationToken::new(),
+            ))
+            .await
+            .unwrap();
+
+        let DownloadOutcome::Completed(files) = outcome else {
+            panic!("expected a completed download");
+        };
+        assert_eq!(files.len(), 1);
+        assert_eq!(std::fs::read(dir.path().join("sample.bin")).unwrap(), *data);
+        server_handle.await.unwrap();
+        peer_handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejects_a_mismatched_aich_root() {
+        let data: Vec<u8> = (0..200_000).map(|index| (index % 251) as u8).collect();
+        let data = Arc::new(data);
+        let hash = *hash_bytes(data.as_slice()).as_bytes();
+
+        let (peer, peer_handle) = spawn_peer(Arc::clone(&data), hash, true, Some([0xFF; 20])).await;
+        let (server, server_handle) = spawn_server(peer, hash).await;
+
+        let config = config_for(server);
+        let backend = Ed2kBackend::new(&config);
+        let dir = tempdir().unwrap();
+        let error = backend
+            .download(download_request(
+                &config,
+                dir.path(),
+                with_aich(resource(data.as_slice()), [0xFF; 20]),
+                CancellationToken::new(),
+            ))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("AICH"), "{error}");
+        server_handle.await.unwrap();
+        peer_handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn downloads_from_a_server_and_peer_end_to_end() {
+        let data: Vec<u8> = (0..200_000).map(|index| (index % 251) as u8).collect();
+        let data = Arc::new(data);
+        let hash = *hash_bytes(data.as_slice()).as_bytes();
+
+        let (peer, peer_handle) = spawn_peer(Arc::clone(&data), hash, true, None).await;
+        let (server, server_handle) = spawn_server(peer, hash).await;
+
+        let config = config_for(server);
+        let backend = Ed2kBackend::new(&config);
+        let dir = tempdir().unwrap();
+        let outcome = backend
+            .download(download_request(
+                &config,
+                dir.path(),
+                resource(data.as_slice()),
+                CancellationToken::new(),
+            ))
+            .await
+            .unwrap();
+
+        let DownloadOutcome::Completed(files) = outcome else {
+            panic!("expected a completed download");
+        };
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].relative_path, "sample.bin");
+        assert_eq!(files[0].size, data.len() as u64);
+        assert!(files[0].checksum_verified);
+        let written = std::fs::read(dir.path().join("sample.bin")).unwrap();
+        assert_eq!(written.as_slice(), data.as_slice());
+
+        server_handle.await.unwrap();
+        peer_handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn discovers_sources_through_source_exchange2() {
+        let data: Vec<u8> = (0..1000).map(|index| (index % 251) as u8).collect();
+        let data = Arc::new(data);
+        let hash = *hash_bytes(data.as_slice()).as_bytes();
+
+        let (secondary, secondary_handle) = spawn_peer(Arc::clone(&data), hash, true, None).await;
+        let (primary, primary_handle) = spawn_source_exchange_peer(hash, secondary).await;
+        let (server, server_handle) = spawn_server(primary, hash).await;
+
+        let config = config_for(server);
+        let backend = Ed2kBackend::new(&config);
+        let dir = tempdir().unwrap();
+        let outcome = backend
+            .download(download_request(
+                &config,
+                dir.path(),
+                resource(data.as_slice()),
+                CancellationToken::new(),
+            ))
+            .await
+            .unwrap();
+
+        let DownloadOutcome::Completed(files) = outcome else {
+            panic!("expected a completed download");
+        };
+        assert_eq!(files.len(), 1);
+        assert!(files[0].checksum_verified);
+        let written = std::fs::read(dir.path().join("sample.bin")).unwrap();
+        assert_eq!(written.as_slice(), data.as_slice());
+
+        server_handle.await.unwrap();
+        primary_handle.await.unwrap();
+        secondary_handle.await.unwrap();
+    }
+
+    async fn spawn_repairing_peer(
+        data: Arc<Vec<u8>>,
+        hash: [u8; 16],
+        master: [u8; 20],
+    ) -> (SocketAddrV4, tokio::task::JoinHandle<()>) {
+        let size = data.len() as u64;
+        let md4_parts: Vec<[u8; 16]> = (0..part_count(size))
+            .map(|index| {
+                let start = index as usize * PART_SIZE as usize;
+                let end = (start + PART_SIZE as usize).min(data.len());
+                *md4_bytes(&data[start..end]).as_bytes()
+            })
+            .collect();
+        let aich_parts = crate::aich::part_hashes(&data);
+        let part0_end = (PART_SIZE as usize).min(data.len());
+        let part0_blocks = crate::aich::block_hashes(&data[..part0_end]);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = match listener.local_addr().unwrap() {
+            SocketAddr::V4(address) => address,
+            other => panic!("expected IPv4 listener, got {other}"),
+        };
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let hello = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(hello.opcode, opcode::HELLO);
+            wire::write_packet(
+                &mut stream,
+                &build_hello_answer(&HelloAnswer {
+                    user_hash: [1; 16],
+                    client_id: 0x0102_0304,
+                    tcp_port: 4662,
+                    tags: Vec::new(),
+                    server_ip: Ipv4Addr::LOCALHOST,
+                    server_port: 4661,
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+            let info = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(info.opcode, opcode::EMULE_INFO);
+            wire::write_packet(
+                &mut stream,
+                &build_emule_info(
+                    &EmuleInfo {
+                        client_version: 1,
+                        protocol_version: 1,
+                        tags: Vec::new(),
+                    },
+                    true,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+            let start = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(start.opcode, opcode::START_UPLOAD_REQ);
+            wire::write_packet(
+                &mut stream,
+                &Packet::new(PROTOCOL_EDONKEY, opcode::ACCEPT_UPLOAD_REQ, Vec::new()),
+            )
+            .await
+            .unwrap();
+
+            let hashset = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(hashset.protocol, PROTOCOL_EMULE);
+            assert_eq!(hashset.opcode, opcode::HASHSET_REQUEST2);
+            let mut answer = vec![0x07];
+            answer.extend_from_slice(&hash);
+            answer.extend_from_slice(&size.to_le_bytes());
+            answer.extend_from_slice(&master);
+            answer.push(0x03);
+            answer.extend_from_slice(&hash);
+            answer.extend_from_slice(&(md4_parts.len() as u16).to_le_bytes());
+            for part in &md4_parts {
+                answer.extend_from_slice(part);
+            }
+            answer.extend_from_slice(&master);
+            answer.extend_from_slice(&(aich_parts.len() as u16).to_le_bytes());
+            for part in &aich_parts {
+                answer.extend_from_slice(part);
+            }
+            wire::write_packet(
+                &mut stream,
+                &Packet::new(PROTOCOL_EMULE, opcode::HASHSET_ANSWER2, answer),
+            )
+            .await
+            .unwrap();
+
+            let mut block_start = 0_usize;
+            let mut first_block = true;
+            while block_start < part0_end {
+                let block_end = (block_start + BLOCK_SIZE as usize).min(part0_end);
+                let request = wire::read_packet(&mut stream).await.unwrap();
+                assert_eq!(request.opcode, opcode::REQUEST_PARTS);
+                let requested_start =
+                    u32::from_le_bytes(request.payload[16..20].try_into().unwrap()) as usize;
+                let requested_end =
+                    u32::from_le_bytes(request.payload[20..24].try_into().unwrap()) as usize;
+                assert_eq!((requested_start, requested_end), (block_start, block_end));
+
+                let mut block = data[block_start..block_end].to_vec();
+                if first_block {
+                    block[0] ^= 0xFF;
+                    first_block = false;
+                }
+                let mut payload = Vec::from(hash);
+                payload.extend_from_slice(&(block_start as u32).to_le_bytes());
+                payload.extend_from_slice(&(block_end as u32).to_le_bytes());
+                payload.extend_from_slice(&block);
+                wire::write_packet(
+                    &mut stream,
+                    &Packet::new(PROTOCOL_EDONKEY, opcode::SENDING_PART, payload),
+                )
+                .await
+                .unwrap();
+                block_start = block_end;
+            }
+
+            let recovery_request = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(recovery_request.protocol, PROTOCOL_EDONKEY);
+            assert_eq!(recovery_request.opcode, opcode::AICH_REQUEST);
+            assert_eq!(recovery_request.payload.len(), 38);
+
+            let mut recovery = Vec::from(hash);
+            recovery.extend_from_slice(&0_u16.to_le_bytes());
+            recovery.extend_from_slice(&master);
+            recovery.extend_from_slice(&((1 + part0_blocks.len()) as u16).to_le_bytes());
+            recovery.extend_from_slice(&2_u16.to_le_bytes());
+            recovery.extend_from_slice(&aich_parts[1]);
+            for (index, block_hash) in part0_blocks.iter().enumerate() {
+                recovery.extend_from_slice(&((0x100 + index) as u16).to_le_bytes());
+                recovery.extend_from_slice(block_hash);
+            }
+            recovery.extend_from_slice(&0_u16.to_le_bytes());
+            wire::write_packet(
+                &mut stream,
+                &Packet::new(PROTOCOL_EDONKEY, opcode::AICH_ANSWER, recovery),
+            )
+            .await
+            .unwrap();
+
+            let repair_request = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(repair_request.opcode, opcode::REQUEST_PARTS);
+            let repair_start =
+                u32::from_le_bytes(repair_request.payload[16..20].try_into().unwrap()) as usize;
+            let repair_end =
+                u32::from_le_bytes(repair_request.payload[20..24].try_into().unwrap()) as usize;
+            assert_eq!((repair_start, repair_end), (0, BLOCK_SIZE as usize));
+            let mut payload = Vec::from(hash);
+            payload.extend_from_slice(&(repair_start as u32).to_le_bytes());
+            payload.extend_from_slice(&(repair_end as u32).to_le_bytes());
+            payload.extend_from_slice(&data[repair_start..repair_end]);
+            wire::write_packet(
+                &mut stream,
+                &Packet::new(PROTOCOL_EDONKEY, opcode::SENDING_PART, payload),
+            )
+            .await
+            .unwrap();
+
+            let mut block_start = PART_SIZE as usize;
+            while block_start < data.len() {
+                let block_end = (block_start + BLOCK_SIZE as usize).min(data.len());
+                let request = wire::read_packet(&mut stream).await.unwrap();
+                assert_eq!(request.opcode, opcode::REQUEST_PARTS);
+                let requested_start =
+                    u32::from_le_bytes(request.payload[16..20].try_into().unwrap()) as usize;
+                let requested_end =
+                    u32::from_le_bytes(request.payload[20..24].try_into().unwrap()) as usize;
+                assert_eq!((requested_start, requested_end), (block_start, block_end));
+                let mut payload = Vec::from(hash);
+                payload.extend_from_slice(&(block_start as u32).to_le_bytes());
+                payload.extend_from_slice(&(block_end as u32).to_le_bytes());
+                payload.extend_from_slice(&data[block_start..block_end]);
+                wire::write_packet(
+                    &mut stream,
+                    &Packet::new(PROTOCOL_EDONKEY, opcode::SENDING_PART, payload),
+                )
+                .await
+                .unwrap();
+                block_start = block_end;
+            }
+        });
+        (address, handle)
+    }
+
+    #[tokio::test]
+    async fn repairs_a_corrupt_block_with_aich_recovery() {
+        let size = PART_SIZE as usize + 1;
+        let data: Vec<u8> = (0..size).map(|index| (index % 251) as u8).collect();
+        let data = Arc::new(data);
+        let hash = *hash_bytes(data.as_slice()).as_bytes();
+        let root = aich::master_hash(data.as_slice());
+
+        let (peer, peer_handle) = spawn_repairing_peer(Arc::clone(&data), hash, root).await;
+        let (server, server_handle) = spawn_server(peer, hash).await;
+
+        let config = config_for(server);
+        let backend = Ed2kBackend::new(&config);
+        let dir = tempdir().unwrap();
+        let outcome = backend
+            .download(download_request(
+                &config,
+                dir.path(),
+                with_aich(resource(data.as_slice()), root),
+                CancellationToken::new(),
+            ))
+            .await
+            .unwrap();
+
+        let DownloadOutcome::Completed(files) = outcome else {
+            panic!("expected a completed download");
+        };
+        assert_eq!(files.len(), 1);
+        assert_eq!(std::fs::read(dir.path().join("sample.bin")).unwrap(), *data);
+        server_handle.await.unwrap();
+        peer_handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn verifies_aich_part_hashes_for_a_multi_part_file() {
+        let size = PART_SIZE as usize + 1;
+        let data: Vec<u8> = (0..size).map(|index| (index % 251) as u8).collect();
+        let data = Arc::new(data);
+        let hash = *hash_bytes(data.as_slice()).as_bytes();
+        let root = aich::master_hash(data.as_slice());
+
+        let (peer, peer_handle) = spawn_peer(Arc::clone(&data), hash, true, Some(root)).await;
+        let (server, server_handle) = spawn_server(peer, hash).await;
+
+        let config = config_for(server);
+        let backend = Ed2kBackend::new(&config);
+        let dir = tempdir().unwrap();
+        let outcome = backend
+            .download(download_request(
+                &config,
+                dir.path(),
+                with_aich(resource(data.as_slice()), root),
+                CancellationToken::new(),
+            ))
+            .await
+            .unwrap();
+
+        let DownloadOutcome::Completed(files) = outcome else {
+            panic!("expected a completed download");
+        };
+        assert_eq!(files.len(), 1);
+        assert_eq!(std::fs::read(dir.path().join("sample.bin")).unwrap(), *data);
+        server_handle.await.unwrap();
+        peer_handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn downloads_parts_from_multiple_peers_in_parallel() {
+        let size = PART_SIZE as usize + 1;
+        let data: Vec<u8> = (0..size).map(|index| (index % 251) as u8).collect();
+        let data = Arc::new(data);
+        let hash = *hash_bytes(data.as_slice()).as_bytes();
+        let root = aich::master_hash(data.as_slice());
+        let counter_a = Arc::new(AtomicUsize::new(0));
+        let counter_b = Arc::new(AtomicUsize::new(0));
+
+        let (peer_a, handle_a) =
+            spawn_serving_peer(Arc::clone(&data), hash, root, counter_a.clone()).await;
+        let (peer_b, handle_b) =
+            spawn_serving_peer(Arc::clone(&data), hash, root, counter_b.clone()).await;
+        let (server, server_handle) = spawn_server_multi(vec![peer_a, peer_b], hash).await;
+
+        let mut config = config_for(server);
+        config.ed2k.peer_limit = Some(2);
+        let backend = Ed2kBackend::new(&config);
+        let dir = tempdir().unwrap();
+        let outcome = backend
+            .download(download_request(
+                &config,
+                dir.path(),
+                with_aich(resource(data.as_slice()), root),
+                CancellationToken::new(),
+            ))
+            .await
+            .unwrap();
+
+        let DownloadOutcome::Completed(files) = outcome else {
+            panic!("expected a completed download");
+        };
+        assert_eq!(files.len(), 1);
+        assert_eq!(std::fs::read(dir.path().join("sample.bin")).unwrap(), *data);
+        assert!(counter_a.load(Ordering::Relaxed) > 0, "peer A was not used");
+        assert!(counter_b.load(Ordering::Relaxed) > 0, "peer B was not used");
+        server_handle.await.unwrap();
+        handle_a.await.unwrap();
+        handle_b.await.unwrap();
+    }
+}

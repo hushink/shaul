@@ -200,7 +200,7 @@ $ pwsh ./scripts/generate-third-party-licenses.ps1
 release-plz 根据 workspace 依赖自动确定顺序：
 
 1. `shaul-core`
-2. `shaul-http`、`shaul-hub`、`shaul-bt`、`shaul-ftp`、`shaul-hls`、`shaul-dash`
+2. `shaul-http`、`shaul-hub`、`shaul-bt`、`shaul-ed2k`、`shaul-ftp`、`shaul-hls`、`shaul-dash`
 3. `shaul`
 4. `shaul-cli`
 

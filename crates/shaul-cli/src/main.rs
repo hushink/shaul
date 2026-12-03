@@ -21,8 +21,8 @@ use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
 use args::{
-    Cli, Commands, ConfigArgs, ConfigCmd, DownloadArgs, IdArgs, IdsArgs, InfoArgs, ListArgs,
-    RunArgs,
+    AddServerArgs, Cli, Commands, ConfigArgs, ConfigCmd, DownloadArgs, Ed2kArgs, Ed2kCmd, IdArgs,
+    IdsArgs, InfoArgs, ListArgs, RunArgs,
 };
 use support::{
     acquire_run_lock, collect_links, display_link, human_bytes, parse_task_state, redact_message,
@@ -104,6 +104,7 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Cancel(args) => command_batch(&config, args, BatchOp::Cancel).await,
         Commands::Info(args) => command_info(&config, args, json).await,
         Commands::Config(args) => command_config(&config, &config_path, args, json),
+        Commands::Ed2k(args) => command_ed2k(&config, &config_path, args).await,
         Commands::Doctor => maintenance::command_doctor(&config, &config_path, json).await,
         Commands::Stats => maintenance::command_stats(&config, json).await,
         Commands::Clean(args) => maintenance::command_clean(&config, args, json).await,
@@ -573,6 +574,91 @@ fn command_config(config: &Config, path: &Path, args: ConfigArgs, json: bool) ->
             open_editor(path)?;
         }
     }
+    Ok(())
+}
+
+async fn command_ed2k(config: &Config, path: &Path, args: Ed2kArgs) -> Result<()> {
+    match args.command {
+        Ed2kCmd::AddServer(args) => command_ed2k_add_server(config, path, args),
+        Ed2kCmd::UpdateServerlist => command_ed2k_update_serverlist(config).await,
+    }
+}
+
+fn command_ed2k_add_server(config: &Config, path: &Path, args: AddServerArgs) -> Result<()> {
+    let parsed = shaul_ed2k::link::parse(&args.link)
+        .map_err(|error| Error::InvalidLink(error.to_string()))?;
+    let shaul_ed2k::link::Ed2kLink::Server(server) = parsed else {
+        return Err(Error::InvalidLink(
+            "expected an ed2k://|server|IP|PORT|/ link".to_string(),
+        ));
+    };
+    let address = server.address.to_string();
+    let mut servers = config.ed2k.servers.clone();
+    if !servers.iter().any(|existing| existing == &address) {
+        servers.push(address.clone());
+    }
+    config_edit::set_value(path, "ed2k.servers", &servers.join(","))?;
+    println!("ED2K server {address} saved to {}", path.display());
+    Ok(())
+}
+
+async fn command_ed2k_update_serverlist(config: &Config) -> Result<()> {
+    let url = config
+        .ed2k
+        .server_list_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| Error::Config("set ed2k.server_list_url first".to_string()))?
+        .to_string();
+    let target = config
+        .ed2k
+        .server_list
+        .clone()
+        .ok_or_else(|| Error::Config("set ed2k.server_list first".to_string()))?;
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|error| Error::Other(format!("http client: {error}")))?;
+    let response = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|error| Error::Other(format!("fetching {url}: {error}")))?;
+    if !response.status().is_success() {
+        return Err(Error::Other(format!(
+            "fetching {url}: HTTP {}",
+            response.status()
+        )));
+    }
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|error| Error::Other(format!("reading {url}: {error}")))?;
+    if bytes.len() > 10 * 1024 * 1024 {
+        return Err(Error::Config(format!(
+            "server list from {url} is too large ({} bytes)",
+            bytes.len()
+        )));
+    }
+    let entries = shaul_ed2k::server_met::parse_server_met(&bytes)
+        .map_err(|error| Error::Config(format!("invalid server list from {url}: {error}")))?;
+
+    if let Some(parent) = target.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let temp = target.with_extension("met.tmp");
+    tokio::fs::write(&temp, &bytes).await?;
+    if tokio::fs::try_exists(&target).await.unwrap_or(false) {
+        tokio::fs::remove_file(&target).await?;
+    }
+    tokio::fs::rename(&temp, &target).await?;
+    println!(
+        "wrote {} ED2K servers from {url} to {}",
+        entries.len(),
+        target.display()
+    );
     Ok(())
 }
 

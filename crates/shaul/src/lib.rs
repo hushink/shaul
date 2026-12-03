@@ -25,6 +25,8 @@ pub use shaul_bt::{BtBackend, TorrentParser};
 pub use shaul_core::*;
 #[cfg(feature = "dash")]
 pub use shaul_dash::{DashBackend, DashClient, DashParser};
+#[cfg(feature = "ed2k")]
+pub use shaul_ed2k::{Ed2kBackend, Ed2kParser};
 #[cfg(feature = "ftp")]
 pub use shaul_ftp::{FtpBackend, FtpParser};
 #[cfg(feature = "hls")]
@@ -35,9 +37,9 @@ pub use shaul_hub::{
     modelscope_credentials_available,
 };
 
-/// Build the default router. BitTorrent (when the `bt` feature is enabled) is
-/// registered first, then Hub parsers/backends, then FTP, HLS and DASH (when
-/// enabled), then the direct HTTP fallback.
+/// Build the default router. BitTorrent and ED2K (when their features are
+/// enabled) are registered first, then Hub parsers/backends, then FTP, HLS and
+/// DASH (when enabled), then the direct HTTP fallback.
 pub fn default_router(config: &Config) -> Result<Router> {
     let client = Arc::new(HubClient::new(config)?);
     #[cfg(feature = "hls")]
@@ -47,6 +49,8 @@ pub fn default_router(config: &Config) -> Result<Router> {
     let mut parsers = ParserRegistry::new();
     #[cfg(feature = "bt")]
     parsers.register(Arc::new(TorrentParser));
+    #[cfg(feature = "ed2k")]
+    parsers.register(shaul_core::parser_arc(Ed2kParser));
     parsers.register(Arc::new(HuggingFaceParser::new(client.clone())));
     parsers.register(Arc::new(ModelScopeParser::new(client.clone())));
     #[cfg(feature = "ftp")]
@@ -61,6 +65,11 @@ pub fn default_router(config: &Config) -> Result<Router> {
     let bt_backend: Option<Arc<dyn DownloadBackend>> = Some(Arc::new(BtBackend::new(config)?));
     #[cfg(not(feature = "bt"))]
     let bt_backend: Option<Arc<dyn DownloadBackend>> = None;
+    #[cfg(feature = "ed2k")]
+    let ed2k_backend: Option<Arc<dyn DownloadBackend>> =
+        Some(shaul_core::backend_arc(Ed2kBackend::new(config)));
+    #[cfg(not(feature = "ed2k"))]
+    let ed2k_backend: Option<Arc<dyn DownloadBackend>> = None;
     let http = HttpBackend::new(config)?;
     #[cfg(feature = "ftp")]
     let ftp_backend: Option<Arc<dyn DownloadBackend>> =
@@ -79,6 +88,7 @@ pub fn default_router(config: &Config) -> Result<Router> {
     let dash_backend: Option<Arc<dyn DownloadBackend>> = None;
     let backends: Vec<Arc<dyn DownloadBackend>> = bt_backend
         .into_iter()
+        .chain(ed2k_backend)
         .chain(ftp_backend)
         .chain(hls_backend)
         .chain(dash_backend)

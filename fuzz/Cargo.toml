@@ -12,6 +12,7 @@ libfuzzer-sys = "0.4"
 serde_json = "1"
 shaul-core = { path = "../crates/shaul-core" }
 shaul-dash = { path = "../crates/shaul-dash" }
+shaul-ed2k = { path = "../crates/shaul-ed2k" }
 shaul-hls = { path = "../crates/shaul-hls" }
 url = "2"
 
@@ -32,6 +33,27 @@ bench = false
 [[bin]]
 name = "sidecar_json"
 path = "fuzz_targets/sidecar_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ed2k_link"
+path = "fuzz_targets/ed2k_link.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ed2k_wire"
+path = "fuzz_targets/ed2k_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ed2k_messages"
+path = "fuzz_targets/ed2k_messages.rs"
 test = false
 doc = false
 bench = false

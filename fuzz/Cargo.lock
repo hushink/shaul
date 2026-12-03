@@ -903,6 +903,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "md4"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bd76fb0fd6b2e4be62a73f8e0858ca97f81babcb1af322dcaca196f735f17f80"
+dependencies = [
+ "digest",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1422,7 +1431,7 @@ dependencies = [
 
 [[package]]
 name = "shaul-core"
-version = "1.4.0"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "digest",
@@ -1452,7 +1461,7 @@ dependencies = [
 
 [[package]]
 name = "shaul-dash"
-version = "1.4.0"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "base64",
@@ -1474,6 +1483,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "shaul-ed2k"
+version = "2.0.0"
+dependencies = [
+ "async-trait",
+ "flate2",
+ "futures-util",
+ "hex",
+ "md4",
+ "percent-encoding",
+ "sha1",
+ "shaul-core",
+ "shaul-http",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "shaul-fuzz"
 version = "0.0.0"
 dependencies = [
@@ -1481,13 +1509,14 @@ dependencies = [
  "serde_json",
  "shaul-core",
  "shaul-dash",
+ "shaul-ed2k",
  "shaul-hls",
  "url",
 ]
 
 [[package]]
 name = "shaul-hls"
-version = "1.4.0"
+version = "2.0.0"
 dependencies = [
  "aes",
  "async-trait",
@@ -1511,7 +1540,7 @@ dependencies = [
 
 [[package]]
 name = "shaul-http"
-version = "1.4.0"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "base64",

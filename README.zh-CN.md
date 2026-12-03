@@ -9,15 +9,15 @@
 [English](README.md) | **简体中文**
 
 可续传、可插拔的 Rust 下载引擎 —— 用一套 API 处理 HTTP(S)、HLS、DASH、
-Hugging Face、ModelScope、BitTorrent、FTP 与可选 Xet。
+Hugging Face、ModelScope、BitTorrent、FTP、ED2K 与可选 Xet。
 
 shaul 把分片传输、安全续传、校验、解压、持久队列和可选内容寻址缓存组合在
 一组可替换组件之后。你可以把它作为库嵌入应用，也可以直接使用 `shaul` 命令。
 
 > [!NOTE]
-> CLI 默认启用 BitTorrent、FTP、HLS、DASH 与 Xet。库用户从默认 feature 开始，
-> 按需启用 `features = ["bt"]`、`["ftp"]`、`["hls"]`、`["dash"]` 和/或
-> `["xet"]`。
+> CLI 默认启用 BitTorrent、ED2K、FTP、HLS、DASH 与 Xet。库用户从默认 feature
+> 开始，按需启用 `features = ["bt"]`、`["ed2k"]`、`["ftp"]`、`["hls"]`、
+> `["dash"]` 和/或 `["xet"]`。
 
 ## 为什么选择 shaul
 
@@ -72,7 +72,7 @@ shaul = "1.4"
 
 ```toml
 [dependencies]
-shaul = { version = "1.4", features = ["bt", "dash", "ftp", "hls", "xet"] }
+shaul = { version = "1.4", features = ["bt", "dash", "ed2k", "ftp", "hls", "xet"] }
 ```
 
 `shaul` 默认不启用任何可选协议；所有协议 feature 都需显式开启。
@@ -122,6 +122,10 @@ $ shaul download ./example.torrent --include '*.mkv' --dir ./media
 
 # FTP
 $ shaul download ftp://user:password@example.com/pub/file.bin --dir ./downloads
+
+# ED2K：先登记服务器，再下载 ed2k:// 文件链接
+$ shaul ed2k add-server 'ed2k://|server|1.2.3.4|4661|/'
+$ shaul download 'ed2k://|file|example.bin|123456789|<ed2k-hash>|/'
 
 # 代理、全局/单主机限速
 $ shaul download https://example.com/file.bin \
@@ -175,8 +179,9 @@ async fn main() -> shaul::Result<()> {
 ```
 
 `default_engine` 注册 Hub 与直链 HTTP 的 parser/backend。启用
-`bt`、`ftp` 和/或 `xet` 可加入对应后端。通过 `engine.subscribe()` 订阅类型化
-进度事件；不想自己持有 Tokio runtime 时使用 `default_blocking_engine`。
+`bt`、`ed2k`、`ftp` 和/或 `xet` 可加入对应后端。通过 `engine.subscribe()`
+订阅类型化进度事件；不想自己持有 Tokio runtime 时使用
+`default_blocking_engine`。
 
 ## 支持的输入
 
@@ -188,6 +193,7 @@ async fn main() -> shaul::Result<()> {
 | Hugging Face | `hf://org/repo`、`hf://datasets/org/repo`、仓库 URL |
 | ModelScope | `ms://org/repo`、`ms://datasets/org/repo`、仓库 URL |
 | BitTorrent | 磁力链、40 位 v1 info hash、本地 `.torrent` |
+| ED2K | 带大小与 ED2K 哈希的 `ed2k://` 文件链接 |
 | FTP | `ftp://user:password@example.com/path/file.bin` |
 | 自定义协议 | `ResourceKind::Custom { protocol }` + 自定义 parser/backend |
 
@@ -251,6 +257,20 @@ DASH 链接用 `--include`/`--exclude` 选择变体或 Representation。
 - 暂不支持 DRM（`ContentProtection`）、动态多 Period、init/MIME/codecs 不一致
   的多 Period、`availabilityTimeOffset` 与低延迟分块、字幕、交替音轨混流和
   转封装。
+
+### ED2K
+
+- `ed2k://|file|...` 文件链接：eD2K 服务器 TCP 登录、文件源查询、peer 直连
+  下载，以及只收不发的 SX2 源交换。
+- 使用 eMule Red 变体 ED2K 哈希与 part 哈希校验数据。链接带 AICH 根时按 AICH
+  树校验；损坏数据定位到 184,320 字节块，通过 `OP_AICHREQUEST` 块级修复。
+- 续传逐 part 复核 MD4/AICH 哈希；完整临时文件可完全不联网直接完成。
+- 严格仅下载：拒绝一切上传请求，不向服务器或 peer 发布文件，也从不发送源交换
+  应答。
+- 服务器来自 `[ed2k]` 配置（`servers` / `server_list`），不内置任何服务器。
+  `shaul ed2k add-server` 与 `shaul ed2k update-serverlist` 显式管理列表。
+- 仅 IPv4 与出站连接：不能直连 LowID peer；暂不支持 Kad、UDP 源查询、混淆层、
+  文件数据传输压缩与 IPv6。
 
 ### 校验与后处理
 
@@ -388,11 +408,14 @@ provider token 在运行时解析，不会写入任务 sidecar。Unix 上 sideca
 - 解压默认关闭。先校验压缩包，再解压到临时目录，最后原子 rename。
   `--rename` 会为已存在的解压目标加后缀；`--no-delete-archive` 可覆盖配置中的
   删除行为。
-- `--output` 用于单文件 HTTP/FTP/HLS/DASH 直链；Hub 仓库和 BitTorrent 请用
-  `--dir`，这两个后端会拒绝 `--output`。
+- `--output` 用于单文件 HTTP/FTP/HLS/DASH/ED2K 直链；Hub 仓库和 BitTorrent
+  请用 `--dir`，这两个后端会拒绝 `--output`。
 - BitTorrent 只做 leech：下载期间响应上传，完成后暂停，不常驻做种。目标位置
   已有文件时默认拒绝覆盖，需显式 `--force`；正常情况下续传由 librqbit 的
   持久化状态负责。
+- ED2K 严格只下载，且只使用配置中的服务器列表：拒绝 peer 上传请求、从不发布
+  文件，临时 part 写入 `<output>.shaul.ed2k.parts/`，完成后校验 Red ED2K
+  哈希，链接带 AICH 根时同时校验 AICH。`--mirror` 与内容缓存不适用。
 
 ## 库文档
 

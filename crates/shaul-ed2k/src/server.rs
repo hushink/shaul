@@ -1,0 +1,354 @@
+//! ED2K server TCP session: login and source queries.
+
+use std::io;
+use std::net::{SocketAddr, SocketAddrV4};
+use std::time::Duration;
+
+use thiserror::Error;
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+
+use crate::protocol::{
+    LoginRequest, MessageError, SourceEntry, default_login_tags, get_sources_request,
+    parse_found_sources, parse_id_change,
+};
+use crate::wire::{self, PROTOCOL_EDONKEY, Packet, WireError, opcode};
+
+/// Settings for one server connection.
+#[derive(Clone, Debug)]
+pub struct ServerSessionConfig {
+    /// Random per-process client hash.
+    pub user_hash: [u8; 16],
+    /// Client ID from a previous login, or zero.
+    pub client_id: u32,
+    /// Advertised TCP listen port; zero for this outbound-only client.
+    pub tcp_port: u16,
+    /// Client name sent in login tags.
+    pub client_name: String,
+    /// Timeout for establishing the TCP connection.
+    pub connect_timeout: Duration,
+    /// Timeout for each packet read or write.
+    pub io_timeout: Duration,
+}
+
+/// Result of a successful server login.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoginOutcome {
+    /// Client ID assigned by the server.
+    pub client_id: u32,
+}
+
+/// An active TCP session with one eD2K server.
+pub struct ServerSession {
+    stream: TcpStream,
+    config: ServerSessionConfig,
+}
+
+impl ServerSession {
+    /// Connects to `address` without sending a login yet.
+    pub async fn connect(
+        address: SocketAddrV4,
+        config: ServerSessionConfig,
+    ) -> Result<Self, ServerError> {
+        let stream = timeout(
+            config.connect_timeout,
+            TcpStream::connect(SocketAddr::V4(address)),
+        )
+        .await
+        .map_err(|_| ServerError::Timeout("connecting to the server"))??;
+        let _ = stream.set_nodelay(true);
+        Ok(Self { stream, config })
+    }
+
+    /// Sends the login request and waits for the assigned client ID.
+    ///
+    /// Server messages, status reports and identity packets received before
+    /// the ID change are ignored.
+    pub async fn login(&mut self) -> Result<LoginOutcome, ServerError> {
+        let request = LoginRequest {
+            user_hash: self.config.user_hash,
+            client_id: self.config.client_id,
+            tcp_port: self.config.tcp_port,
+            tags: default_login_tags(&self.config.client_name),
+        };
+        self.send(&request.encode()?).await?;
+        loop {
+            let packet = self.read().await?;
+            if packet.protocol == PROTOCOL_EDONKEY && packet.opcode == opcode::ID_CHANGE {
+                return Ok(LoginOutcome {
+                    client_id: parse_id_change(&packet.payload)?.client_id,
+                });
+            }
+        }
+    }
+
+    /// Queries the server for sources of one file.
+    ///
+    /// Unrelated packets are ignored while waiting for a matching
+    /// `OP_FOUNDSOURCES` reply.
+    pub async fn query_sources(
+        &mut self,
+        hash: [u8; 16],
+        size: u64,
+    ) -> Result<Vec<SourceEntry>, ServerError> {
+        self.send(&get_sources_request(hash, size)).await?;
+        loop {
+            let packet = self.read().await?;
+            if packet.protocol != PROTOCOL_EDONKEY {
+                continue;
+            }
+            match packet.opcode {
+                opcode::FOUND_SOURCES => {
+                    let found = parse_found_sources(&packet.payload)?;
+                    if found.hash == hash {
+                        return Ok(found.sources);
+                    }
+                }
+                opcode::FOUND_SOURCES_OBFUSCATED => {
+                    tracing::warn!("ignoring obfuscated source reply");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn send(&mut self, packet: &Packet) -> Result<(), ServerError> {
+        timeout(
+            self.config.io_timeout,
+            wire::write_packet(&mut self.stream, packet),
+        )
+        .await
+        .map_err(|_| ServerError::Timeout("writing to the server"))??;
+        Ok(())
+    }
+
+    async fn read(&mut self) -> Result<Packet, ServerError> {
+        timeout(self.config.io_timeout, wire::read_packet(&mut self.stream))
+            .await
+            .map_err(|_| ServerError::Timeout("reading from the server"))?
+            .map_err(ServerError::Wire)
+    }
+}
+
+/// Generates a random 16-byte client hash for one process.
+pub fn random_user_hash() -> [u8; 16] {
+    *uuid::Uuid::new_v4().as_bytes()
+}
+
+/// Errors produced by a server session.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum ServerError {
+    /// An I/O operation failed.
+    #[error("io error: {0}")]
+    Io(#[from] io::Error),
+    /// The peer sent a malformed packet.
+    #[error("wire error: {0}")]
+    Wire(#[from] WireError),
+    /// A message payload was malformed.
+    #[error("message error: {0}")]
+    Message(#[from] MessageError),
+    /// The operation did not complete within its timeout.
+    #[error("timed out while {0}")]
+    Timeout(&'static str),
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::net::{SocketAddr, SocketAddrV4};
+    use std::time::Duration;
+
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::*;
+    use crate::wire::{self, PROTOCOL_EDONKEY, Packet};
+
+    const HASH: [u8; 16] = [0xAB; 16];
+
+    fn config(user_hash: [u8; 16]) -> ServerSessionConfig {
+        ServerSessionConfig {
+            user_hash,
+            client_id: 0,
+            tcp_port: 0,
+            client_name: "shaul-test".to_string(),
+            connect_timeout: Duration::from_secs(2),
+            io_timeout: Duration::from_secs(2),
+        }
+    }
+
+    async fn spawn_server<F, Fut>(handler: F) -> (SocketAddrV4, tokio::task::JoinHandle<()>)
+    where
+        F: FnOnce(TcpStream) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = match listener.local_addr().unwrap() {
+            SocketAddr::V4(address) => address,
+            other => panic!("expected IPv4 listener, got {other}"),
+        };
+        let handle = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handler(stream).await;
+        });
+        (address, handle)
+    }
+
+    fn id_change(client_id: u32) -> Packet {
+        Packet::new(
+            PROTOCOL_EDONKEY,
+            crate::wire::opcode::ID_CHANGE,
+            client_id.to_le_bytes().to_vec(),
+        )
+    }
+
+    fn found_sources(hash: [u8; 16], sources: &[(u32, u16)]) -> Packet {
+        let mut payload = Vec::from(hash);
+        payload.push(sources.len() as u8);
+        for (client_id, port) in sources {
+            payload.extend_from_slice(&client_id.to_le_bytes());
+            payload.extend_from_slice(&port.to_le_bytes());
+        }
+        Packet::new(
+            PROTOCOL_EDONKEY,
+            crate::wire::opcode::FOUND_SOURCES,
+            payload,
+        )
+    }
+
+    #[tokio::test]
+    async fn logs_in_and_queries_sources() {
+        let (address, mock) = spawn_server(|mut stream| async move {
+            let login = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(login.protocol, PROTOCOL_EDONKEY);
+            assert_eq!(login.opcode, crate::wire::opcode::LOGIN_REQUEST);
+            assert_eq!(&login.payload[..16], &[7_u8; 16]);
+            assert_eq!(&login.payload[16..20], &0_u32.to_le_bytes());
+            assert_eq!(&login.payload[20..22], &0_u16.to_le_bytes());
+            let tag_count = u32::from_le_bytes(login.payload[22..26].try_into().unwrap());
+            assert_eq!(tag_count, 3);
+            let tags = crate::tags::parse_tags(&login.payload[26..]).unwrap();
+            assert!(tags.contains(&crate::tags::Tag {
+                name: crate::tags::TagName::Id(0x01),
+                value: crate::tags::TagValue::String("shaul-test".to_string()),
+            }));
+
+            let mut id = 0x0102_0304_u32.to_le_bytes().to_vec();
+            id.push(0xFF);
+            wire::write_packet(
+                &mut stream,
+                &Packet::new(PROTOCOL_EDONKEY, crate::wire::opcode::ID_CHANGE, id),
+            )
+            .await
+            .unwrap();
+
+            let query = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(query.opcode, crate::wire::opcode::GET_SOURCES);
+            let mut expected = Vec::from(HASH);
+            expected.extend_from_slice(&1234_u32.to_le_bytes());
+            assert_eq!(query.payload, expected);
+
+            wire::write_packet(&mut stream, &found_sources(HASH, &[(0x0102_0304, 4662)]))
+                .await
+                .unwrap();
+        })
+        .await;
+
+        let mut session = ServerSession::connect(address, config([7; 16]))
+            .await
+            .unwrap();
+        let outcome = session.login().await.unwrap();
+        assert_eq!(outcome.client_id, 0x0102_0304);
+        let sources = session.query_sources(HASH, 1234).await.unwrap();
+        assert_eq!(
+            sources,
+            vec![SourceEntry {
+                client_id: 0x0102_0304,
+                port: 4662
+            }]
+        );
+        drop(session);
+        mock.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn login_ignores_server_messages_before_the_id_change() {
+        let (address, mock) = spawn_server(|mut stream| async move {
+            let _login = wire::read_packet(&mut stream).await.unwrap();
+            wire::write_packet(
+                &mut stream,
+                &Packet::new(
+                    PROTOCOL_EDONKEY,
+                    crate::wire::opcode::SERVER_MESSAGE,
+                    b"welcome".to_vec(),
+                ),
+            )
+            .await
+            .unwrap();
+            wire::write_packet(&mut stream, &id_change(42))
+                .await
+                .unwrap();
+        })
+        .await;
+
+        let mut session = ServerSession::connect(address, config([1; 16]))
+            .await
+            .unwrap();
+        assert_eq!(session.login().await.unwrap().client_id, 42);
+        drop(session);
+        mock.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn query_ignores_other_packets_and_accepts_empty_results() {
+        let (address, mock) = spawn_server(|mut stream| async move {
+            let _login = wire::read_packet(&mut stream).await.unwrap();
+            wire::write_packet(&mut stream, &id_change(1))
+                .await
+                .unwrap();
+            let _query = wire::read_packet(&mut stream).await.unwrap();
+            wire::write_packet(
+                &mut stream,
+                &Packet::new(
+                    PROTOCOL_EDONKEY,
+                    crate::wire::opcode::SERVER_STATUS,
+                    vec![0; 8],
+                ),
+            )
+            .await
+            .unwrap();
+            wire::write_packet(&mut stream, &found_sources(HASH, &[]))
+                .await
+                .unwrap();
+        })
+        .await;
+
+        let mut session = ServerSession::connect(address, config([1; 16]))
+            .await
+            .unwrap();
+        session.login().await.unwrap();
+        assert!(session.query_sources(HASH, 0).await.unwrap().is_empty());
+        drop(session);
+        mock.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fails_when_the_server_closes_before_login_completes() {
+        let (address, mock) = spawn_server(|mut stream| async move {
+            let _login = wire::read_packet(&mut stream).await.unwrap();
+            drop(stream);
+        })
+        .await;
+
+        let mut session = ServerSession::connect(address, config([1; 16]))
+            .await
+            .unwrap();
+        assert!(session.login().await.is_err());
+        mock.await.unwrap();
+    }
+
+    #[test]
+    fn random_user_hashes_differ_between_sessions() {
+        assert_ne!(random_user_hash(), random_user_hash());
+    }
+}

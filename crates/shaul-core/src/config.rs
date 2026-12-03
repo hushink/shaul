@@ -25,6 +25,8 @@ pub struct Config {
     pub hub: HubConfig,
     /// BitTorrent backend settings.
     pub bt: BtConfig,
+    /// ED2K download-only backend settings.
+    pub ed2k: Ed2kConfig,
     /// Directory for task sidecars; defaults to `~/.shaul/tasks`.
     pub state_dir: Option<PathBuf>,
     /// Default headers applied to every request; values may use `${env:NAME}`
@@ -163,6 +165,47 @@ impl Default for BtConfig {
             persistence: true,
             peer_limit: None,
             initial_peers: Vec::new(),
+        }
+    }
+}
+
+/// ED2K download-only backend settings.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct Ed2kConfig {
+    /// `host:port` server addresses tried in order.
+    pub servers: Vec<String>,
+    /// Path to a binary `server.met` file read at startup.
+    pub server_list: Option<PathBuf>,
+    /// Optional HTTP(S) URL used by `shaul ed2k update-serverlist`.
+    pub server_list_url: Option<String>,
+    /// Global limit on simultaneous peer connections; `None` means unlimited.
+    pub peer_limit: Option<usize>,
+    /// Timeout in seconds for TCP connection establishment.
+    pub connect_timeout_secs: u64,
+    /// Timeout in seconds for idle reads and writes on server and peer
+    /// connections.
+    pub io_timeout_secs: u64,
+    /// Verify downloaded parts against the AICH root when the link carries
+    /// one.
+    pub verify_aich: bool,
+    /// Optional client name advertised to servers and peers; defaults to
+    /// `shaul/<version>`.
+    pub client_name: Option<String>,
+}
+
+impl Default for Ed2kConfig {
+    fn default() -> Self {
+        Self {
+            servers: Vec::new(),
+            server_list: None,
+            server_list_url: None,
+            peer_limit: Some(8),
+            connect_timeout_secs: 15,
+            io_timeout_secs: 60,
+            verify_aich: true,
+            client_name: None,
         }
     }
 }
@@ -604,6 +647,36 @@ impl Config {
                 .map(str::to_string)
                 .collect();
         }
+
+        if let Some(value) = env("SHAUL_ED2K_SERVERS") {
+            self.ed2k.servers = value
+                .split(',')
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .collect();
+        }
+        if let Some(value) = env("SHAUL_ED2K_SERVER_LIST") {
+            self.ed2k.server_list = non_empty_path(PathBuf::from(value));
+        }
+        if let Some(value) = env("SHAUL_ED2K_SERVER_LIST_URL") {
+            self.ed2k.server_list_url = non_empty_string(value);
+        }
+        if let Some(value) = env_parse::<usize>("SHAUL_ED2K_PEER_LIMIT")? {
+            self.ed2k.peer_limit = Some(value);
+        }
+        if let Some(value) = env_parse::<u64>("SHAUL_ED2K_CONNECT_TIMEOUT_SECS")? {
+            self.ed2k.connect_timeout_secs = value;
+        }
+        if let Some(value) = env_parse::<u64>("SHAUL_ED2K_IO_TIMEOUT_SECS")? {
+            self.ed2k.io_timeout_secs = value;
+        }
+        if let Some(value) = env_parse::<bool>("SHAUL_ED2K_VERIFY_AICH")? {
+            self.ed2k.verify_aich = value;
+        }
+        if let Some(value) = env("SHAUL_ED2K_CLIENT_NAME") {
+            self.ed2k.client_name = non_empty_string(value);
+        }
         Ok(())
     }
 
@@ -726,6 +799,23 @@ impl Config {
                 .map(|value| value.to_string())
                 .unwrap_or_default(),
             "bt.initial_peers" => self.bt.initial_peers.join(","),
+            "ed2k.servers" => self.ed2k.servers.join(","),
+            "ed2k.server_list" => self
+                .ed2k
+                .server_list
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default(),
+            "ed2k.server_list_url" => self.ed2k.server_list_url.clone().unwrap_or_default(),
+            "ed2k.peer_limit" => self
+                .ed2k
+                .peer_limit
+                .map(|value| value.to_string())
+                .unwrap_or_default(),
+            "ed2k.connect_timeout_secs" => self.ed2k.connect_timeout_secs.to_string(),
+            "ed2k.io_timeout_secs" => self.ed2k.io_timeout_secs.to_string(),
+            "ed2k.verify_aich" => self.ed2k.verify_aich.to_string(),
+            "ed2k.client_name" => self.ed2k.client_name.clone().unwrap_or_default(),
             "state_dir" => self
                 .state_dir
                 .as_ref()
@@ -858,6 +948,37 @@ impl Config {
                     .map(str::to_string)
                     .collect();
             }
+            "ed2k.servers" => {
+                self.ed2k.servers = value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+                    .collect();
+            }
+            "ed2k.server_list" => {
+                self.ed2k.server_list = if value.trim().is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(value))
+                };
+            }
+            "ed2k.server_list_url" => {
+                self.ed2k.server_list_url = non_empty_string(value.to_string());
+            }
+            "ed2k.peer_limit" => {
+                self.ed2k.peer_limit = if value.trim().is_empty() {
+                    None
+                } else {
+                    Some(parse_value(value)?)
+                };
+            }
+            "ed2k.connect_timeout_secs" => self.ed2k.connect_timeout_secs = parse_value(value)?,
+            "ed2k.io_timeout_secs" => self.ed2k.io_timeout_secs = parse_value(value)?,
+            "ed2k.verify_aich" => self.ed2k.verify_aich = parse_value(value)?,
+            "ed2k.client_name" => {
+                self.ed2k.client_name = non_empty_string(value.to_string());
+            }
             "state_dir" => {
                 self.state_dir = if value.trim().is_empty() {
                     None
@@ -983,6 +1104,8 @@ struct PartialConfig {
     #[serde(default)]
     bt: Option<PartialBt>,
     #[serde(default)]
+    ed2k: Option<PartialEd2k>,
+    #[serde(default)]
     state_dir: Option<PathBuf>,
     #[serde(default)]
     headers: Option<BTreeMap<String, String>>,
@@ -1078,6 +1201,27 @@ struct PartialBt {
     peer_limit: Option<usize>,
     #[serde(default)]
     initial_peers: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PartialEd2k {
+    #[serde(default)]
+    servers: Option<Vec<String>>,
+    #[serde(default)]
+    server_list: Option<PathBuf>,
+    #[serde(default)]
+    server_list_url: Option<String>,
+    #[serde(default)]
+    peer_limit: Option<usize>,
+    #[serde(default)]
+    connect_timeout_secs: Option<u64>,
+    #[serde(default)]
+    io_timeout_secs: Option<u64>,
+    #[serde(default)]
+    verify_aich: Option<bool>,
+    #[serde(default)]
+    client_name: Option<String>,
 }
 
 impl PartialConfig {
@@ -1200,6 +1344,36 @@ impl PartialConfig {
                     .map(|value| value.trim().to_string())
                     .filter(|value| !value.is_empty())
                     .collect();
+            }
+        }
+        if let Some(ed2k) = self.ed2k {
+            if let Some(value) = ed2k.servers {
+                config.ed2k.servers = value
+                    .into_iter()
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty())
+                    .collect();
+            }
+            if let Some(value) = ed2k.server_list {
+                config.ed2k.server_list = non_empty_path(value);
+            }
+            if let Some(value) = ed2k.server_list_url {
+                config.ed2k.server_list_url = non_empty_string(value);
+            }
+            if let Some(value) = ed2k.peer_limit {
+                config.ed2k.peer_limit = Some(value);
+            }
+            if let Some(value) = ed2k.connect_timeout_secs {
+                config.ed2k.connect_timeout_secs = value;
+            }
+            if let Some(value) = ed2k.io_timeout_secs {
+                config.ed2k.io_timeout_secs = value;
+            }
+            if let Some(value) = ed2k.verify_aich {
+                config.ed2k.verify_aich = value;
+            }
+            if let Some(value) = ed2k.client_name {
+                config.ed2k.client_name = non_empty_string(value);
             }
         }
         if let Some(value) = self.state_dir {
@@ -1468,5 +1642,128 @@ initial_peers = ["", " 1.2.3.4:6881 "]
         assert_eq!(config.network.proxy, Some(String::new()));
         assert_eq!(config.proxy_setting(), ProxySetting::Disabled);
         assert_eq!(config.network.no_proxy, None);
+    }
+
+    #[test]
+    fn ed2k_defaults_match_the_agreed_contract() {
+        let config = Config::default();
+        assert!(config.ed2k.servers.is_empty());
+        assert_eq!(config.ed2k.server_list, None);
+        assert_eq!(config.ed2k.server_list_url, None);
+        assert_eq!(config.ed2k.peer_limit, Some(8));
+        assert_eq!(config.ed2k.connect_timeout_secs, 15);
+        assert_eq!(config.ed2k.io_timeout_secs, 60);
+        assert!(config.ed2k.verify_aich);
+        assert_eq!(config.ed2k.client_name, None);
+    }
+
+    #[test]
+    fn parses_ed2k_section() {
+        let partial: PartialConfig = toml::from_str(
+            r#"
+[ed2k]
+servers = ["1.2.3.4:4661", "5.6.7.8:4661"]
+server_list = "/tmp/server.met"
+server_list_url = "https://example.com/server.met"
+peer_limit = 4
+connect_timeout_secs = 5
+io_timeout_secs = 30
+verify_aich = false
+client_name = "shaul-test"
+"#,
+        )
+        .unwrap();
+        let mut config = Config::default();
+        partial.apply(&mut config).unwrap();
+        assert_eq!(
+            config.ed2k.servers,
+            vec!["1.2.3.4:4661".to_string(), "5.6.7.8:4661".to_string()]
+        );
+        assert_eq!(
+            config.ed2k.server_list.as_deref(),
+            Some(Path::new("/tmp/server.met"))
+        );
+        assert_eq!(
+            config.ed2k.server_list_url.as_deref(),
+            Some("https://example.com/server.met")
+        );
+        assert_eq!(config.ed2k.peer_limit, Some(4));
+        assert_eq!(config.ed2k.connect_timeout_secs, 5);
+        assert_eq!(config.ed2k.io_timeout_secs, 30);
+        assert!(!config.ed2k.verify_aich);
+        assert_eq!(config.ed2k.client_name.as_deref(), Some("shaul-test"));
+    }
+
+    #[test]
+    fn rejects_unknown_ed2k_keys() {
+        assert!(toml::from_str::<PartialConfig>("[ed2k]\npeer_limits = 5\n").is_err());
+    }
+
+    #[test]
+    fn gets_and_sets_ed2k_values() {
+        let mut config = Config::default();
+        config
+            .set_value("ed2k.servers", "1.2.3.4:4661, 5.6.7.8:4661")
+            .unwrap();
+        assert_eq!(
+            config.get_value("ed2k.servers").unwrap(),
+            "1.2.3.4:4661,5.6.7.8:4661"
+        );
+        assert_eq!(
+            config.ed2k.servers,
+            vec!["1.2.3.4:4661".to_string(), "5.6.7.8:4661".to_string()]
+        );
+
+        config
+            .set_value("ed2k.server_list", "/tmp/server.met")
+            .unwrap();
+        assert_eq!(
+            config.get_value("ed2k.server_list").unwrap(),
+            Path::new("/tmp/server.met").display().to_string()
+        );
+        config
+            .set_value("ed2k.server_list_url", "https://example.com/server.met")
+            .unwrap();
+        assert_eq!(
+            config.get_value("ed2k.server_list_url").unwrap(),
+            "https://example.com/server.met"
+        );
+        config.set_value("ed2k.peer_limit", "12").unwrap();
+        assert_eq!(config.get_value("ed2k.peer_limit").unwrap(), "12");
+        config.set_value("ed2k.peer_limit", "").unwrap();
+        assert_eq!(config.ed2k.peer_limit, None);
+        assert_eq!(config.get_value("ed2k.peer_limit").unwrap(), "");
+
+        config.set_value("ed2k.connect_timeout_secs", "7").unwrap();
+        assert_eq!(config.get_value("ed2k.connect_timeout_secs").unwrap(), "7");
+        config.set_value("ed2k.io_timeout_secs", "45").unwrap();
+        assert_eq!(config.get_value("ed2k.io_timeout_secs").unwrap(), "45");
+        config.set_value("ed2k.verify_aich", "false").unwrap();
+        assert_eq!(config.get_value("ed2k.verify_aich").unwrap(), "false");
+        config.set_value("ed2k.client_name", "agent").unwrap();
+        assert_eq!(config.get_value("ed2k.client_name").unwrap(), "agent");
+        config.set_value("ed2k.client_name", "").unwrap();
+        assert_eq!(config.ed2k.client_name, None);
+        assert_eq!(config.get_value("ed2k.client_name").unwrap(), "");
+    }
+
+    #[test]
+    fn empty_ed2k_optional_values_are_unset() {
+        let partial: PartialConfig = toml::from_str(
+            r#"
+[ed2k]
+servers = ["", " 1.2.3.4:4661 "]
+server_list = ""
+server_list_url = ""
+client_name = ""
+"#,
+        )
+        .unwrap();
+        let mut config = Config::default();
+        partial.apply(&mut config).unwrap();
+        assert_eq!(config.ed2k.servers, vec!["1.2.3.4:4661".to_string()]);
+        assert!(config.ed2k.server_list.is_none());
+        assert!(config.ed2k.server_list_url.is_none());
+        assert!(config.ed2k.client_name.is_none());
     }
 }
