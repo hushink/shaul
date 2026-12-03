@@ -996,6 +996,61 @@ async fn downloads_a_segment_base_object_and_uses_the_mime_extension() {
 }
 
 #[tokio::test]
+async fn resume_keeps_the_stored_output_path_when_rename_is_enabled() {
+    let server = DashServer::spawn(Some("/fseg-2.m4s")).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_config(dir.path());
+    config.download.connections = 1;
+    let engine = engine(&config);
+
+    let task = engine
+        .add(
+            Link::new(server.url("/fail.mpd")).unwrap(),
+            config.download.dir.clone(),
+            TaskOptions {
+                connections: Some(1),
+                rename_on_conflict: true,
+                ..TaskOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(engine.run_task(task.id).await.is_err());
+    let task = engine.status(task.id).await.unwrap();
+    assert_eq!(task.state, TaskState::Failed);
+
+    let temp_dir = config.download.dir.join("fail.mp4.shaul.dash.parts");
+    assert!(
+        tokio::fs::try_exists(temp_dir.join("segment-00000.bin"))
+            .await
+            .unwrap()
+    );
+    tokio::fs::write(config.download.dir.join("fail.mp4"), b"existing")
+        .await
+        .unwrap();
+
+    let _ = server.take_requests();
+    engine.resume(task.id).await.unwrap();
+    let task = engine.run_task(task.id).await.unwrap();
+    assert_eq!(task.state, TaskState::Completed);
+    assert!(
+        !config.download.dir.join("fail-1.mp4").exists(),
+        "resume must keep the stored output path instead of renaming"
+    );
+    assert_eq!(
+        tokio::fs::read(config.download.dir.join("fail.mp4"))
+            .await
+            .unwrap(),
+        b"FINITF1F2".to_vec()
+    );
+
+    let requests = server.take_requests();
+    assert!(!requests.iter().any(|path| path == "/fail-init.mp4"));
+    assert!(!requests.iter().any(|path| path == "/fseg-1.m4s"));
+    assert!(requests.iter().any(|path| path == "/fseg-2.m4s"));
+}
+
+#[tokio::test]
 async fn resumes_completed_segments() {
     let server = DashServer::spawn(Some("/fseg-2.m4s")).await;
     let dir = tempfile::tempdir().unwrap();

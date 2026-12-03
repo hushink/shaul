@@ -889,8 +889,28 @@ impl DownloadBackend for DashBackend {
                 .await;
         }
 
-        let (final_path, _) = resolve_final_path(&request, &file, selected.extension)?;
-        let final_path = apply_conflict_policy(final_path, &request.options).await?;
+        let (base_final, _) = resolve_final_path(&request, &file, selected.extension)?;
+        let base_manifest = path_for_manifest(&request.destination, &base_final);
+        let base_temp_dir = request.destination.join(format!(
+            "{}{SEGMENT_DIR_SUFFIX}",
+            relative_path(&request.destination, &base_final)
+        ));
+        let stored = request
+            .resume
+            .as_ref()
+            .and_then(|resume| resume.files.get(&key).cloned())
+            .filter(FileResume::has_safe_final_path);
+        // While the partial segment directory proves this task owns the
+        // resume state, keep the stored output path even when --rename is
+        // set; renaming would move the temp directory and lose the segments.
+        let resume_path_matches = stored
+            .as_ref()
+            .is_some_and(|stored| stored.final_path == base_manifest);
+        let final_path = if resume_path_matches && tokio::fs::try_exists(&base_temp_dir).await? {
+            base_final
+        } else {
+            apply_conflict_policy(base_final, &request.options).await?
+        };
         let relative = relative_path(&request.destination, &final_path);
         let part = part_path(&final_path);
         let temp_relative = format!("{relative}{SEGMENT_DIR_SUFFIX}");
@@ -947,11 +967,6 @@ impl DownloadBackend for DashBackend {
                 Vec::new()
             },
         };
-        let stored = request
-            .resume
-            .as_ref()
-            .and_then(|resume| resume.files.get(&key).cloned())
-            .filter(FileResume::has_safe_final_path);
         let expected_final = path_for_manifest(&request.destination, &final_path);
         let can_resume = stored
             .as_ref()
