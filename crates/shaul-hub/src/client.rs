@@ -341,38 +341,9 @@ impl HubClient {
             }
             next = page_next;
             for entry in response {
-                if entry.kind.as_deref() != Some("file") {
-                    continue;
+                if let Some(entry) = hf_entry_to_hub_entry(entry)? {
+                    entries.push(entry);
                 }
-                let path = match validated_hub_path(&entry.path)? {
-                    Some(path) => path,
-                    None => continue,
-                };
-                let mut metadata = BTreeMap::new();
-                if let Some(oid) = &entry.oid {
-                    metadata.insert("hub.oid".to_string(), oid.clone());
-                }
-                if let Some(xet_hash) = &entry.xet_hash {
-                    metadata.insert("hub.xet_hash".to_string(), xet_hash.clone());
-                }
-                let (size, checksum, blob) = match entry.lfs {
-                    Some(lfs) => {
-                        metadata.insert("hub.lfs".to_string(), "true".to_string());
-                        metadata.insert("hub.blob".to_string(), lfs.oid.clone());
-                        let checksum = Checksum::new(ChecksumAlgorithm::Sha256, &lfs.oid).ok();
-                        (lfs.size.or(entry.size), checksum, Some(lfs.oid))
-                    }
-                    None => (entry.size, None, entry.oid.clone()),
-                };
-                if let Some(blob) = blob {
-                    metadata.entry("hub.blob".to_string()).or_insert(blob);
-                }
-                entries.push(HubEntry {
-                    path,
-                    size,
-                    checksum,
-                    metadata,
-                });
             }
         }
         Ok(entries)
@@ -639,6 +610,43 @@ fn parse_next_link(header: &str) -> Option<&str> {
         });
         is_next.then_some(target)
     })
+}
+
+/// Converts one tree entry into a downloadable file. Non-LFS git blobs carry
+/// their content SHA-1 as the object id, which gives cache reuse and
+/// verification a real digest instead of size-only validation.
+fn hf_entry_to_hub_entry(entry: HfEntry) -> Result<Option<HubEntry>> {
+    if entry.kind.as_deref() != Some("file") {
+        return Ok(None);
+    }
+    let Some(path) = validated_hub_path(&entry.path)? else {
+        return Ok(None);
+    };
+    let mut metadata = BTreeMap::new();
+    if let Some(oid) = &entry.oid {
+        metadata.insert("hub.oid".to_string(), oid.clone());
+    }
+    if let Some(xet_hash) = &entry.xet_hash {
+        metadata.insert("hub.xet_hash".to_string(), xet_hash.clone());
+    }
+    let (size, checksum, blob) = match entry.lfs {
+        Some(lfs) => {
+            metadata.insert("hub.lfs".to_string(), "true".to_string());
+            metadata.insert("hub.blob".to_string(), lfs.oid.clone());
+            let checksum = Checksum::new(ChecksumAlgorithm::Sha256, &lfs.oid).ok();
+            (lfs.size.or(entry.size), checksum, Some(lfs.oid))
+        }
+        None => (entry.size, None, entry.oid.clone()),
+    };
+    if let Some(blob) = blob {
+        metadata.entry("hub.blob".to_string()).or_insert(blob);
+    }
+    Ok(Some(HubEntry {
+        path,
+        size,
+        checksum,
+        metadata,
+    }))
 }
 
 /// Drops credentials and credential-bearing headers before a cross-origin
@@ -915,6 +923,20 @@ mod tests {
         assert_eq!(
             parse_cookie_line("{\"m_session_id\": \"xyz\"}"),
             Some("xyz".to_string())
+        );
+    }
+
+    #[test]
+    fn keeps_git_blob_ids_out_of_provider_checksums() {
+        let oid = "a".repeat(40);
+        let entry: HfEntry = serde_json::from_str(&format!(
+            r#"{{"type":"file","path":"a.bin","size":4,"oid":"{oid}"}}"#
+        ))
+        .unwrap();
+        let entry = hf_entry_to_hub_entry(entry).unwrap().unwrap();
+        assert!(
+            entry.checksum.is_none(),
+            "non-LFS git blobs have no provider-published digest"
         );
     }
 

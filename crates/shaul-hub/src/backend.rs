@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(feature = "xet")]
 use std::time::Duration;
@@ -6,14 +6,14 @@ use std::time::Duration;
 use async_trait::async_trait;
 #[cfg(feature = "xet")]
 use base64::Engine;
-use shaul_core::{
-    BackendCapabilities, CancellationToken, ContentCache, CoreConfig, DownloadBackend,
-    DownloadOutcome, DownloadRequest, Error, EventKind, FileOutcome, Resource, ResourceFile,
-    ResourceKind, Result, ResumeCheckpoint, TaskResume, compute_file_checksum, metrics,
-    sanitize_file_name, validate_relative_path,
-};
 #[cfg(feature = "xet")]
-use shaul_core::{ChecksumAlgorithm, expand_env};
+use shaul_core::expand_env;
+use shaul_core::{
+    BackendCapabilities, CancellationToken, Checksum, ChecksumAlgorithm, ContentCache, CoreConfig,
+    DownloadBackend, DownloadOutcome, DownloadRequest, Error, EventKind, FileOutcome, Resource,
+    ResourceFile, ResourceKind, Result, ResumeCheckpoint, TaskResume, compute_file_checksum,
+    metrics, sanitize_file_name, validate_relative_path,
+};
 use shaul_http::HttpBackend;
 use tokio::sync::Mutex;
 
@@ -592,14 +592,27 @@ impl HubBackend {
             .clone()
             .or_else(|| request.options.checksum.clone())
             .or(cached_checksum);
+        // For non-LFS files there is no provider-published checksum. Use the
+        // digest recorded when the blob entered the cache so a same-size
+        // stale or corrupt entry is not reused.
+        let cache_checksum = match checksum.as_ref() {
+            Some(checksum) => Some(checksum.clone()),
+            None => match read_cache_digest(&blob_path).await {
+                Ok(digest) => digest,
+                Err(error) => {
+                    warning(request, format!("could not read cache digest: {error}"));
+                    None
+                }
+            },
+        };
 
         if tokio::fs::try_exists(&blob_path).await? {
-            match cache::validate_cached(&blob_path, expected_size, checksum.as_ref()).await {
+            match cache::validate_cached(&blob_path, expected_size, cache_checksum.as_ref()).await {
                 Ok(true) => {
                     let action = cache::prepare_destination(
                         &destination,
                         expected_size,
-                        checksum.as_ref(),
+                        cache_checksum.as_ref(),
                         &request.options,
                     )
                     .await?;
@@ -653,6 +666,9 @@ impl HubBackend {
                         "cached blob failed validation; downloading it again".to_string(),
                     );
                     let _ = tokio::fs::remove_file(&blob_path).await;
+                    if let Some(sidecar) = cache_digest_path(&blob_path) {
+                        let _ = tokio::fs::remove_file(sidecar).await;
+                    }
                 }
                 Err(error) => {
                     warning(request, format!("could not validate cached blob: {error}"));
@@ -718,6 +734,13 @@ impl HubBackend {
         cache::ensure_parent(blob_path).await?;
         cache::remove_file_if_exists(blob_path).await?;
         cache::link_or_copy(source, blob_path).await?;
+        if file.checksum.is_none()
+            && let Err(error) = write_cache_digest(blob_path).await
+        {
+            // The blob is still usable through size validation; do not fail
+            // the download because its digest sidecar could not be written.
+            tracing::warn!(%error, "could not record cache digest");
+        }
         self.create_snapshot(
             provider,
             repo,
@@ -774,6 +797,46 @@ impl HubBackend {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cache_digest_round_trips_and_detects_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let blob = dir.path().join("abcdef");
+        tokio::fs::write(&blob, b"cached content").await.unwrap();
+
+        assert!(read_cache_digest(&blob).await.unwrap().is_none());
+        write_cache_digest(&blob).await.unwrap();
+        let digest = read_cache_digest(&blob).await.unwrap().unwrap();
+        assert_eq!(digest.algorithm, ChecksumAlgorithm::Sha1);
+        assert_eq!(
+            digest,
+            compute_file_checksum(blob.clone(), ChecksumAlgorithm::Sha1)
+                .await
+                .unwrap()
+        );
+
+        tokio::fs::write(&blob, b"tampered content").await.unwrap();
+        let digest = read_cache_digest(&blob).await.unwrap().unwrap();
+        let actual = compute_file_checksum(blob.clone(), ChecksumAlgorithm::Sha1)
+            .await
+            .unwrap();
+        assert!(!digest.matches(&actual));
+    }
+
+    #[tokio::test]
+    async fn cache_digest_ignores_malformed_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        let blob = dir.path().join("abcdef");
+        tokio::fs::write(&blob, b"cached content").await.unwrap();
+        let sidecar = cache_digest_path(&blob).unwrap();
+        tokio::fs::write(&sidecar, b"not-a-digest").await.unwrap();
+        assert!(read_cache_digest(&blob).await.unwrap().is_none());
     }
 }
 
@@ -1325,6 +1388,37 @@ impl ResumeCheckpoint for FileCheckpoint {
         }
         self.inner.save(&shared).await
     }
+}
+
+fn cache_digest_path(blob: &Path) -> Option<PathBuf> {
+    let name = blob.file_name()?.to_string_lossy();
+    Some(blob.with_file_name(format!("{name}.sha1")))
+}
+
+/// Reads the SHA-1 recorded when a non-LFS blob entered the cache. The digest
+/// is computed locally instead of trusting the provider-supplied object id,
+/// so a same-size stale or corrupt blob is not reused.
+async fn read_cache_digest(blob: &Path) -> Result<Option<Checksum>> {
+    let Some(path) = cache_digest_path(blob) else {
+        return Ok(None);
+    };
+    let text = match tokio::fs::read_to_string(&path).await {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(Checksum::new(ChecksumAlgorithm::Sha1, text.trim()).ok())
+}
+
+async fn write_cache_digest(blob: &Path) -> Result<()> {
+    let Some(path) = cache_digest_path(blob) else {
+        return Err(Error::Backend(
+            "cache blob path has no file name".to_string(),
+        ));
+    };
+    let digest = compute_file_checksum(blob.to_path_buf(), ChecksumAlgorithm::Sha1).await?;
+    tokio::fs::write(&path, digest.hex).await?;
+    Ok(())
 }
 
 fn hub_relative_path(repo_name: &str, file: &ResourceFile) -> Result<String> {
