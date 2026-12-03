@@ -16,6 +16,10 @@ use crate::playlist::{Encryption, MediaPlaylist, Playlist};
 /// Protocol identifier stored in [`ResourceKind::Custom`] for HLS resources.
 pub const HLS_PROTOCOL: &str = "hls";
 
+pub(crate) const AUDIO_URI_KEY: &str = "hls.audio_uri";
+pub(crate) const AUDIO_NAME_KEY: &str = "hls.audio_name";
+pub(crate) const AUDIO_LANGUAGE_KEY: &str = "hls.audio_language";
+
 /// Parser for HTTP(S) `.m3u8` links.
 #[derive(Clone)]
 pub struct HlsParser {
@@ -68,6 +72,17 @@ impl LinkParser for HlsParser {
                 }
                 if let Some((width, height)) = variant.resolution {
                     metadata.insert("hls.resolution".to_string(), format!("{width}x{height}"));
+                }
+                if let Some(audio) = master.select_audio_rendition(variant, &[], &[])?
+                    && let Some(uri) = &audio.uri
+                {
+                    metadata.insert(AUDIO_URI_KEY.to_string(), uri.to_string());
+                    if let Some(name) = &audio.name {
+                        metadata.insert(AUDIO_NAME_KEY.to_string(), name.clone());
+                    }
+                    if let Some(language) = &audio.language {
+                        metadata.insert(AUDIO_LANGUAGE_KEY.to_string(), language.clone());
+                    }
                 }
                 variant.uri.clone()
             }

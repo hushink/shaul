@@ -26,16 +26,25 @@ use tokio::sync::Mutex;
 use url::Url;
 
 use crate::client::HlsClient;
-use crate::parser::{HLS_PROTOCOL, validate_live_media, validate_media};
+use crate::parser::{AUDIO_URI_KEY, HLS_PROTOCOL, validate_live_media, validate_media};
 use crate::playlist::{ByteRange as HlsByteRange, MediaPlaylist, Playlist, Segment, fingerprint};
+use crate::remux::{FfmpegRemuxer, Remuxer};
 
 const STATE_KEY: &str = "hls.state";
 const TEMP_DIR_KEY: &str = "hls.temp_dir";
+const AUDIO_TEMP_DIR_KEY: &str = "hls.audio_temp_dir";
 const LIVE_KEY: &str = "hls.live";
 const ORIGIN_KEY: &str = "hls.origin";
 const SEGMENT_DIR_SUFFIX: &str = ".shaul.hls.parts";
+const VIDEO_TRACK_NAME: &str = "video.track";
+const AUDIO_TRACK_NAME: &str = "audio.track";
 const INIT_NAME: &str = "init.bin";
 const INIT_ENC_NAME: &str = "init.enc";
+
+struct AudioTrack {
+    text: String,
+    media: MediaPlaylist,
+}
 
 /// HLS backend. Segments are downloaded concurrently through a shared
 /// [`HttpBackend`] and concatenated into one output file.
@@ -43,13 +52,176 @@ const INIT_ENC_NAME: &str = "init.enc";
 pub struct HlsBackend {
     client: Arc<HlsClient>,
     http: HttpBackend,
+    remuxer: Arc<dyn Remuxer>,
 }
 
 impl HlsBackend {
     /// Creates an HLS backend that uses `client` for playlists and `http` for
     /// segment transfers.
     pub fn new(client: Arc<HlsClient>, http: HttpBackend) -> Self {
-        Self { client, http }
+        Self {
+            client,
+            http,
+            remuxer: Arc::new(FfmpegRemuxer::from_environment()),
+        }
+    }
+
+    /// Overrides the `ffmpeg` executable used to mux a separate audio
+    /// rendition into the video output.
+    pub fn with_ffmpeg(mut self, binary: impl Into<PathBuf>) -> Self {
+        self.remuxer = Arc::new(FfmpegRemuxer::new(binary));
+        self
+    }
+
+    async fn load_audio_track(
+        &self,
+        request: &DownloadRequest,
+        file: &ResourceFile,
+        trust_origin: &Url,
+    ) -> Result<Option<AudioTrack>> {
+        let Some(raw) = file
+            .metadata
+            .get(AUDIO_URI_KEY)
+            .or_else(|| request.resource.metadata.get(AUDIO_URI_KEY))
+        else {
+            return Ok(None);
+        };
+        let uri = Url::parse(raw)
+            .map_err(|error| Error::Backend(format!("invalid HLS audio URI: {error}")))?;
+        let audio_request = request_for_origin(&request.options.request, trust_origin, &uri);
+        let (text, media_url) = self
+            .client
+            .fetch_text(&uri, &audio_request, &request.cancel)
+            .await?;
+        let playlist = Playlist::parse(&media_url, &text)?;
+        let Playlist::Media(media) = playlist else {
+            return Err(Error::Backend(
+                "HLS audio rendition does not point to a media playlist".to_string(),
+            ));
+        };
+        validate_media(&media)?;
+        Ok(Some(AudioTrack { text, media }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn download_audio_track(
+        &self,
+        request: &DownloadRequest,
+        trust_origin: &Url,
+        media: &MediaPlaylist,
+        temp_dir: &Path,
+        completed: &[usize],
+        progress: &Arc<AtomicU64>,
+        writer: &Arc<Mutex<CheckpointWriter>>,
+        relative: &str,
+        segment_events: &EventSink,
+    ) -> Result<()> {
+        let keys = Arc::new(self.fetch_keys(media, request, trust_origin).await?);
+        decrypt_cached_segments(media, &keys, temp_dir).await?;
+        let init_path = media.init.as_ref().map(|_| temp_dir.join(INIT_NAME));
+        let init_done = match &init_path {
+            Some(path) => tokio::fs::try_exists(path).await.unwrap_or(false),
+            None => true,
+        };
+        if media.init.is_some() && !init_done {
+            let plaintext_size = self
+                .download_init(
+                    request,
+                    trust_origin,
+                    media,
+                    temp_dir,
+                    &keys,
+                    segment_events,
+                )
+                .await?;
+            let current = progress.fetch_add(plaintext_size, Ordering::Relaxed) + plaintext_size;
+            emit_progress(request, relative, progress);
+            writer.lock().await.save_progress(request, current).await?;
+        }
+
+        let segment_ranges: Vec<Option<ByteRange>> = media
+            .segments
+            .iter()
+            .map(|segment| segment.byte_range.map(core_range).transpose())
+            .collect::<Result<_>>()?;
+        let pending: Vec<usize> = (0..media.segments.len())
+            .filter(|index| !completed.contains(index))
+            .collect();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let concurrency = request.options.connections.max(1).min(pending.len());
+        let http = &self.http;
+        let request_ref = request;
+        let temp_dir_ref = temp_dir.to_path_buf();
+        let segment_events = segment_events.clone();
+        let progress = progress.clone();
+        let relative = relative.to_string();
+        let writer = writer.clone();
+        let segment_ranges_ref = &segment_ranges;
+        stream::iter(pending)
+            .map(|index| {
+                let url = media.segments[index].uri.clone();
+                let key = media.segments[index].key.clone();
+                let sequence = media.segments[index].sequence;
+                let range = segment_ranges_ref[index];
+                let download_name = if key.is_some() {
+                    encrypted_segment_name(index)
+                } else {
+                    segment_name(index)
+                };
+                let options = options_for_origin(&request_ref.options, trust_origin, &url);
+                let segment_events = segment_events.clone();
+                let progress = progress.clone();
+                let relative = relative.clone();
+                let temp_dir = temp_dir_ref.clone();
+                let writer = writer.clone();
+                let keys = keys.clone();
+                async move {
+                    let downloaded_size = download_one(
+                        http,
+                        request_ref,
+                        &options,
+                        &url,
+                        &temp_dir,
+                        &download_name,
+                        range,
+                        &segment_events,
+                    )
+                    .await?;
+                    let plaintext_size = if let Some(key) = &key {
+                        let key_bytes = keys.get(&key.uri).ok_or_else(|| {
+                            Error::Backend("HLS segment key was not fetched".to_string())
+                        })?;
+                        let iv = key.iv.unwrap_or_else(|| sequence_iv(sequence));
+                        let encrypted = encrypted_segment_path(&temp_dir, index);
+                        let output = segment_path(&temp_dir, index);
+                        decrypt_file(&encrypted, &output, key_bytes, &iv).await?;
+                        let _ = tokio::fs::remove_file(&encrypted).await;
+                        tokio::fs::metadata(&output).await?.len()
+                    } else {
+                        downloaded_size
+                    };
+                    let current =
+                        progress.fetch_add(plaintext_size, Ordering::Relaxed) + plaintext_size;
+                    request_ref.events.emit(EventKind::Progress {
+                        task_id: request_ref.task_id,
+                        file: relative,
+                        downloaded_bytes: current,
+                        total_bytes: None,
+                    });
+                    writer
+                        .lock()
+                        .await
+                        .save_progress(request_ref, current)
+                        .await?;
+                    Ok::<usize, Error>(index)
+                }
+            })
+            .buffer_unordered(concurrency)
+            .try_collect::<Vec<_>>()
+            .await?;
+        Ok(())
     }
 
     async fn fetch_keys(
@@ -146,6 +318,10 @@ impl HlsBackend {
 struct ResumeState {
     fingerprint: String,
     segment_count: usize,
+    #[serde(default)]
+    audio_fingerprint: Option<String>,
+    #[serde(default)]
+    audio_segment_count: usize,
 }
 
 #[async_trait]
@@ -210,10 +386,20 @@ impl DownloadBackend for HlsBackend {
             validate_media(&media)?;
         } else {
             validate_live_media(&media)?;
+            if file.metadata.contains_key(AUDIO_URI_KEY)
+                || request.resource.metadata.contains_key(AUDIO_URI_KEY)
+            {
+                return Err(Error::Backend(
+                    "alternate audio for live HLS is not supported yet".to_string(),
+                ));
+            }
             return self
                 .download_live(request, file, checksum, trust_origin, media_url, media)
                 .await;
         }
+        let audio = self
+            .load_audio_track(&request, &file, &trust_origin)
+            .await?;
 
         let extension = if media.init.is_some() { "mp4" } else { "ts" };
         let (final_path, _) = resolve_final_path(&request, &file, extension)?;
@@ -222,11 +408,19 @@ impl DownloadBackend for HlsBackend {
         let part = part_path(&final_path);
         let temp_relative = format!("{relative}{SEGMENT_DIR_SUFFIX}");
         let temp_dir = request.destination.join(&temp_relative);
-
+        let audio_temp_relative = audio
+            .as_ref()
+            .map(|_| format!("{relative}.audio{SEGMENT_DIR_SUFFIX}"));
+        let audio_temp_dir = audio_temp_relative
+            .as_ref()
+            .map(|relative| request.destination.join(relative));
         let segment_count = media.segments.len();
+        let audio_segment_count = audio.as_ref().map_or(0, |audio| audio.media.segments.len());
         let current_state = ResumeState {
             fingerprint: fingerprint(&text),
             segment_count,
+            audio_fingerprint: audio.as_ref().map(|audio| fingerprint(&audio.text)),
+            audio_segment_count,
         };
         let stored = request
             .resume
@@ -240,6 +434,8 @@ impl DownloadBackend for HlsBackend {
             && stored_state(stored.as_ref(), STATE_KEY).is_some_and(|state: ResumeState| {
                 state.fingerprint == current_state.fingerprint
                     && state.segment_count == current_state.segment_count
+                    && state.audio_fingerprint == current_state.audio_fingerprint
+                    && state.audio_segment_count == current_state.audio_segment_count
             });
         if let Some(stored) = &stored {
             // The output path (and therefore the temp directory name) can
@@ -251,11 +447,23 @@ impl DownloadBackend for HlsBackend {
             if old_temp != temp_dir {
                 remove_dir_all_if_exists(&old_temp).await?;
             }
+            if let Some(old_relative) = stored.metadata.get(AUDIO_TEMP_DIR_KEY) {
+                let old_audio = request.destination.join(old_relative);
+                if Some(&old_audio) != audio_temp_dir.as_ref() {
+                    remove_dir_all_if_exists(&old_audio).await?;
+                }
+            }
         }
         if !can_resume {
             remove_dir_all_if_exists(&temp_dir).await?;
+            if let Some(audio_temp_dir) = &audio_temp_dir {
+                remove_dir_all_if_exists(audio_temp_dir).await?;
+            }
         }
         create_dir_all(&temp_dir).await?;
+        if let Some(audio_temp_dir) = &audio_temp_dir {
+            create_dir_all(audio_temp_dir).await?;
+        }
         let keys = Arc::new(self.fetch_keys(&media, &request, &trust_origin).await?);
         decrypt_cached_segments(&media, &keys, &temp_dir).await?;
 
@@ -263,6 +471,16 @@ impl DownloadBackend for HlsBackend {
             scan_completed(&temp_dir, segment_count).await
         } else {
             Vec::new()
+        };
+        let audio_completed = match (&audio, can_resume) {
+            (Some(audio), true) => {
+                scan_completed(
+                    audio_temp_dir.as_ref().expect("audio temp dir"),
+                    audio.media.segments.len(),
+                )
+                .await
+            }
+            _ => Vec::new(),
         };
         let init_path = media.init.as_ref().map(|_| temp_dir.join(INIT_NAME));
         let init_done = match &init_path {
@@ -275,11 +493,27 @@ impl DownloadBackend for HlsBackend {
             file: relative.clone(),
             total_bytes: None,
         });
-        let progress = Arc::new(AtomicU64::new(
-            resumed_bytes(&temp_dir, &completed, init_path.as_deref()).await?,
-        ));
+        let mut resumed = resumed_bytes(&temp_dir, &completed, init_path.as_deref()).await?;
+        if let Some(audio) = &audio {
+            let audio_dir = audio_temp_dir.as_ref().expect("audio temp dir");
+            let audio_init = audio.media.init.as_ref().map(|_| audio_dir.join(INIT_NAME));
+            resumed += resumed_bytes(audio_dir, &audio_completed, audio_init.as_deref()).await?;
+        }
+        let progress = Arc::new(AtomicU64::new(resumed));
         emit_progress(&request, &relative, &progress);
 
+        let mut resume_metadata = BTreeMap::from([
+            (
+                STATE_KEY.to_string(),
+                serde_json::to_string(&current_state).map_err(|error| {
+                    Error::Backend(format!("could not serialize HLS state: {error}"))
+                })?,
+            ),
+            (TEMP_DIR_KEY.to_string(), temp_relative),
+        ]);
+        if let Some(relative) = &audio_temp_relative {
+            resume_metadata.insert(AUDIO_TEMP_DIR_KEY.to_string(), relative.clone());
+        }
         let file_resume = FileResume {
             url: key.clone(),
             final_path: expected_final,
@@ -289,15 +523,7 @@ impl DownloadBackend for HlsBackend {
             segment_size: request.options.segment_size,
             completed: Vec::new(),
             checksum: checksum.clone(),
-            metadata: BTreeMap::from([
-                (
-                    STATE_KEY.to_string(),
-                    serde_json::to_string(&current_state).map_err(|error| {
-                        Error::Backend(format!("could not serialize HLS state: {error}"))
-                    })?,
-                ),
-                (TEMP_DIR_KEY.to_string(), temp_relative),
-            ]),
+            metadata: resume_metadata,
             updated_at_ms: 0,
         };
         let writer = Arc::new(Mutex::new(CheckpointWriter::new(
@@ -411,17 +637,74 @@ impl DownloadBackend for HlsBackend {
                 .await?;
         }
 
-        let total = total_bytes(&temp_dir, segment_count, init_path.as_deref()).await?;
+        if let Some(audio) = &audio {
+            let audio_dir = audio_temp_dir.as_ref().expect("audio temp dir");
+            self.download_audio_track(
+                &request,
+                &trust_origin,
+                &audio.media,
+                audio_dir,
+                &audio_completed,
+                &progress,
+                &writer,
+                &relative,
+                &segment_events,
+            )
+            .await?;
+        }
+
+        let mut total = total_bytes(&temp_dir, segment_count, init_path.as_deref()).await?;
+        if let Some(audio) = &audio {
+            let audio_dir = audio_temp_dir.as_ref().expect("audio temp dir");
+            let audio_init = audio.media.init.as_ref().map(|_| audio_dir.join(INIT_NAME));
+            total +=
+                total_bytes(audio_dir, audio.media.segments.len(), audio_init.as_deref()).await?;
+        }
         if request.options.disk_space_check {
             ensure_free_space(&request.destination, total)?;
         }
-        let written = concat(&final_path, &temp_dir, init_path.as_deref(), segment_count).await?;
+        let written = if let Some(audio) = &audio {
+            let audio_dir = audio_temp_dir.as_ref().expect("audio temp dir");
+            let video_track = temp_dir.join(VIDEO_TRACK_NAME);
+            let audio_track = audio_dir.join(AUDIO_TRACK_NAME);
+            concat(&video_track, &temp_dir, init_path.as_deref(), segment_count).await?;
+            let audio_init = audio.media.init.as_ref().map(|_| audio_dir.join(INIT_NAME));
+            concat(
+                &audio_track,
+                audio_dir,
+                audio_init.as_deref(),
+                audio.media.segments.len(),
+            )
+            .await?;
+            let output_part = part_path(&final_path);
+            let remuxer = self.remuxer.clone();
+            let video = video_track.clone();
+            let audio_path = audio_track.clone();
+            let output = output_part.clone();
+            let result =
+                tokio::task::spawn_blocking(move || remuxer.remux(&video, &audio_path, &output))
+                    .await
+                    .map_err(|error| Error::Backend(format!("ffmpeg task failed: {error}")))?;
+            if let Err(error) = result {
+                let _ = remove_if_exists(&output_part).await;
+                return Err(error);
+            }
+            let written = tokio::fs::metadata(&output_part).await?.len();
+            remove_if_exists(&final_path).await?;
+            tokio::fs::rename(&output_part, &final_path).await?;
+            written
+        } else {
+            concat(&final_path, &temp_dir, init_path.as_deref(), segment_count).await?
+        };
 
         {
             let mut writer = writer.lock().await;
             writer.save_total(&request, written).await?;
         }
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+        if let Some(audio_dir) = &audio_temp_dir {
+            let _ = tokio::fs::remove_dir_all(audio_dir).await;
+        }
 
         request.events.emit(EventKind::Progress {
             task_id: request.task_id,
@@ -883,9 +1166,148 @@ fn decrypt_aes128(key: &[u8; 16], iv: &[u8; 16], ciphertext: &[u8]) -> Result<Ve
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use cbc::cipher::BlockModeEncrypt;
-    use shaul_core::RequestOptions;
+    use shaul_core::{
+        CancellationToken, CoreConfig, DownloadRequest, EventSink, RequestOptions, Resource,
+        ResourceFile, ResourceKind, ResumeCheckpoint, TaskId, TaskOptions, TaskResume,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    const VIDEO_PLAYLIST: &str = "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:4.0,\nv0.ts\n#EXTINF:4.0,\nv1.ts\n#EXT-X-ENDLIST\n";
+    const AUDIO_PLAYLIST: &str = "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:4.0,\na0.ts\n#EXTINF:4.0,\na1.ts\n#EXT-X-ENDLIST\n";
+
+    struct NoopCheckpoint;
+
+    #[async_trait]
+    impl ResumeCheckpoint for NoopCheckpoint {
+        async fn save(&self, _resume: &TaskResume) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeRemuxer {
+        calls: Arc<AtomicU64>,
+    }
+
+    impl Remuxer for FakeRemuxer {
+        fn remux(&self, video: &Path, audio: &Path, output: &Path) -> Result<()> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let mut bytes = std::fs::read(video).map_err(Error::Io)?;
+            bytes.extend(std::fs::read(audio).map_err(Error::Io)?);
+            std::fs::write(output, bytes).map_err(Error::Io)
+        }
+    }
+
+    async fn spawn_media_server() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 4096];
+                    let read = stream.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..read]);
+                    let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let (status, content_type, body): (&str, &str, Vec<u8>) = match path.as_str() {
+                        "/video.m3u8" => (
+                            "200 OK",
+                            "application/vnd.apple.mpegurl",
+                            VIDEO_PLAYLIST.as_bytes().to_vec(),
+                        ),
+                        "/audio.m3u8" => (
+                            "200 OK",
+                            "application/vnd.apple.mpegurl",
+                            AUDIO_PLAYLIST.as_bytes().to_vec(),
+                        ),
+                        "/v0.ts" => ("200 OK", "video/mp2t", b"VIDEO-0".to_vec()),
+                        "/v1.ts" => ("200 OK", "video/mp2t", b"VIDEO-1".to_vec()),
+                        "/a0.ts" => ("200 OK", "audio/mp4", b"AUDIO-0".to_vec()),
+                        "/a1.ts" => ("200 OK", "audio/mp4", b"AUDIO-1".to_vec()),
+                        _ => ("404 Not Found", "text/plain", Vec::new()),
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+        (origin, handle)
+    }
+
+    #[tokio::test]
+    async fn downloads_and_remuxes_an_alternate_audio_rendition() {
+        let (origin, server) = spawn_media_server().await;
+        let destination = tempfile::tempdir().unwrap();
+        let core = CoreConfig::default();
+        let client = Arc::new(HlsClient::new(&core).unwrap());
+        let http = HttpBackend::new(&core).unwrap();
+        let calls = Arc::new(AtomicU64::new(0));
+        let mut backend = HlsBackend::new(client, http);
+        backend.remuxer = Arc::new(FakeRemuxer {
+            calls: calls.clone(),
+        });
+
+        let metadata = BTreeMap::from([
+            (ORIGIN_KEY.to_string(), origin.clone()),
+            (AUDIO_URI_KEY.to_string(), format!("{origin}/audio.m3u8")),
+        ]);
+        let file = ResourceFile {
+            path: "out".to_string(),
+            url: format!("{origin}/video.m3u8").parse().unwrap(),
+            size: None,
+            checksum: None,
+            headers: Vec::new(),
+            metadata: metadata.clone(),
+            use_response_filename: false,
+        };
+        let resource = Resource {
+            kind: ResourceKind::Custom {
+                protocol: HLS_PROTOCOL.to_string(),
+            },
+            name: "out".to_string(),
+            files: vec![file],
+            request: Default::default(),
+            checksum: None,
+            revision: None,
+            metadata,
+        };
+        let options = core
+            .resolve(destination.path(), &TaskOptions::default())
+            .unwrap();
+        let request = DownloadRequest {
+            task_id: TaskId::nil(),
+            resource,
+            destination: destination.path().to_path_buf(),
+            options,
+            resume: None,
+            cancel: CancellationToken::new(),
+            events: EventSink::default(),
+            checkpoint: Arc::new(NoopCheckpoint),
+        };
+
+        let outcome = backend.download(request).await.unwrap();
+        let DownloadOutcome::Completed(files) = outcome else {
+            panic!("expected a completed download");
+        };
+        assert_eq!(files.len(), 1);
+        assert_eq!(
+            std::fs::read(&files[0].path).unwrap(),
+            b"VIDEO-0VIDEO-1AUDIO-0AUDIO-1"
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        server.abort();
+    }
 
     #[test]
     fn decrypts_aes_128_cbc_with_pkcs7() {

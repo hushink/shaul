@@ -8,9 +8,10 @@
 //!
 //! Supported: VOD TS playlists and fMP4 playlists with a single
 //! `#EXT-X-MAP`, AES-128 encryption (including key rotation),
-//! `#EXT-X-BYTERANGE` segments and init maps, segment-level VOD resume, and
-//! bounded live capture through `live_duration_secs` or `live_segments`.
-//! SAMPLE-AES and DASH are not supported.
+//! `#EXT-X-BYTERANGE` segments and init maps, segment-level VOD resume,
+//! bounded live capture through `live_duration_secs` or `live_segments`, and
+//! VOD alternate audio renditions muxed through an external `ffmpeg`.
+//! SAMPLE-AES, live alternate audio and DASH are not supported.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -23,6 +24,7 @@ pub mod client;
 pub mod parser;
 /// Master and media playlist parsing.
 pub mod playlist;
+mod remux;
 
 pub use backend::HlsBackend;
 pub use client::HlsClient;

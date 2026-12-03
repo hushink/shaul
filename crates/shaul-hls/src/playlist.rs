@@ -24,6 +24,8 @@ pub enum Playlist {
 pub struct MasterPlaylist {
     /// Variants in declaration order.
     pub variants: Vec<Variant>,
+    /// Alternate renditions declared with `#EXT-X-MEDIA`.
+    pub renditions: Vec<Rendition>,
 }
 
 /// One master-playlist variant.
@@ -41,6 +43,31 @@ pub struct Variant {
     pub name: Option<String>,
     /// Optional `CODECS` attribute.
     pub codecs: Option<String>,
+    /// `AUDIO` group this variant renders with, when present.
+    pub audio_group: Option<String>,
+}
+
+/// One `#EXT-X-MEDIA` alternate rendition.
+#[derive(Clone, Debug)]
+pub struct Rendition {
+    /// Declared `TYPE`, such as `AUDIO` or `SUBTITLES`.
+    pub kind: String,
+    /// `GROUP-ID` referenced by variants.
+    pub group_id: String,
+    /// Resolved rendition playlist URL; `CLOSED-CAPTIONS` may omit it.
+    pub uri: Option<Url>,
+    /// Optional `NAME` attribute.
+    pub name: Option<String>,
+    /// Optional `LANGUAGE` attribute.
+    pub language: Option<String>,
+    /// Optional `ASSOC-LANGUAGE` attribute.
+    pub assoc_language: Option<String>,
+    /// Whether `DEFAULT=YES` was declared.
+    pub default: bool,
+    /// Whether `AUTOSELECT=YES` was declared.
+    pub autoselect: bool,
+    /// Optional `CHANNELS` attribute.
+    pub channels: Option<String>,
 }
 
 /// A media playlist and its segments.
@@ -135,6 +162,7 @@ impl Playlist {
         let _ = lines.next();
 
         let mut master = Vec::new();
+        let mut renditions = Vec::new();
         let mut media = MediaState::default();
         let mut pending_inf: Option<f64> = None;
         let mut pending_range: Option<ByteRange> = None;
@@ -171,6 +199,36 @@ impl Playlist {
                         .and_then(|value| parse_resolution(value)),
                     name: attributes.get("NAME").cloned(),
                     codecs: attributes.get("CODECS").cloned(),
+                    audio_group: attributes.get("AUDIO").cloned(),
+                });
+                continue;
+            }
+            if let Some(value) = line.strip_prefix("#EXT-X-MEDIA:") {
+                let attributes = parse_attributes(value);
+                let kind = attributes.get("TYPE").cloned().ok_or_else(|| {
+                    Error::InvalidLink("#EXT-X-MEDIA is missing TYPE".to_string())
+                })?;
+                let group_id = attributes.get("GROUP-ID").cloned().ok_or_else(|| {
+                    Error::InvalidLink("#EXT-X-MEDIA is missing GROUP-ID".to_string())
+                })?;
+                let uri = attributes
+                    .get("URI")
+                    .map(|uri| resolve_uri(base, uri))
+                    .transpose()?;
+                renditions.push(Rendition {
+                    kind,
+                    group_id,
+                    uri,
+                    name: attributes.get("NAME").cloned(),
+                    language: attributes.get("LANGUAGE").cloned(),
+                    assoc_language: attributes.get("ASSOC-LANGUAGE").cloned(),
+                    default: attributes
+                        .get("DEFAULT")
+                        .is_some_and(|value| value == "YES"),
+                    autoselect: attributes
+                        .get("AUTOSELECT")
+                        .is_some_and(|value| value == "YES"),
+                    channels: attributes.get("CHANNELS").cloned(),
                 });
                 continue;
             }
@@ -272,9 +330,8 @@ impl Playlist {
                 }
                 continue;
             }
-            if line.starts_with("#EXT-X-MEDIA:") || line.starts_with("#EXT-X-I-FRAME-STREAM-INF:") {
-                // Alternate renditions and I-frame playlists are out of scope
-                // for phase 1.
+            if line.starts_with("#EXT-X-I-FRAME-STREAM-INF:") {
+                // I-frame playlists are not needed for full-media downloads.
                 continue;
             }
             if line.starts_with('#') {
@@ -314,7 +371,10 @@ impl Playlist {
                     "HLS playlist mixes variants and media segments".to_string(),
                 ));
             }
-            return Ok(Playlist::Master(MasterPlaylist { variants: master }));
+            return Ok(Playlist::Master(MasterPlaylist {
+                variants: master,
+                renditions,
+            }));
         }
         Ok(Playlist::Media(MediaPlaylist {
             segments: media.segments,
@@ -367,6 +427,75 @@ impl MasterPlaylist {
             Error::InvalidLink("no HLS variant matched --include/--exclude".to_string())
         })
     }
+
+    /// Selects the audio rendition for `variant`.
+    ///
+    /// Renditions in the variant's `AUDIO` group are preferred by `DEFAULT`,
+    /// then `AUTOSELECT`, then declaration order. `include` and `exclude`
+    /// filter by URI, name, language, group, channels and type.
+    pub fn select_audio_rendition(
+        &self,
+        variant: &Variant,
+        include: &[String],
+        exclude: &[String],
+    ) -> Result<Option<&Rendition>> {
+        let Some(group) = &variant.audio_group else {
+            return Ok(None);
+        };
+        let include = glob_set(include)?;
+        let exclude = glob_set(exclude)?;
+        let mut selected: Option<&Rendition> = None;
+        let mut any_with_uri = false;
+        for rendition in &self.renditions {
+            if rendition.kind != "AUDIO" || &rendition.group_id != group || rendition.uri.is_none()
+            {
+                continue;
+            }
+            any_with_uri = true;
+            if matches_any_rendition(&exclude, rendition) {
+                continue;
+            }
+            if (include.is_empty() || matches_any_rendition(&include, rendition))
+                && selected
+                    .is_none_or(|current| rendition_rank(rendition) > rendition_rank(current))
+            {
+                selected = Some(rendition);
+            }
+        }
+        if selected.is_none() && any_with_uri && (!include.is_empty() || !exclude.is_empty()) {
+            return Err(Error::InvalidLink(
+                "no HLS audio rendition matched --include/--exclude".to_string(),
+            ));
+        }
+        Ok(selected)
+    }
+}
+
+fn rendition_rank(rendition: &Rendition) -> (bool, bool) {
+    (rendition.default, rendition.autoselect)
+}
+
+fn matches_any_rendition(set: &GlobSet, rendition: &Rendition) -> bool {
+    if set.is_empty() {
+        return false;
+    }
+    let mut candidates = vec![rendition.group_id.clone(), rendition.kind.clone()];
+    if let Some(uri) = &rendition.uri {
+        candidates.push(uri.as_str().to_string());
+    }
+    if let Some(name) = &rendition.name {
+        candidates.push(name.clone());
+    }
+    if let Some(language) = &rendition.language {
+        candidates.push(language.clone());
+    }
+    if let Some(language) = &rendition.assoc_language {
+        candidates.push(language.clone());
+    }
+    if let Some(channels) = &rendition.channels {
+        candidates.push(channels.clone());
+    }
+    candidates.iter().any(|candidate| set.is_match(candidate))
 }
 
 impl MediaPlaylist {
@@ -607,6 +736,60 @@ mod tests {
         );
         let selected = master.select_variant(&["*720*".to_string()], &[]).unwrap();
         assert_eq!(selected.bandwidth, 800_000);
+    }
+
+    #[test]
+    fn parses_alternate_audio_renditions_and_selects_the_default() {
+        let text = r#"#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",LANGUAGE="en",DEFAULT=YES,AUTOSELECT=YES,URI="audio/en.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="French",LANGUAGE="fr",URI="audio/fr.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="other",NAME="Other",URI="audio/other.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=1000,AUDIO="aud"
+video.m3u8
+"#;
+        let Playlist::Master(master) = Playlist::parse(&base(), text).unwrap() else {
+            panic!("expected a master playlist");
+        };
+        assert_eq!(master.renditions.len(), 3);
+        let variant = &master.variants[0];
+        assert_eq!(variant.audio_group.as_deref(), Some("aud"));
+        let selected = master
+            .select_audio_rendition(variant, &[], &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.name.as_deref(), Some("English"));
+        assert_eq!(
+            selected.uri.as_ref().unwrap().as_str(),
+            "https://example.com/media/audio/en.m3u8"
+        );
+        let selected = master
+            .select_audio_rendition(variant, &["*fr*".to_string()], &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.language.as_deref(), Some("fr"));
+        assert!(
+            master
+                .select_audio_rendition(variant, &["*de*".to_string()], &[])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn variants_without_an_audio_group_select_no_rendition() {
+        let text = r#"#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=1000
+video.m3u8
+"#;
+        let Playlist::Master(master) = Playlist::parse(&base(), text).unwrap() else {
+            panic!("expected a master playlist");
+        };
+        assert!(master.renditions.is_empty());
+        assert!(
+            master
+                .select_audio_rendition(&master.variants[0], &[], &[])
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
