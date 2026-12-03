@@ -1,10 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
@@ -630,10 +631,12 @@ impl DownloadEngine {
         }
     }
 
-    /// Runs every task currently in `Pending` state, at most `jobs` at a time
-    /// (`jobs` is clamped to at least one). Higher-priority tasks are selected
-    /// first, then older tasks. All tasks share `cancel`; tasks whose run fails
-    /// are omitted from the returned list.
+    /// Runs tasks in `Pending` state, at most `jobs` at a time (`jobs` is
+    /// clamped to at least one). Higher-priority tasks are selected first,
+    /// then older tasks. Tasks added while an earlier batch is still running
+    /// are picked up as soon as a slot frees up, so a long download does not
+    /// hold back newly queued work. Returns when no pending tasks remain, or
+    /// when `cancel` fires; tasks whose run fails are omitted from the result.
     pub async fn run_pending(&self, jobs: usize, cancel: CancellationToken) -> Result<Vec<Task>> {
         let tasks = self.store.list().await?;
         let pending = tasks
@@ -641,17 +644,47 @@ impl DownloadEngine {
             .filter(|task| task.state == TaskState::Pending)
             .count() as f64;
         self.telemetry.gauge(metrics::QUEUE_DEPTH, pending, &[]);
-        let ids = pending_task_ids(tasks);
         let jobs = jobs.max(1);
-        let results = futures_util::stream::iter(ids.into_iter().map(|id| {
-            let cancel = cancel.clone();
-            async move { self.run_task_with_cancel(id, Some(cancel)).await }
-        }))
-        .buffer_unordered(jobs)
-        .collect::<Vec<_>>()
-        .await;
-
-        Ok(results.into_iter().filter_map(Result::ok).collect())
+        let mut scheduled: HashSet<TaskId> = HashSet::new();
+        let mut running = FuturesUnordered::new();
+        let mut results = Vec::new();
+        let mut accepting = true;
+        loop {
+            // On batch cancellation, stop taking new work but keep draining the
+            // active futures so each task can flush its checkpoint.
+            accepting = accepting && !cancel.is_cancelled();
+            while accepting && running.len() < jobs {
+                let pending = self.store.list().await?;
+                let mut added = false;
+                for id in pending_task_ids(pending) {
+                    if !scheduled.insert(id) {
+                        continue;
+                    }
+                    running.push(self.run_task_with_cancel(id, Some(cancel.clone())));
+                    added = true;
+                    if running.len() >= jobs {
+                        break;
+                    }
+                }
+                if !added {
+                    break;
+                }
+            }
+            if running.is_empty() {
+                break;
+            }
+            // Poll the store periodically so tasks added while a long download
+            // occupies every slot start as soon as a slot frees up.
+            tokio::select! {
+                result = running.next() => {
+                    if let Some(Ok(task)) = result {
+                        results.push(task);
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+            }
+        }
+        Ok(results)
     }
 
     /// A previous process may have left tasks in `Running`. A task is
@@ -1471,6 +1504,69 @@ mod tests {
         );
         let slow = store.load(slow.id).await.unwrap();
         assert_eq!(slow.state, TaskState::Paused);
+    }
+
+    #[tokio::test]
+    async fn run_pending_picks_up_tasks_added_after_the_first_wave() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SidecarStore::new(dir.path()).unwrap());
+        let slow_started = Arc::new(tokio::sync::Notify::new());
+        let fast_started = Arc::new(tokio::sync::Notify::new());
+        let release_fast = Arc::new(tokio::sync::Notify::new());
+        let backend = Arc::new(CancellationIsolationBackend {
+            slow_started: slow_started.clone(),
+            fast_started: fast_started.clone(),
+            release_fast: release_fast.clone(),
+        });
+        let router = Router::new(
+            ParserRegistry::new().with(Arc::new(SingleFileParser)),
+            vec![backend],
+        );
+        let engine = Arc::new(DownloadEngine::new(
+            Arc::new(router),
+            store.clone(),
+            CoreConfig::default(),
+        ));
+        let slow = engine
+            .add(
+                Link::new("https://example.com/slow.bin").unwrap(),
+                dir.path().to_path_buf(),
+                TaskOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        let runner = {
+            let engine = Arc::clone(&engine);
+            let cancel = CancellationToken::new();
+            tokio::spawn(async move { engine.run_pending(2, cancel).await })
+        };
+        slow_started.notified().await;
+
+        let fast = engine
+            .add(
+                Link::new("https://example.com/fast.bin").unwrap(),
+                dir.path().to_path_buf(),
+                TaskOptions::default(),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), fast_started.notified())
+            .await
+            .expect("a task added after the first wave never started");
+
+        engine.pause(slow.id).await.unwrap();
+        release_fast.notify_one();
+        let ran = tokio::time::timeout(Duration::from_secs(10), runner)
+            .await
+            .expect("run_pending did not finish")
+            .unwrap()
+            .unwrap();
+        assert_eq!(ran.len(), 2);
+        assert_eq!(
+            store.load(fast.id).await.unwrap().state,
+            TaskState::Completed
+        );
     }
 
     struct PausingBackend {
