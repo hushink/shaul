@@ -10,8 +10,9 @@ use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use librqbit::file_info::FileInfo;
 use librqbit::limits::LimitsConfig;
 use librqbit::{
-    AddTorrent, AddTorrentOptions, ConnectionOptions, DhtSessionConfig, ListenerOptions, Session,
-    SessionOptions, SessionPersistenceConfig, TorrentStatsState,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, ByteBufOwned, ConnectionOptions,
+    DhtSessionConfig, ListenerOptions, Session, SessionOptions, SessionPersistenceConfig,
+    TorrentStatsState, ValidatedTorrentMetaV1Info,
 };
 use shaul_core::{
     BackendCapabilities, CoreConfig, DownloadBackend, DownloadOutcome, DownloadRequest, Error,
@@ -165,6 +166,34 @@ impl BtBackend {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        // Resolve metadata first without creating any files. librqbit's path
+        // validation only rejects `..` and embedded separators, so a Windows
+        // component such as `C:` would otherwise escape the output folder
+        // when storage initializes.
+        let listed = {
+            let list_options = AddTorrentOptions {
+                list_only: true,
+                output_folder: Some(destination.to_string_lossy().to_string()),
+                initial_peers: (!initial_peers.is_empty()).then_some(initial_peers.clone()),
+                disable_trackers: !self.options.trackers,
+                peer_limit: self.options.peer_limit,
+                ..AddTorrentOptions::default()
+            };
+            let response = session
+                .add_torrent(add, Some(list_options))
+                .await
+                .map_err(|error| {
+                    Error::Backend(format!("failed to resolve torrent metadata: {error:#}"))
+                })?;
+            let AddTorrentResponse::ListOnly(listed) = response else {
+                return Err(Error::Backend(
+                    "torrent metadata listing did not return a file list".to_string(),
+                ));
+            };
+            validate_torrent_paths(&listed.info)?;
+            listed
+        };
+
         // Never replace existing destination files unless the caller asked for
         // it. Resuming relies on librqbit's persisted state; with persistence
         // disabled a restart that finds existing files fails unless --force is
@@ -178,7 +207,10 @@ impl BtBackend {
             ..AddTorrentOptions::default()
         };
         let response = session
-            .add_torrent(add, Some(add_options))
+            .add_torrent(
+                AddTorrent::from_bytes(listed.torrent_bytes),
+                Some(add_options),
+            )
             .await
             .map_err(|error| Error::Backend(format!("failed to add torrent: {error:#}")))?;
         let handle = response
@@ -348,6 +380,75 @@ impl DownloadBackend for BtBackend {
     }
 }
 
+/// Rejects a single torrent path component that a filesystem could interpret
+/// as a path, a device or an alternate data stream.
+///
+/// librqbit already rejects `..` and embedded separators. These checks close
+/// the gaps that are specific to Windows (drive prefixes such as `C:`,
+/// alternate data streams, reserved device names and trailing dots/spaces)
+/// and reject control characters on every platform.
+fn validate_torrent_component(component: &str) -> Result<()> {
+    let rejected = |reason: &str| {
+        Err(Error::Backend(format!(
+            "torrent contains an unsafe file path component {component:?}: {reason}"
+        )))
+    };
+    if component.is_empty() {
+        return rejected("empty component");
+    }
+    if component == "." || component == ".." {
+        return rejected("relative path component");
+    }
+    if let Some(character) = component.chars().find(|character| {
+        character.is_control()
+            || matches!(
+                character,
+                '/' | '\\' | ':' | '<' | '>' | '|' | '?' | '*' | '"'
+            )
+    }) {
+        return rejected(&format!("forbidden character {character:?}"));
+    }
+    if component.ends_with('.') || component.ends_with(' ') {
+        return rejected("trailing dot or space");
+    }
+    let stem = component
+        .split('.')
+        .next()
+        .unwrap_or(component)
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    if is_windows_reserved_name(&stem) {
+        return rejected("reserved Windows device name");
+    }
+    Ok(())
+}
+
+fn is_windows_reserved_name(stem: &str) -> bool {
+    matches!(stem, "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit()
+            && stem.as_bytes()[3] != b'0')
+}
+
+fn validate_torrent_paths(
+    info: &ValidatedTorrentMetaV1Info<ByteBufOwned>,
+) -> Result<()> {
+    for file in info.iter_file_details() {
+        let mut components = 0_usize;
+        for component in file.filename.iter_components() {
+            components += 1;
+            validate_torrent_component(component.as_ref())?;
+        }
+        if components == 0 {
+            return Err(Error::Backend(
+                "torrent contains a file with an empty path".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn build_globset(patterns: &[String]) -> Result<Option<GlobSet>> {
     if patterns.is_empty() {
         return Ok(None);
@@ -404,6 +505,157 @@ fn absolute_path(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use async_trait::async_trait;
+    use librqbit::{
+        ByteBufOwned, TorrentMetaV1File, TorrentMetaV1Info, ValidatedTorrentMetaV1Info,
+    };
+    use shaul_core::{
+        CancellationToken, DownloadRequest, EventSink, Resource, ResumeCheckpoint, TaskOptions,
+        TaskResume,
+    };
+    use std::collections::BTreeMap;
+
+    struct NoopCheckpoint;
+
+    #[async_trait]
+    impl ResumeCheckpoint for NoopCheckpoint {
+        async fn save(&self, _resume: &TaskResume) -> shaul_core::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn torrent_info(components: &[&str]) -> ValidatedTorrentMetaV1Info<ByteBufOwned> {
+        TorrentMetaV1Info {
+            name: Some(ByteBufOwned::from(b"test".as_slice())),
+            pieces: ByteBufOwned::from(vec![0_u8; 20]),
+            piece_length: 16_384,
+            length: None,
+            attr: None,
+            sha1: None,
+            symlink_path: None,
+            md5sum: None,
+            files: Some(vec![TorrentMetaV1File {
+                length: 1,
+                path: components
+                    .iter()
+                    .map(|component| ByteBufOwned::from(component.as_bytes()))
+                    .collect(),
+                attr: None,
+                sha1: None,
+                symlink_path: None,
+            }]),
+            private: false,
+        }
+        .validate()
+        .unwrap()
+    }
+
+    fn malicious_torrent_bytes() -> Vec<u8> {
+        let mut info = Vec::new();
+        info.extend_from_slice(b"d5:filesl");
+        info.extend_from_slice(b"d6:lengthi1e");
+        info.extend_from_slice(b"4:pathl8:bad<namee");
+        info.extend_from_slice(b"e");
+        info.extend_from_slice(b"e");
+        info.extend_from_slice(b"4:name4:test");
+        info.extend_from_slice(b"12:piece lengthi16384e");
+        info.extend_from_slice(b"6:pieces20:");
+        info.extend_from_slice(&[0_u8; 20]);
+        info.extend_from_slice(b"e");
+        let mut torrent = Vec::new();
+        torrent.extend_from_slice(b"d4:info");
+        torrent.extend_from_slice(&info);
+        torrent.extend_from_slice(b"e");
+        torrent
+    }
+
+    #[test]
+    fn rejects_components_that_windows_could_interpret_as_paths_or_devices() {
+        for component in [
+            "", ".", "..", "C:", "C:evil", "evil:stream", "bad<name", "bad>name", "bad|name",
+            "bad?name", "bad*name", "bad\"name", "bad/name", "bad\\name", "line\nbreak", "CON",
+            "con.txt", "NUL", "Com1.log", "LPT9", "name.", "name ", "CONIN$", "CONOUT$",
+        ] {
+            assert!(
+                validate_torrent_component(component).is_err(),
+                "component {component:?} should be rejected"
+            );
+        }
+        for component in ["file.bin", "Season 1", "日本語.mkv", ".hidden", "a-b_c"] {
+            assert!(
+                validate_torrent_component(component).is_ok(),
+                "component {component:?} should be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_torrent_metadata_with_an_unsafe_file_path() {
+        assert!(validate_torrent_paths(&torrent_info(&["Season 1", "episode.mkv"])).is_ok());
+        let error = validate_torrent_paths(&torrent_info(&["bad<name"])).unwrap_err();
+        assert!(
+            error.to_string().contains("unsafe"),
+            "unexpected error: {error}"
+        );
+        let error = validate_torrent_paths(&torrent_info(&["C:", "evil.bin"])).unwrap_err();
+        assert!(
+            error.to_string().contains("unsafe"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_to_add_a_torrent_with_an_unsafe_file_path() {
+        let base = tempfile::tempdir().unwrap();
+        let mut core = CoreConfig::default();
+        core.download.dir = base.path().join("downloads");
+        core.state_dir = Some(base.path().join("state"));
+        let bt = BtConfig::builder()
+            .dht(false)
+            .trackers(false)
+            .listen(false)
+            .persistence(false)
+            .build();
+        let backend = BtBackend::new(&core, &bt).unwrap();
+        let torrent_path = base.path().join("evil.torrent");
+        std::fs::write(&torrent_path, malicious_torrent_bytes()).unwrap();
+
+        let destination = base.path().join("downloads");
+        let options = core
+            .resolve(&destination, &TaskOptions::default())
+            .unwrap();
+        let resource = Resource {
+            kind: ResourceKind::Custom {
+                protocol: BT_PROTOCOL.to_string(),
+            },
+            name: "evil".to_string(),
+            files: Vec::new(),
+            request: Default::default(),
+            checksum: None,
+            revision: None,
+            metadata: BTreeMap::from([(
+                META_TORRENT_PATH.to_string(),
+                torrent_path.to_string_lossy().to_string(),
+            )]),
+        };
+        let error = backend
+            .download(DownloadRequest {
+                task_id: shaul_core::TaskId::new_v4(),
+                resource,
+                destination,
+                options,
+                resume: None,
+                cancel: CancellationToken::new(),
+                events: EventSink::default(),
+                checkpoint: Arc::new(NoopCheckpoint),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("unsafe"),
+            "unexpected error: {error}"
+        );
+    }
 
     #[test]
     fn maps_limit_values_and_validates_the_proxy_scheme() {
