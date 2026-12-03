@@ -28,6 +28,12 @@ pub struct Ed2kConfig {
     /// Optional client name advertised to servers and peers; defaults to
     /// `shaul/<version>`.
     pub client_name: Option<String>,
+    /// Whether to reach LowID peers through server callbacks.
+    pub callback: bool,
+    /// TCP port for callback connections; zero picks an ephemeral port.
+    pub listen_port: u16,
+    /// Seconds to wait for a called-back peer to connect.
+    pub callback_timeout_secs: u64,
 }
 
 impl Default for Ed2kConfig {
@@ -41,6 +47,9 @@ impl Default for Ed2kConfig {
             io_timeout_secs: 60,
             verify_aich: true,
             client_name: None,
+            callback: true,
+            listen_port: 0,
+            callback_timeout_secs: 30,
         }
     }
 }
@@ -114,6 +123,24 @@ impl Ed2kConfigBuilder {
         self
     }
 
+    /// Enables or disables LowID server callbacks.
+    pub fn callback(mut self, callback: bool) -> Self {
+        self.config.callback = callback;
+        self
+    }
+
+    /// Sets the callback listener port; zero picks an ephemeral port.
+    pub fn listen_port(mut self, listen_port: u16) -> Self {
+        self.config.listen_port = listen_port;
+        self
+    }
+
+    /// Sets how long to wait for a called-back peer to connect, in seconds.
+    pub fn callback_timeout_secs(mut self, seconds: u64) -> Self {
+        self.config.callback_timeout_secs = seconds;
+        self
+    }
+
     /// Returns the configured value.
     pub fn build(self) -> Ed2kConfig {
         self.config
@@ -135,6 +162,23 @@ mod tests {
         assert_eq!(config.io_timeout_secs, 60);
         assert!(config.verify_aich);
         assert_eq!(config.client_name, None);
+    }
+
+    #[test]
+    fn callback_settings_default_and_build() {
+        let config = Ed2kConfig::default();
+        assert!(config.callback);
+        assert_eq!(config.listen_port, 0);
+        assert_eq!(config.callback_timeout_secs, 30);
+
+        let config = Ed2kConfig::builder()
+            .callback(false)
+            .listen_port(4662)
+            .callback_timeout_secs(5)
+            .build();
+        assert!(!config.callback);
+        assert_eq!(config.listen_port, 4662);
+        assert_eq!(config.callback_timeout_secs, 5);
     }
 
     #[test]

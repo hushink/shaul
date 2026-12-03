@@ -21,17 +21,22 @@ use shaul_http::segment::{
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Semaphore;
 
+use crate::callback::CallbackListener;
 use crate::config::Ed2kConfig;
 use crate::hash::{BLOCK_SIZE, Ed2kHash, PART_SIZE, hash_file, md4_bytes, part_count};
 use crate::link::PROTOCOL;
 use crate::metadata::{Ed2kMetadata, parse_metadata};
 use crate::peer::{PeerSession, PeerSessionConfig, SourceSink};
-use crate::protocol::{AichAnswerParse, FileIdentifier};
-use crate::server::{ServerSession, ServerSessionConfig, random_user_hash};
+use crate::protocol::{AichAnswerParse, FileIdentifier, LOW_ID_LIMIT};
+use crate::server::{CallbackOutcome, ServerSession, ServerSessionConfig, random_user_hash};
 use crate::server_met::read_server_met;
 
 /// Maximum time spent waiting in a peer's upload queue.
 const QUEUE_TIMEOUT_SECS: u64 = 300;
+
+/// How long to wait for an immediate `OP_CALLBACKFAIL` before assuming the
+/// server forwarded the request.
+const CALLBACK_FAIL_WAIT_SECS: u64 = 1;
 
 /// Time allowed for a peer to answer an AICH hash-set request before falling
 /// back to the legacy MD4 hash set.
@@ -40,6 +45,19 @@ const AICH_HASHSET_TIMEOUT_SECS: u64 = 5;
 /// Upper bound on ED2K sources tracked for one download, including sources
 /// discovered through source exchange.
 const MAX_ED2K_SOURCES: usize = 512;
+
+/// A LowID source that can only be reached through a server callback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct LowIdSource {
+    client_id: u32,
+    server: SocketAddrV4,
+}
+
+impl LowIdSource {
+    fn label(&self) -> String {
+        format!("low ID {:08X} via {}", self.client_id, self.server)
+    }
+}
 
 /// Download-only ED2K backend.
 pub struct Ed2kBackend {
@@ -70,22 +88,22 @@ impl Ed2kBackend {
             .unwrap_or_else(|| format!("shaul/{}", env!("CARGO_PKG_VERSION")))
     }
 
-    fn server_config(&self) -> ServerSessionConfig {
+    fn server_config(&self, tcp_port: u16) -> ServerSessionConfig {
         ServerSessionConfig {
             user_hash: self.user_hash,
             client_id: 0,
-            tcp_port: 0,
+            tcp_port,
             client_name: self.client_name(),
             connect_timeout: Duration::from_secs(self.config.connect_timeout_secs.max(1)),
             io_timeout: Duration::from_secs(self.config.io_timeout_secs.max(1)),
         }
     }
 
-    fn peer_config(&self) -> PeerSessionConfig {
+    fn peer_config(&self, client_id: u32, tcp_port: u16) -> PeerSessionConfig {
         PeerSessionConfig {
             user_hash: self.user_hash,
-            client_id: 0,
-            tcp_port: 0,
+            client_id,
+            tcp_port,
             client_name: self.client_name(),
             connect_timeout: Duration::from_secs(self.config.connect_timeout_secs.max(1)),
             io_timeout: Duration::from_secs(self.config.io_timeout_secs.max(1)),
@@ -133,9 +151,11 @@ impl Ed2kBackend {
         metadata: &Ed2kMetadata,
         options: &ResolvedOptions,
         cancel: &CancellationToken,
-    ) -> Result<Vec<SocketAddrV4>> {
+    ) -> Result<(Vec<SocketAddrV4>, Vec<LowIdSource>)> {
         let mut sources = Vec::new();
+        let mut low_sources = Vec::new();
         let mut seen = HashSet::new();
+        let mut seen_low = HashSet::new();
         for source in &metadata.sources {
             if seen.insert(*source) {
                 sources.push(*source);
@@ -153,28 +173,41 @@ impl Ed2kBackend {
                 return Err(Error::Cancelled);
             }
             match self.query_server(server, metadata, options).await {
-                Ok(found) => {
+                Ok((found, low)) => {
                     for source in found {
                         if seen.insert(source) {
                             sources.push(source);
                         }
                     }
+                    for source in low {
+                        if seen_low.insert(source) {
+                            low_sources.push(source);
+                        }
+                    }
                 }
                 Err(error) => tracing::warn!(%server, %error, "ED2K server query failed"),
             }
-            if sources.len() >= source_target {
+            if sources.len() + low_sources.len() >= source_target {
                 break;
             }
         }
 
-        if sources.is_empty() {
+        let had_low_ids = !low_sources.is_empty();
+        if !self.config.callback {
+            low_sources.clear();
+        }
+        if sources.is_empty() && low_sources.is_empty() {
             return Err(if had_servers {
-                Error::Backend("no ED2K sources found".to_string())
+                if had_low_ids {
+                    Error::Backend("ED2K sources are LowID and callbacks are disabled".to_string())
+                } else {
+                    Error::Backend("no ED2K sources found".to_string())
+                }
             } else {
                 Error::Config("no ED2K servers configured".to_string())
             });
         }
-        Ok(sources)
+        Ok((sources, low_sources))
     }
 
     async fn query_server(
@@ -182,10 +215,10 @@ impl Ed2kBackend {
         server: SocketAddrV4,
         metadata: &Ed2kMetadata,
         options: &ResolvedOptions,
-    ) -> Result<Vec<SocketAddrV4>> {
+    ) -> Result<(Vec<SocketAddrV4>, Vec<LowIdSource>)> {
         let mut session = ServerSession::connect_with_proxy(
             server,
-            self.server_config(),
+            self.server_config(0),
             options.proxy.as_ref(),
             &options.no_proxy,
         )
@@ -199,11 +232,21 @@ impl Ed2kBackend {
             .query_sources(*metadata.hash.as_bytes(), metadata.size)
             .await
             .map_err(|error| backend_error(format!("server {server}: {error}")))?;
-        Ok(entries
-            .iter()
-            .filter_map(|entry| entry.socket_addr())
-            .filter(|address| address.port() != 0)
-            .collect())
+        let mut direct = Vec::new();
+        let mut low = Vec::new();
+        for entry in entries {
+            if let Some(address) = entry.socket_addr() {
+                if address.port() != 0 {
+                    direct.push(address);
+                }
+            } else {
+                low.push(LowIdSource {
+                    client_id: entry.client_id,
+                    server,
+                });
+            }
+        }
+        Ok((direct, low))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -228,7 +271,7 @@ impl Ed2kBackend {
             .map_err(|_| backend_error("ED2K peer limiter is closed".to_string()))?;
         let mut session = PeerSession::connect_with_proxy(
             source,
-            self.peer_config(),
+            self.peer_config(0, 0),
             request.options.proxy.as_ref(),
             &request.options.no_proxy,
         )
@@ -243,7 +286,35 @@ impl Ed2kBackend {
             .wait_for_upload_slot(*metadata.hash.as_bytes())
             .await
             .map_err(|error| backend_error(format!("peer {source}: {error}")))?;
+        self.download_from_session(
+            &mut session,
+            &source.to_string(),
+            metadata,
+            request,
+            temp_file,
+            relative,
+            reuse_existing,
+            part_indices,
+            shared_progress,
+            limiter,
+        )
+        .await
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn download_from_session(
+        &self,
+        session: &mut PeerSession,
+        source: &str,
+        metadata: &Ed2kMetadata,
+        request: &DownloadRequest,
+        temp_file: &Path,
+        relative: &str,
+        reuse_existing: bool,
+        part_indices: Option<&[usize]>,
+        shared_progress: Option<&AtomicU64>,
+        limiter: Option<&Arc<RateLimiter>>,
+    ) -> Result<()> {
         let expected_aich_parts = if metadata.size <= PART_SIZE {
             0
         } else {
@@ -403,7 +474,7 @@ impl Ed2kBackend {
                 let repaired = match (aich_expected, is_left) {
                     (Some(expected_aich), Some(is_left)) if part_length as u64 > BLOCK_SIZE => {
                         self.repair_part(
-                            &mut session,
+                            session,
                             source,
                             metadata,
                             &mut file,
@@ -429,11 +500,95 @@ impl Ed2kBackend {
         Ok(())
     }
 
+    /// Asks the LowID peer's server to call it back, then downloads from the
+    /// inbound connection.
+    #[allow(clippy::too_many_arguments)]
+    async fn download_from_callback(
+        &self,
+        low: LowIdSource,
+        metadata: &Ed2kMetadata,
+        request: &DownloadRequest,
+        temp_file: &Path,
+        relative: &str,
+        reuse_existing: bool,
+        limiter: Option<&Arc<RateLimiter>>,
+        source_sink: &SourceSink,
+    ) -> Result<()> {
+        let _permit = self
+            .peer_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| backend_error("ED2K peer limiter is closed".to_string()))?;
+        let label = low.label();
+        let listener = CallbackListener::bind(self.config.listen_port)
+            .await
+            .map_err(|error| backend_error(format!("{label}: {error}")))?;
+        let listen_port = listener.port();
+        let mut server = ServerSession::connect_with_proxy(
+            low.server,
+            self.server_config(listen_port),
+            request.options.proxy.as_ref(),
+            &request.options.no_proxy,
+        )
+        .await
+        .map_err(|error| backend_error(format!("{label}: {error}")))?;
+        let login = server
+            .login()
+            .await
+            .map_err(|error| backend_error(format!("{label}: {error}")))?;
+        if login.client_id < LOW_ID_LIMIT {
+            return Err(backend_error(format!(
+                "{label}: server assigned LowID {:08X}, so it cannot reach our callback port",
+                login.client_id
+            )));
+        }
+        match server
+            .request_callback(low.client_id, Duration::from_secs(CALLBACK_FAIL_WAIT_SECS))
+            .await
+            .map_err(|error| backend_error(format!("{label}: {error}")))?
+        {
+            CallbackOutcome::Failed => {
+                return Err(backend_error(format!("{label}: server callback failed")));
+            }
+            CallbackOutcome::Forwarded => {}
+        }
+        drop(server);
+
+        let wait = Duration::from_secs(self.config.callback_timeout_secs.max(1));
+        let mut session = listener
+            .accept_matching(
+                low.client_id,
+                wait,
+                self.peer_config(login.client_id, listen_port),
+            )
+            .await
+            .map_err(|error| backend_error(format!("{label}: {error}")))?;
+        session.enable_source_exchange(*metadata.hash.as_bytes(), source_sink.clone());
+        session
+            .wait_for_upload_slot(*metadata.hash.as_bytes())
+            .await
+            .map_err(|error| backend_error(format!("{label}: {error}")))?;
+        self.download_from_session(
+            &mut session,
+            &label,
+            metadata,
+            request,
+            temp_file,
+            relative,
+            reuse_existing,
+            None,
+            None,
+            limiter,
+        )
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn repair_part(
         &self,
         session: &mut PeerSession,
-        source: SocketAddrV4,
+        source: &str,
         metadata: &Ed2kMetadata,
         file: &mut tokio::fs::File,
         part_start: u64,
@@ -597,11 +752,13 @@ impl DownloadBackend for Ed2kBackend {
             )]));
         }
 
-        let mut sources: VecDeque<SocketAddrV4> = self
+        let (direct_sources, low_sources) = self
             .collect_sources(&metadata, &request.options, &request.cancel)
-            .await?
-            .into();
+            .await?;
+        let mut sources: VecDeque<SocketAddrV4> = direct_sources.into();
         let mut known: HashSet<SocketAddrV4> = sources.iter().copied().collect();
+        let mut low_sources: VecDeque<LowIdSource> = low_sources.into();
+        let mut known_low: HashSet<LowIdSource> = low_sources.iter().copied().collect();
         let source_sink = SourceSink::default();
         let part_total = part_count(metadata.size) as usize;
         let limiter = request
@@ -676,6 +833,8 @@ impl DownloadBackend for Ed2kBackend {
             metadata.hash.as_bytes(),
             &mut sources,
             &mut known,
+            &mut low_sources,
+            &mut known_low,
         );
 
         let mut last_error = None;
@@ -733,6 +892,65 @@ impl DownloadBackend for Ed2kBackend {
                 metadata.hash.as_bytes(),
                 &mut sources,
                 &mut known,
+                &mut low_sources,
+                &mut known_low,
+            );
+        }
+
+        while let Some(low) = low_sources.pop_front() {
+            if request.cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let label = low.label();
+            let attempt = self
+                .download_from_callback(
+                    low,
+                    &metadata,
+                    &request,
+                    &temp_file,
+                    &relative,
+                    true,
+                    limiter.as_ref(),
+                    &source_sink,
+                )
+                .await;
+            match attempt {
+                Ok(()) => match verify_file_hash(&temp_file, &metadata).await {
+                    Ok(()) => match self.verify_aich_hash(&temp_file, &metadata).await {
+                        Ok(()) => {
+                            tokio::fs::rename(&temp_file, &final_path).await?;
+                            let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+                            return Ok(DownloadOutcome::Completed(vec![FileOutcome::new(
+                                final_path,
+                                relative,
+                                metadata.size,
+                                None,
+                                true,
+                            )]));
+                        }
+                        Err(error) => {
+                            tracing::warn!(%label, %error, "ED2K callback AICH verification failed");
+                            last_error = Some(error);
+                        }
+                    },
+                    Err(error) => {
+                        tracing::warn!(%label, %error, "ED2K callback file verification failed");
+                        last_error = Some(error);
+                    }
+                },
+                Err(error) if error.is_cancelled() => return Err(error),
+                Err(error) => {
+                    tracing::warn!(%label, %error, "ED2K callback attempt failed");
+                    last_error = Some(error);
+                }
+            }
+            enqueue_discovered_sources(
+                &source_sink,
+                metadata.hash.as_bytes(),
+                &mut sources,
+                &mut known,
+                &mut low_sources,
+                &mut known_low,
             );
         }
         Err(last_error.unwrap_or_else(|| backend_error("no ED2K source succeeded".to_string())))
@@ -744,21 +962,41 @@ fn enqueue_discovered_sources(
     file_hash: &[u8; 16],
     sources: &mut VecDeque<SocketAddrV4>,
     known: &mut HashSet<SocketAddrV4>,
+    low_sources: &mut VecDeque<LowIdSource>,
+    known_low: &mut HashSet<LowIdSource>,
 ) {
     for answer in sink.take() {
         if answer.hash != *file_hash {
             continue;
         }
         for entry in answer.sources {
-            let Some(address) = entry.socket_addr() else {
-                continue;
-            };
-            if address.port() == 0 || known.len() >= MAX_ED2K_SOURCES {
+            if let Some(address) = entry.socket_addr() {
+                if address.port() == 0 || known.len() >= MAX_ED2K_SOURCES {
+                    continue;
+                }
+                if known.insert(address) {
+                    tracing::debug!(
+                        %address,
+                        "discovered an ED2K source through source exchange"
+                    );
+                    sources.push_back(address);
+                }
                 continue;
             }
-            if known.insert(address) {
-                tracing::debug!(%address, "discovered an ED2K source through source exchange");
-                sources.push_back(address);
+            let Some(server) = entry.server_socket_addr() else {
+                continue;
+            };
+            let low = LowIdSource {
+                client_id: entry.client_id,
+                server,
+            };
+            if known_low.insert(low) {
+                tracing::debug!(
+                    client_id = %low.client_id,
+                    %server,
+                    "discovered a LowID ED2K source through source exchange"
+                );
+                low_sources.push_back(low);
             }
         }
     }
@@ -865,14 +1103,16 @@ mod tests {
         TaskResume,
     };
     use tempfile::tempdir;
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream};
     use uuid::Uuid;
 
     use super::*;
     use crate::aich;
     use crate::hash::{BLOCK_SIZE, PART_SIZE, hash_bytes, md4_bytes, part_count};
     use crate::parser::{META_AICH, META_HASH, META_NAME, META_PART_HASHES, META_SIZE};
-    use crate::protocol::{EmuleInfo, HelloAnswer, build_emule_info, build_hello_answer};
+    use crate::protocol::{
+        EmuleInfo, Hello, HelloAnswer, build_emule_info, build_hello, build_hello_answer,
+    };
     use crate::wire::{self, PROTOCOL_EDONKEY, PROTOCOL_EMULE, Packet, opcode};
 
     struct NoopCheckpoint;
@@ -882,6 +1122,26 @@ mod tests {
         async fn save(&self, _resume: &TaskResume) -> shaul_core::Result<()> {
             Ok(())
         }
+    }
+
+    fn id_change(client_id: u32) -> Packet {
+        Packet::new(
+            PROTOCOL_EDONKEY,
+            opcode::ID_CHANGE,
+            client_id.to_le_bytes().to_vec(),
+        )
+    }
+
+    fn emule_answer() -> Packet {
+        build_emule_info(
+            &EmuleInfo {
+                client_version: 1,
+                protocol_version: 1,
+                tags: Vec::new(),
+            },
+            true,
+        )
+        .unwrap()
     }
 
     fn config_for(server: SocketAddrV4) -> (CoreConfig, Ed2kConfig) {
@@ -1686,6 +1946,174 @@ mod tests {
         second_handle.await.unwrap();
         missing_handle.await.unwrap();
         good_handle.await.unwrap();
+    }
+
+    async fn spawn_callback_server(
+        data: Arc<Vec<u8>>,
+        hash: [u8; 16],
+    ) -> (SocketAddrV4, tokio::task::JoinHandle<()>) {
+        const LOW_ID: u32 = 0x0012_3456;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = match listener.local_addr().unwrap() {
+            SocketAddr::V4(address) => address,
+            other => panic!("expected IPv4 listener, got {other}"),
+        };
+        let handle = tokio::spawn(async move {
+            // First connection: the source query, which advertises no port.
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let login = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(login.opcode, opcode::LOGIN_REQUEST);
+            assert_eq!(
+                u16::from_le_bytes(login.payload[20..22].try_into().unwrap()),
+                0
+            );
+            wire::write_packet(&mut stream, &id_change(0x0102_0304))
+                .await
+                .unwrap();
+            let query = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(query.opcode, opcode::GET_SOURCES);
+            let mut payload = Vec::from(hash);
+            payload.push(1);
+            payload.extend_from_slice(&LOW_ID.to_le_bytes());
+            payload.extend_from_slice(&0_u16.to_le_bytes());
+            wire::write_packet(
+                &mut stream,
+                &Packet::new(PROTOCOL_EDONKEY, opcode::FOUND_SOURCES, payload),
+            )
+            .await
+            .unwrap();
+            drop(stream);
+
+            // Second connection: the callback login advertises the listener.
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let login = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(login.opcode, opcode::LOGIN_REQUEST);
+            let callback_port = u16::from_le_bytes(login.payload[20..22].try_into().unwrap());
+            assert_ne!(callback_port, 0);
+            wire::write_packet(&mut stream, &id_change(0x0102_0304))
+                .await
+                .unwrap();
+            let callback = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(callback.opcode, opcode::CALLBACK_REQUEST);
+            assert_eq!(callback.payload, LOW_ID.to_le_bytes().to_vec());
+
+            // The server forwards the request; the LowID peer dials back.
+            let mut peer = TcpStream::connect(("127.0.0.1", callback_port))
+                .await
+                .unwrap();
+            serve_callback_peer(&mut peer, data, hash, LOW_ID).await;
+        });
+        (address, handle)
+    }
+
+    async fn serve_callback_peer(
+        stream: &mut tokio::net::TcpStream,
+        data: Arc<Vec<u8>>,
+        hash: [u8; 16],
+        client_id: u32,
+    ) {
+        let hello = Hello {
+            user_hash: [6; 16],
+            client_id,
+            tcp_port: 4662,
+            tags: Vec::new(),
+            server_ip: Ipv4Addr::LOCALHOST,
+            server_port: 4661,
+        };
+        wire::write_packet(stream, &build_hello(&hello).unwrap())
+            .await
+            .unwrap();
+        let info = wire::read_packet(stream).await.unwrap();
+        assert_eq!(info.protocol, PROTOCOL_EMULE);
+        assert_eq!(info.opcode, opcode::EMULE_INFO);
+        let answer = wire::read_packet(stream).await.unwrap();
+        assert_eq!(answer.opcode, opcode::HELLO_ANSWER);
+        wire::write_packet(stream, &emule_answer()).await.unwrap();
+
+        let start = wire::read_packet(stream).await.unwrap();
+        assert_eq!(start.opcode, opcode::START_UPLOAD_REQ);
+        wire::write_packet(
+            stream,
+            &Packet::new(PROTOCOL_EDONKEY, opcode::ACCEPT_UPLOAD_REQ, Vec::new()),
+        )
+        .await
+        .unwrap();
+
+        let hashset = wire::read_packet(stream).await.unwrap();
+        assert_eq!(hashset.opcode, opcode::HASHSET_REQUEST);
+        let part_hashes: Vec<[u8; 16]> = (0..part_count(data.len() as u64))
+            .map(|index| {
+                let start = index as usize * PART_SIZE as usize;
+                let end = (start + PART_SIZE as usize).min(data.len());
+                *md4_bytes(&data[start..end]).as_bytes()
+            })
+            .collect();
+        let mut answer = Vec::from(hash);
+        answer.extend_from_slice(&(part_hashes.len() as u16).to_le_bytes());
+        for part in &part_hashes {
+            answer.extend_from_slice(part);
+        }
+        wire::write_packet(
+            stream,
+            &Packet::new(PROTOCOL_EDONKEY, opcode::HASHSET_ANSWER, answer),
+        )
+        .await
+        .unwrap();
+
+        while let Ok(request) = wire::read_packet(stream).await {
+            if request.protocol == PROTOCOL_EDONKEY && request.opcode == opcode::REQUEST_PARTS {
+                let start =
+                    u32::from_le_bytes(request.payload[16..20].try_into().unwrap()) as usize;
+                let end = u32::from_le_bytes(request.payload[28..32].try_into().unwrap()) as usize;
+                let mut payload = Vec::from(hash);
+                payload.extend_from_slice(&(start as u32).to_le_bytes());
+                payload.extend_from_slice(&(end as u32).to_le_bytes());
+                payload.extend_from_slice(&data[start..end]);
+                wire::write_packet(
+                    stream,
+                    &Packet::new(PROTOCOL_EDONKEY, opcode::SENDING_PART, payload),
+                )
+                .await
+                .unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn downloads_a_low_id_source_through_a_server_callback() {
+        let data: Vec<u8> = (0..200_000).map(|index| (index % 251) as u8).collect();
+        let data = Arc::new(data);
+        let hash = *hash_bytes(data.as_slice()).as_bytes();
+        let (server, server_handle) = spawn_callback_server(Arc::clone(&data), hash).await;
+
+        let core = CoreConfig::default();
+        let ed2k = Ed2kConfig::builder()
+            .servers([server.to_string()])
+            .connect_timeout_secs(2)
+            .io_timeout_secs(2)
+            .callback_timeout_secs(5)
+            .build();
+        let backend = Ed2kBackend::new(&ed2k);
+        let dir = tempdir().unwrap();
+        let outcome = backend
+            .download(download_request(
+                &core,
+                dir.path(),
+                resource(data.as_slice()),
+                CancellationToken::new(),
+            ))
+            .await
+            .unwrap();
+
+        let DownloadOutcome::Completed(files) = outcome else {
+            panic!("expected a completed download");
+        };
+        assert_eq!(files.len(), 1);
+        assert!(files[0].checksum_verified);
+        let written = std::fs::read(dir.path().join("sample.bin")).unwrap();
+        assert_eq!(written.as_slice(), data.as_slice());
+
+        server_handle.await.unwrap();
     }
 
     #[tokio::test]

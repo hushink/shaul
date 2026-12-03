@@ -1,7 +1,9 @@
 //! ED2K (eDonkey2000) link parsing and download-only backend for shaul.
 //!
 //! The backend is intentionally download-only: it never shares, seeds or
-//! serves file data, and refuses upload requests from peers.
+//! serves file data, and refuses upload requests from peers. LowID peers are
+//! reached through server callbacks when the configured listener port is
+//! reachable from the internet.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -10,6 +12,8 @@
 pub mod aich;
 /// ED2K download backend for shaul.
 pub mod backend;
+/// Listener for LowID server callbacks.
+pub mod callback;
 /// ED2K backend configuration.
 pub mod config;
 /// ED2K hashing and AICH Base32 helpers.

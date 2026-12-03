@@ -244,6 +244,12 @@ pub mod opcode {
     pub const OFFER_FILES: u8 = 0x15;
     /// Client to server: query sources for one file.
     pub const GET_SOURCES: u8 = 0x19;
+    /// Client to server: ask the server to make a LowID peer connect back.
+    pub const CALLBACK_REQUEST: u8 = 0x1C;
+    /// Server to client: the requester a callback should connect to.
+    pub const CALLBACK_REQUESTED: u8 = 0x35;
+    /// Server to client: a requested callback could not be delivered.
+    pub const CALLBACK_FAILED: u8 = 0x36;
     /// Server to client: server status counters.
     pub const SERVER_STATUS: u8 = 0x34;
     /// Server to client: text message.

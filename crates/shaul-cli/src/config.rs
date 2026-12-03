@@ -293,6 +293,15 @@ pub fn apply_env(config: &mut Config) -> Result<()> {
     if let Some(value) = env("SHAUL_ED2K_CLIENT_NAME") {
         config.ed2k.client_name = non_empty_string(value);
     }
+    if let Some(value) = env_parse::<bool>("SHAUL_ED2K_CALLBACK")? {
+        config.ed2k.callback = value;
+    }
+    if let Some(value) = env_parse::<u16>("SHAUL_ED2K_LISTEN_PORT")? {
+        config.ed2k.listen_port = value;
+    }
+    if let Some(value) = env_parse::<u64>("SHAUL_ED2K_CALLBACK_TIMEOUT_SECS")? {
+        config.ed2k.callback_timeout_secs = value;
+    }
     Ok(())
 }
 
@@ -385,6 +394,9 @@ pub fn get_value(config: &Config, key: &str) -> Result<String> {
         "ed2k.io_timeout_secs" => config.ed2k.io_timeout_secs.to_string(),
         "ed2k.verify_aich" => config.ed2k.verify_aich.to_string(),
         "ed2k.client_name" => config.ed2k.client_name.clone().unwrap_or_default(),
+        "ed2k.callback" => config.ed2k.callback.to_string(),
+        "ed2k.listen_port" => config.ed2k.listen_port.to_string(),
+        "ed2k.callback_timeout_secs" => config.ed2k.callback_timeout_secs.to_string(),
         "state_dir" => config
             .state_dir
             .as_ref()
@@ -555,6 +567,9 @@ pub fn set_value(config: &mut Config, key: &str, value: &str) -> Result<()> {
         "ed2k.client_name" => {
             config.ed2k.client_name = non_empty_string(value.to_string());
         }
+        "ed2k.callback" => config.ed2k.callback = parse_value(value)?,
+        "ed2k.listen_port" => config.ed2k.listen_port = parse_value(value)?,
+        "ed2k.callback_timeout_secs" => config.ed2k.callback_timeout_secs = parse_value(value)?,
         "state_dir" => {
             config.state_dir = if value.trim().is_empty() {
                 None
@@ -749,6 +764,12 @@ struct PartialEd2k {
     verify_aich: Option<bool>,
     #[serde(default)]
     client_name: Option<String>,
+    #[serde(default)]
+    callback: Option<bool>,
+    #[serde(default)]
+    listen_port: Option<u16>,
+    #[serde(default)]
+    callback_timeout_secs: Option<u64>,
 }
 
 impl PartialConfig {
@@ -910,6 +931,15 @@ impl PartialConfig {
             }
             if let Some(value) = ed2k.client_name {
                 config.ed2k.client_name = non_empty_string(value);
+            }
+            if let Some(value) = ed2k.callback {
+                config.ed2k.callback = value;
+            }
+            if let Some(value) = ed2k.listen_port {
+                config.ed2k.listen_port = value;
+            }
+            if let Some(value) = ed2k.callback_timeout_secs {
+                config.ed2k.callback_timeout_secs = value;
             }
         }
         if let Some(value) = self.state_dir {
@@ -1136,6 +1166,20 @@ verify_aich = false
         set_value(&mut config, "ed2k.client_name", "").unwrap();
         assert_eq!(config.ed2k.client_name, None);
         assert_eq!(get_value(&config, "ed2k.client_name").unwrap(), "");
+    }
+
+    #[test]
+    fn gets_and_sets_ed2k_callback_values() {
+        let mut config = Config::default();
+        set_value(&mut config, "ed2k.callback", "false").unwrap();
+        assert_eq!(get_value(&config, "ed2k.callback").unwrap(), "false");
+        set_value(&mut config, "ed2k.listen_port", "4662").unwrap();
+        assert_eq!(get_value(&config, "ed2k.listen_port").unwrap(), "4662");
+        set_value(&mut config, "ed2k.callback_timeout_secs", "90").unwrap();
+        assert_eq!(
+            get_value(&config, "ed2k.callback_timeout_secs").unwrap(),
+            "90"
+        );
     }
 
     #[test]

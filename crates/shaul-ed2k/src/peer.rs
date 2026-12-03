@@ -15,11 +15,12 @@ use crate::hash::BLOCK_SIZE;
 use crate::protocol::{
     AichAnswerParse, EmuleInfo, FileIdentifier, HashsetAnswer2, Hello, HelloAnswer, MessageError,
     SOURCE_EXCHANGE2_MIN_VERSION, SourceExchangeAnswer, aich_request, build_emule_info,
-    build_hello, default_emule_tags, default_hello_tags, emule_tag_id, file_req_ans_no_file,
-    hashset_request, hashset_request2, parse_aich_answer, parse_compressed_part_32,
-    parse_compressed_part_64, parse_emule_info, parse_hashset_answer, parse_hashset_answer2,
-    parse_hello_answer, parse_sending_part_32, parse_sending_part_64, parse_sources_answer2,
-    request_parts_32, request_parts_64, request_sources2, start_upload_request,
+    build_hello, build_hello_answer, default_emule_tags, default_hello_tags, emule_tag_id,
+    file_req_ans_no_file, hashset_request, hashset_request2, parse_aich_answer,
+    parse_compressed_part_32, parse_compressed_part_64, parse_emule_info, parse_hashset_answer,
+    parse_hashset_answer2, parse_hello, parse_hello_answer, parse_sending_part_32,
+    parse_sending_part_64, parse_sources_answer2, request_parts_32, request_parts_64,
+    request_sources2, start_upload_request,
 };
 use crate::tags::{TagName, TagValue};
 use crate::wire::{self, PROTOCOL_EDONKEY, PROTOCOL_EMULE, Packet, WireError, opcode};
@@ -131,6 +132,47 @@ impl PeerSession {
             peer_source_exchange_version: None,
             source_exchange: None,
         })
+    }
+
+    /// Wraps a TCP stream accepted by a callback listener.
+    ///
+    /// The called-back peer is the dialer, so the first packet it sends is
+    /// `OP_HELLO`; use [`PeerSession::handshake_inbound`] on that connection.
+    pub fn accept(stream: TcpStream, config: PeerSessionConfig) -> Self {
+        let _ = stream.set_nodelay(true);
+        Self {
+            stream,
+            config,
+            peer_source_exchange_version: None,
+            source_exchange: None,
+        }
+    }
+
+    /// Completes an inbound handshake: reads the peer's hello, then answers
+    /// with `OP_EMULEINFO` and `OP_HELLOANSWER`.
+    pub async fn handshake_inbound(&mut self) -> Result<Hello, PeerError> {
+        let hello = loop {
+            let packet = self.read().await?;
+            if packet.protocol == PROTOCOL_EDONKEY && packet.opcode == opcode::HELLO {
+                break parse_hello(&packet.payload)?;
+            }
+        };
+        let info = EmuleInfo {
+            client_version: CLIENT_VERSION_BYTE,
+            protocol_version: 1,
+            tags: default_emule_tags(),
+        };
+        self.send(&build_emule_info(&info, false)?).await?;
+        let answer = HelloAnswer {
+            user_hash: self.config.user_hash,
+            client_id: self.config.client_id,
+            tcp_port: self.config.tcp_port,
+            tags: default_hello_tags(&self.config.client_name),
+            server_ip: std::net::Ipv4Addr::UNSPECIFIED,
+            server_port: 0,
+        };
+        self.send(&build_hello_answer(&answer)?).await?;
+        Ok(hello)
     }
 
     /// Enables automatic SX2 requests for `hash` once the peer advertises
@@ -509,8 +551,8 @@ mod tests {
 
     use super::*;
     use crate::protocol::{
-        EmuleInfo, HelloAnswer, build_emule_info, build_hello_answer, file_req_ans_no_file,
-        parse_emule_info, start_upload_request,
+        EmuleInfo, Hello, HelloAnswer, build_emule_info, build_hello, build_hello_answer,
+        file_req_ans_no_file, parse_emule_info, parse_hello_answer, start_upload_request,
     };
     use crate::wire::{self, PROTOCOL_EDONKEY, PROTOCOL_EMULE, Packet, opcode};
 
@@ -661,6 +703,84 @@ mod tests {
             session.download_range(HASH, 100, 110).await.unwrap(),
             vec![0xAA; 10]
         );
+        drop(session);
+        mock.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn answers_an_inbound_callback_hello_and_downloads() {
+        let data = b"inbound callback data".to_vec();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mock_data = data.clone();
+        let mock = tokio::spawn(async move {
+            // The called-back LowID peer dials us and speaks first.
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            let hello = Hello {
+                user_hash: [4; 16],
+                client_id: 0x0012_3456,
+                tcp_port: 4662,
+                tags: vec![],
+                server_ip: Ipv4Addr::LOCALHOST,
+                server_port: 4661,
+            };
+            wire::write_packet(&mut stream, &build_hello(&hello).unwrap())
+                .await
+                .unwrap();
+            let info = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(info.protocol, PROTOCOL_EMULE);
+            assert_eq!(info.opcode, opcode::EMULE_INFO);
+            let answer = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(answer.protocol, PROTOCOL_EDONKEY);
+            assert_eq!(answer.opcode, opcode::HELLO_ANSWER);
+            let parsed = parse_hello_answer(&answer.payload).unwrap();
+            assert_eq!(parsed.tcp_port, 45555);
+            wire::write_packet(&mut stream, &emule_answer())
+                .await
+                .unwrap();
+
+            let start = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(start.opcode, opcode::START_UPLOAD_REQ);
+            wire::write_packet(
+                &mut stream,
+                &Packet::new(PROTOCOL_EDONKEY, opcode::ACCEPT_UPLOAD_REQ, Vec::new()),
+            )
+            .await
+            .unwrap();
+
+            let request = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(request.opcode, opcode::REQUEST_PARTS);
+            let start_offset = u32::from_le_bytes(request.payload[16..20].try_into().unwrap());
+            let end_offset = u32::from_le_bytes(request.payload[28..32].try_into().unwrap());
+            assert_eq!(
+                (start_offset as usize, end_offset as usize),
+                (0, mock_data.len())
+            );
+            let mut payload = Vec::from(HASH);
+            payload.extend_from_slice(&start_offset.to_le_bytes());
+            payload.extend_from_slice(&end_offset.to_le_bytes());
+            payload.extend_from_slice(&mock_data);
+            wire::write_packet(
+                &mut stream,
+                &Packet::new(PROTOCOL_EDONKEY, opcode::SENDING_PART, payload),
+            )
+            .await
+            .unwrap();
+        });
+
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut config = config([9; 16]);
+        config.tcp_port = 45555;
+        let mut session = PeerSession::accept(stream, config);
+        let hello = session.handshake_inbound().await.unwrap();
+        assert_eq!(hello.client_id, 0x0012_3456);
+        assert_eq!(hello.user_hash, [4; 16]);
+        session.wait_for_upload_slot(HASH).await.unwrap();
+        let part = session
+            .download_range(HASH, 0, data.len() as u64)
+            .await
+            .unwrap();
+        assert_eq!(part, data);
         drop(session);
         mock.await.unwrap();
     }

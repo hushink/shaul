@@ -26,6 +26,11 @@ server, and never sends source-exchange answers.
 - `0xD4` zlib-compressed control packets are accepted (1 MiB decompression
   cap); this crate never sends compressed packets or compressed file data.
 - Files above 4 GiB use the 64-bit part request/response opcodes.
+- LowID peers through server callbacks: the client advertises its callback
+  listener port at login, sends `OP_CALLBACKREQUEST`, and downloads from the
+  inbound connection the LowID peer opens in response. Callbacks require a TCP
+  port that is reachable from the internet; behind NAT without port forwarding
+  the server assigns LowID and the callback attempt is skipped.
 
 ## Usage
 
@@ -55,7 +60,9 @@ CLI owns the `[ed2k]` table in `config.toml` and maps it to this type.
 
 ## Limits
 
-- IPv4 and outbound connections only; LowID peers cannot be dialled directly.
+- IPv4 only. HighID peers are dialled directly; LowID peers are reached
+  through server callbacks when `callback` is enabled and the advertised
+  `listen_port` (zero picks an ephemeral port) is reachable.
 - Server and peer TCP connections honor `network.proxy` / `no_proxy`
   (`http://` CONNECT or `socks5://`) and the global/task bandwidth limits.
 - Kad, UDP source queries, obfuscation, IPv6 and seeding are not implemented.

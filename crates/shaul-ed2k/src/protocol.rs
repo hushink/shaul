@@ -129,6 +129,47 @@ pub fn parse_id_change(payload: &[u8]) -> Result<IdChange, MessageError> {
     })
 }
 
+/// Builds an `OP_CALLBACKREQUEST` asking the server to tell `client_id` to
+/// connect back to our advertised TCP port.
+pub fn callback_request(client_id: u32) -> Packet {
+    Packet::new(
+        PROTOCOL_EDONKEY,
+        opcode::CALLBACK_REQUEST,
+        client_id.to_le_bytes().to_vec(),
+    )
+}
+
+/// A parsed `OP_CALLBACKREQUESTED` payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CallbackRequested {
+    /// Address the LowID peer should connect to.
+    pub address: SocketAddrV4,
+}
+
+/// Parses an `OP_CALLBACKREQUESTED` payload `<IP 4><PORT 2>`.
+pub fn parse_callback_requested(payload: &[u8]) -> Result<CallbackRequested, MessageError> {
+    let mut reader = Reader::new(payload);
+    let ip = reader.take(4, "callback address")?;
+    let port = reader.u16("callback port")?;
+    if !reader.is_empty() {
+        return Err(MessageError::Trailing(reader.remaining()));
+    }
+    Ok(CallbackRequested {
+        address: SocketAddrV4::new(Ipv4Addr::new(ip[0], ip[1], ip[2], ip[3]), port),
+    })
+}
+
+/// Validates an `OP_CALLBACKFAIL` payload.
+///
+/// eMule documents the packet as carrying no payload; some servers echo the
+/// target client ID.
+pub fn parse_callback_failed(payload: &[u8]) -> Result<(), MessageError> {
+    match payload.len() {
+        0 | 4 => Ok(()),
+        other => Err(MessageError::Trailing(other)),
+    }
+}
+
 /// Builds a source query. Files above 4 GiB use the v2large size encoding.
 pub fn get_sources_request(hash: [u8; 16], size: u64) -> Packet {
     let large = size > u64::from(u32::MAX);
@@ -232,6 +273,17 @@ impl SourceExchangeEntry {
     /// Returns the dialable peer address for HighID entries.
     pub fn socket_addr(&self) -> Option<SocketAddrV4> {
         self.ipv4().map(|ip| SocketAddrV4::new(ip, self.port))
+    }
+
+    /// Returns the server a LowID source is connected to, which is the server
+    /// that must forward a callback request.
+    pub fn server_socket_addr(&self) -> Option<SocketAddrV4> {
+        (self.server_ip != 0 && self.server_port != 0).then(|| {
+            SocketAddrV4::new(
+                Ipv4Addr::from(self.server_ip.to_le_bytes()),
+                self.server_port,
+            )
+        })
     }
 }
 
@@ -1878,5 +1930,51 @@ mod tests {
         assert!(parse_aich_answer(&root_entry, false).is_err());
 
         assert!(parse_aich_answer(&payload[..payload.len() - 1], true).is_err());
+    }
+
+    #[test]
+    fn source_exchange_entries_expose_the_server_for_low_ids() {
+        let entry = SourceExchangeEntry {
+            client_id: 0x0012_3456,
+            port: 0,
+            server_ip: u32::from_le_bytes([10, 0, 0, 1]),
+            server_port: 4661,
+            user_hash: None,
+            crypt_options: None,
+        };
+        assert!(entry.is_low_id());
+        assert_eq!(
+            entry.server_socket_addr(),
+            Some(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 4661))
+        );
+
+        let unknown = SourceExchangeEntry {
+            server_ip: 0,
+            ..entry
+        };
+        assert_eq!(unknown.server_socket_addr(), None);
+    }
+
+    #[test]
+    fn builds_and_parses_server_callback_packets() {
+        let packet = callback_request(0x0012_3456);
+        assert_eq!(packet.protocol, PROTOCOL_EDONKEY);
+        assert_eq!(packet.opcode, opcode::CALLBACK_REQUEST);
+        assert_eq!(packet.payload, 0x0012_3456_u32.to_le_bytes());
+
+        let mut payload = vec![10, 0, 0, 1];
+        payload.extend_from_slice(&4662_u16.to_le_bytes());
+        let requested = parse_callback_requested(&payload).unwrap();
+        assert_eq!(
+            requested.address,
+            SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 4662)
+        );
+        assert!(parse_callback_requested(&payload[..5]).is_err());
+
+        // eMule documents OP_CALLBACK_FAIL without a payload; some servers
+        // echo the target client ID.
+        assert!(parse_callback_failed(&[]).is_ok());
+        assert!(parse_callback_failed(&0x0012_3456_u32.to_le_bytes()).is_ok());
+        assert!(parse_callback_failed(&[0; 3]).is_err());
     }
 }

@@ -10,8 +10,8 @@ use tokio::time::timeout;
 use url::Url;
 
 use crate::protocol::{
-    LoginRequest, MessageError, SourceEntry, default_login_tags, get_sources_request,
-    parse_found_sources, parse_id_change,
+    LoginRequest, MessageError, SourceEntry, callback_request, default_login_tags,
+    get_sources_request, parse_callback_failed, parse_found_sources, parse_id_change,
 };
 use crate::wire::{self, PROTOCOL_EDONKEY, Packet, WireError, opcode};
 
@@ -37,6 +37,15 @@ pub struct ServerSessionConfig {
 pub struct LoginOutcome {
     /// Client ID assigned by the server.
     pub client_id: u32,
+}
+
+/// Outcome of asking a server to deliver an `OP_CALLBACKREQUEST`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallbackOutcome {
+    /// The server accepted the request; the LowID peer may connect back.
+    Forwarded,
+    /// The server reported that the request could not be delivered.
+    Failed,
 }
 
 /// An active TCP session with one eD2K server.
@@ -136,6 +145,33 @@ impl ServerSession {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// Asks the server to tell `client_id` to connect to our advertised TCP
+    /// port, waiting up to `wait` for an immediate failure.
+    ///
+    /// `OP_CALLBACKREQUESTED` is sent to the LowID peer, not to us, so silence
+    /// means the request was forwarded. The callback connection then arrives
+    /// on the listener whose port was advertised at login.
+    pub async fn request_callback(
+        &mut self,
+        client_id: u32,
+        wait: Duration,
+    ) -> Result<CallbackOutcome, ServerError> {
+        self.send(&callback_request(client_id)).await?;
+        let failure = async {
+            loop {
+                let packet = self.read().await?;
+                if packet.protocol == PROTOCOL_EDONKEY && packet.opcode == opcode::CALLBACK_FAILED {
+                    parse_callback_failed(&packet.payload)?;
+                    return Ok::<_, ServerError>(CallbackOutcome::Failed);
+                }
+            }
+        };
+        match timeout(wait, failure).await {
+            Ok(result) => result,
+            Err(_) => Ok(CallbackOutcome::Forwarded),
         }
     }
 
@@ -351,6 +387,91 @@ mod tests {
                 port: 4662
             }]
         );
+        drop(session);
+        mock.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn advertises_the_callback_port_at_login() {
+        let (address, mock) = spawn_server(|mut stream| async move {
+            let login = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(login.opcode, crate::wire::opcode::LOGIN_REQUEST);
+            assert_eq!(
+                u16::from_le_bytes(login.payload[20..22].try_into().unwrap()),
+                4662
+            );
+            wire::write_packet(&mut stream, &id_change(0x0102_0304))
+                .await
+                .unwrap();
+        })
+        .await;
+
+        let mut config = config([7; 16]);
+        config.tcp_port = 4662;
+        let mut session = ServerSession::connect(address, config).await.unwrap();
+        session.login().await.unwrap();
+        drop(session);
+        mock.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn requests_a_server_callback_and_reports_failure() {
+        let (address, mock) = spawn_server(|mut stream| async move {
+            let _login = wire::read_packet(&mut stream).await.unwrap();
+            wire::write_packet(&mut stream, &id_change(0x0102_0304))
+                .await
+                .unwrap();
+            let callback = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(callback.protocol, PROTOCOL_EDONKEY);
+            assert_eq!(callback.opcode, crate::wire::opcode::CALLBACK_REQUEST);
+            assert_eq!(callback.payload, 0x0012_3456_u32.to_le_bytes().to_vec());
+            wire::write_packet(
+                &mut stream,
+                &Packet::new(
+                    PROTOCOL_EDONKEY,
+                    crate::wire::opcode::CALLBACK_FAILED,
+                    Vec::new(),
+                ),
+            )
+            .await
+            .unwrap();
+        })
+        .await;
+
+        let mut session = ServerSession::connect(address, config([7; 16]))
+            .await
+            .unwrap();
+        session.login().await.unwrap();
+        let outcome = session
+            .request_callback(0x0012_3456, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(outcome, CallbackOutcome::Failed);
+        drop(session);
+        mock.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_silent_server_leaves_the_callback_forwarded() {
+        let (address, mock) = spawn_server(|mut stream| async move {
+            let _login = wire::read_packet(&mut stream).await.unwrap();
+            wire::write_packet(&mut stream, &id_change(0x0102_0304))
+                .await
+                .unwrap();
+            let _callback = wire::read_packet(&mut stream).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        })
+        .await;
+
+        let mut session = ServerSession::connect(address, config([7; 16]))
+            .await
+            .unwrap();
+        session.login().await.unwrap();
+        let outcome = session
+            .request_callback(0x0012_3456, Duration::from_millis(100))
+            .await
+            .unwrap();
+        assert_eq!(outcome, CallbackOutcome::Forwarded);
         drop(session);
         mock.await.unwrap();
     }
