@@ -281,6 +281,9 @@ HTTPS URLs also accept `/tree/<rev>`, `/blob/<rev>/<path>` and
 - `--mirror` URLs are alternate DASH manifest sources. The primary manifest is
   tried first; segments resolve relative to the manifest that succeeded, and
   cross-origin mirrors do not receive primary credentials by default.
+- `xlink:href` references on Periods, AdaptationSets and Representations are
+  resolved while loading the manifest; relative URLs use the referencing
+  document as their base.
 - Dynamic (live) manifests can be recorded with `--live-duration` or
   `--live-segments` when they use `SegmentTemplate` + `SegmentTimeline`, or a
   constant-duration `SegmentTemplate` with `availabilityStartTime`. The backend

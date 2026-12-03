@@ -349,17 +349,25 @@ struct SegmentList {
 }
 
 #[derive(Clone, Debug)]
-struct Node {
-    name: String,
-    attributes: BTreeMap<String, String>,
-    children: Vec<Node>,
-    text: String,
+pub(crate) struct Node {
+    pub(crate) name: String,
+    pub(crate) attributes: BTreeMap<String, String>,
+    pub(crate) children: Vec<Node>,
+    pub(crate) text: String,
 }
 
 impl DashManifest {
     /// Parse an MPD document fetched from `url`.
+    ///
+    /// This synchronous entry point rejects `xlink:href`. The parser and
+    /// backend resolve XLinks asynchronously before building the manifest.
     pub fn parse(url: &Url, text: &str) -> Result<Self> {
-        let root = parse_xml(text)?;
+        Self::from_node(url, &parse_xml(text)?)
+    }
+
+    /// Builds a manifest from an already parsed XML tree. Any remaining
+    /// `xlink:href` references are rejected.
+    pub(crate) fn from_node(url: &Url, root: &Node) -> Result<Self> {
         if root.name != "MPD" {
             return Err(Error::Backend("DASH manifest root is not MPD".to_string()));
         }
@@ -402,7 +410,7 @@ impl DashManifest {
             .attr("timeShiftBufferDepth")
             .map(parse_iso_duration)
             .transpose()?;
-        let base_url = resolve_base(url, &root)?;
+        let base_url = resolve_base(url, root)?;
         let has_base = root.child("BaseURL").is_some();
 
         let period_nodes: Vec<&Node> = root.children("Period").collect();
@@ -2213,7 +2221,7 @@ fn parse_segment_list(node: &Node) -> Result<Option<SegmentList>> {
     }))
 }
 
-fn parse_xml(text: &str) -> Result<Node> {
+pub(crate) fn parse_xml(text: &str) -> Result<Node> {
     let mut reader = Reader::from_str(text);
     reader.config_mut().trim_text(true);
     let mut stack: Vec<Node> = Vec::new();

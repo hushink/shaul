@@ -130,6 +130,19 @@ const MULTI_DIFFERENT_INIT_MPD: &str = r#"<MPD type="static"><Period id="p1">
   </Representation></AdaptationSet>
 </Period></MPD>"#;
 
+const XLINK_MPD: &str = r#"<MPD type="static">
+  <Period href="xlink-period.xml" actuate="onLoad"/>
+</MPD>"#;
+
+const XLINK_PERIOD_XML: &str = r#"<Period>
+  <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+    <SegmentTemplate media="xlink-seg-$Number$.m4s" initialization="xlink-init.mp4"
+        timescale="1000" startNumber="1">
+      <SegmentTimeline><S t="0" d="2000" r="1"/></SegmentTimeline>
+    </SegmentTemplate>
+  </Representation></AdaptationSet>
+</Period>"#;
+
 const RANGE_DATA: &[u8] = b"IIIIAAABBB";
 
 struct DashServer {
@@ -248,6 +261,11 @@ async fn handle(
         "/multi-shared.mpd" => MULTI_SHARED_INIT_MPD.as_bytes().to_vec(),
         "/multi-no-init.mpd" => MULTI_NO_INIT_MPD.as_bytes().to_vec(),
         "/multi-different-init.mpd" => MULTI_DIFFERENT_INIT_MPD.as_bytes().to_vec(),
+        "/xlink.mpd" => XLINK_MPD.as_bytes().to_vec(),
+        "/xlink-period.xml" => XLINK_PERIOD_XML.as_bytes().to_vec(),
+        "/xlink-init.mp4" => b"XI".to_vec(),
+        "/xlink-seg-1.m4s" => b"X1".to_vec(),
+        "/xlink-seg-2.m4s" => b"X2".to_vec(),
         "/multi-init-a.mp4" => b"INIT-A".to_vec(),
         "/multi-init-b.mp4" => b"INIT-B".to_vec(),
         "/p1-1.m4s" => b"A1".to_vec(),
@@ -711,6 +729,33 @@ async fn fails_when_every_manifest_source_fails() {
         )
         .await;
     assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn resolves_xlink_periods() {
+    let server = DashServer::spawn(None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let engine = engine(&config);
+
+    let task = download(
+        &engine,
+        &config,
+        server.url("/xlink.mpd"),
+        TaskOptions::default(),
+    )
+    .await;
+    assert_eq!(task.state, TaskState::Completed);
+    assert_eq!(
+        tokio::fs::read(config.download.dir.join("xlink.mp4"))
+            .await
+            .unwrap(),
+        b"XIX1X2".to_vec()
+    );
+
+    let requests = server.take_requests();
+    assert!(requests.iter().any(|path| path == "/xlink-period.xml"));
+    assert!(requests.iter().any(|path| path == "/xlink-seg-1.m4s"));
 }
 
 #[tokio::test]

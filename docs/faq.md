@@ -276,8 +276,8 @@ supported when all periods use compatible representations (see below), and
 named `<output>.<lang>.<ext>`, and `--thumbnails` saves image segments under
 `<output>.thumbnails/`. DRM (`ContentProtection`) and low-latency
 `availabilityTimeOffset` are not supported yet. `--mirror` URLs are alternate
-DASH manifest sources; the final-output content cache does not apply.
-Completed
+DASH manifest sources; `xlink:href` references are resolved while loading the
+manifest. The final-output content cache does not apply. Completed
 segments live in `<output>.shaul.dash.parts/`; `shaul clean --orphans` removes
 that directory for completed or cancelled tasks, along with the concatenation
 `.part`.

@@ -135,6 +135,12 @@ backend is protocol-isolated: `shaul-core` does not depend on DASH.
   relative to the successful manifest. Mirrors on other origins do not receive
   the primary manifest's credentials unless `allow_cross_origin_auth` is
   enabled
+- `xlink:href` on Period, AdaptationSet, Representation and other elements is
+  resolved while loading the manifest. Relative URLs resolve against the
+  referencing document, and cross-origin XLink documents do not receive the
+  primary credentials by default. `actuate="onRequest"`, MPD-level XLink,
+  local content on an XLink element, and nesting deeper than 8 levels are
+  rejected
 
 ## TODO / future work
 
@@ -146,7 +152,7 @@ roadmap:
   (`--remux-periods` only copies streams; it does not re-encode)
 - `availabilityTimeOffset`, low-latency chunked delivery and DVR-window start
   selection
-- DRM (`ContentProtection`, CENC) and `xlink:href`
+- DRM (`ContentProtection`, CENC)
 - Content-addressed cache for the final output
 
 The output extension is `.webm` for WebM representations, otherwise `.mp4`.

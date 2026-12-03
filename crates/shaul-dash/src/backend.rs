@@ -782,7 +782,15 @@ impl DownloadBackend for DashBackend {
                 },
             )
             .await?;
-        let manifest = DashManifest::parse(&manifest_url, &text)?;
+        let manifest = crate::xlink::parse_manifest(
+            &manifest_url,
+            &text,
+            &self.client,
+            &request.options.request,
+            &trust_origin,
+            &request.cancel,
+        )
+        .await?;
         let period = request
             .options
             .period

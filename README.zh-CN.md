@@ -263,6 +263,8 @@ DASH 链接用 `--include`/`--exclude` 选择变体或 Representation。
   `<output>.thumbnails.<label>/`。
 - `--mirror` URL 作为 DASH 备用清单源：先尝试主清单，分片相对于成功的清单
   解析；跨源镜像默认不会收到主清单凭据。
+- Period、AdaptationSet、Representation 上的 `xlink:href` 会在加载清单时
+  解析；相对 URL 以引用它的文档为基准。
 - 动态（直播）清单在 `SegmentTemplate` + `SegmentTimeline`，或
   constant-duration `SegmentTemplate` + `availabilityStartTime` 下可用
   `--live-duration` 或 `--live-segments` 录制。后端按 `minimumUpdatePeriod`

@@ -118,6 +118,10 @@ $ shaul download https://example.com/video/manifest.mpd --thumbnails
 - `--mirror` URL 作为备用清单源：先请求主清单，失败后按顺序尝试镜像，分片
   相对于成功的清单 URL 解析。跨源镜像默认不会收到主清单的凭据，除非开启
   `allow_cross_origin_auth`
+- 加载清单时会解析 Period、AdaptationSet、Representation 等元素上的
+  `xlink:href`。相对 URL 相对于引用它的文档解析；跨源 XLink 文档默认不会
+  收到主清单凭据。`actuate="onRequest"`、MPD 级 XLink、XLink 元素带本地内容
+  以及超过 8 层的嵌套都会被拒绝
 
 ## TODO / future work
 
@@ -127,7 +131,7 @@ $ shaul download https://example.com/video/manifest.mpd --thumbnails
 - 无法通过 ffmpeg 流拷贝拼接、必须重新编码的 Period codecs（
   `--remux-periods` 只做流拷贝，不转码）
 - `availabilityTimeOffset`、低延迟分块和显式从 DVR 窗口起点录制
-- DRM（`ContentProtection`、CENC）与 `xlink:href`
+- DRM（`ContentProtection`、CENC）
 - 最终输出的内容寻址缓存
 
 输出扩展名：WebM Representation 为 `.webm`，其余为 `.mp4`。`--output` 优先。

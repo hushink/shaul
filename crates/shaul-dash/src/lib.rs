@@ -9,7 +9,8 @@
 //!
 //! Supports static VOD manifests with one or more Periods, SegmentTemplate,
 //! SegmentList or SegmentBase/BaseURL addressing (including `sidx` byte-range
-//! expansion) and segment-level resume.
+//! expansion) and segment-level resume. `xlink:href` references are resolved
+//! while loading the manifest.
 //! Static multi-Period lists concatenate only when MIME/codecs match and every
 //! Period has no init or the same init. Bounded dynamic (live) captures use
 //! SegmentTemplate + SegmentTimeline or a constant-duration SegmentTemplate;
@@ -37,6 +38,7 @@ pub mod mpd;
 pub mod parser;
 mod remux;
 mod sidx;
+mod xlink;
 
 pub use backend::DashBackend;
 pub use client::DashClient;

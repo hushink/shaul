@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::client::DashClient;
-use crate::mpd::{DashManifest, ManifestSelection};
+use crate::mpd::ManifestSelection;
 
 /// Protocol identifier stored in [`ResourceKind::Custom`] for DASH resources.
 pub const DASH_PROTOCOL: &str = "dash";
@@ -67,7 +67,15 @@ impl LinkParser for DashParser {
                 |message| tracing::warn!("{message}"),
             )
             .await?;
-        let manifest = DashManifest::parse(&final_url, &text)?;
+        let manifest = crate::xlink::parse_manifest(
+            &final_url,
+            &text,
+            &self.client,
+            &options.request,
+            &url,
+            &CancellationToken::new(),
+        )
+        .await?;
         let period = options
             .period
             .as_deref()
