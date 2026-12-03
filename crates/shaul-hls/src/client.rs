@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-use reqwest::header::{AUTHORIZATION, COOKIE, LOCATION};
+#[cfg(test)]
+use reqwest::header::AUTHORIZATION;
+use reqwest::header::LOCATION;
 use reqwest::redirect::Policy;
 use reqwest::{Client, StatusCode};
 use shaul_core::{CoreConfig, Error, ProxySetting, RequestOptions, Result};
@@ -166,11 +168,7 @@ impl HlsClient {
                     FetchError::Fatal(Error::Backend(format!("invalid HLS redirect URL: {error}")))
                 })?;
                 if !same_origin(&current, &next) && !request.allow_cross_origin_auth {
-                    for name in request.sensitive_header_names() {
-                        headers.remove(name.as_str());
-                    }
-                    headers.remove(AUTHORIZATION);
-                    headers.remove(COOKIE);
+                    shaul_core::strip_cross_origin_headers(&mut headers);
                 }
                 current = next;
                 continue;

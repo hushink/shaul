@@ -614,11 +614,10 @@ fn parse_next_link(header: &str) -> Option<&str> {
 /// redirect. The Hub client follows redirects manually, so this is the only
 /// place that decides whether they may continue.
 fn strip_credentials(request: &RequestOptions) -> RequestOptions {
-    let sensitive = request.sensitive_header_names();
     let mut stripped = request.clone();
     stripped
         .headers
-        .retain(|header| !sensitive.contains(&header.name.to_ascii_lowercase()));
+        .retain(|header| shaul_core::is_cross_origin_safe_header(&header.name));
     stripped.auth = None;
     stripped.allow_cross_origin_auth = false;
     stripped
@@ -958,6 +957,32 @@ mod tests {
         assert!(validated_hub_path("../escape.bin").is_err());
         assert!(validated_hub_path("..\\..\\escape.bin").is_err());
         assert!(validated_hub_path("C:/Windows/System32/evil.dll").is_err());
+    }
+
+    #[test]
+    fn strips_unknown_headers_for_cross_origin_redirects() {
+        let request = RequestOptions {
+            headers: vec![
+                Header::new("X-Company-Secret", "secret").unwrap(),
+                Header::new("Accept-Language", "en").unwrap(),
+            ],
+            auth: Some(Auth::bearer("token")),
+            ..RequestOptions::default()
+        };
+        let stripped = strip_credentials(&request);
+        assert!(stripped.auth.is_none());
+        assert!(
+            stripped
+                .headers
+                .iter()
+                .all(|header| header.name != "X-Company-Secret")
+        );
+        assert!(
+            stripped
+                .headers
+                .iter()
+                .any(|header| header.name == "Accept-Language")
+        );
     }
 
     #[test]

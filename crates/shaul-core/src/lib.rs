@@ -79,7 +79,10 @@ pub use finalizer::{
     ExtractFinalizer, ExtractorFinalizer, FinalizeContext, FinalizeResult, Finalizer,
     FinalizerPipeline, VerifyFinalizer,
 };
-pub use header::{Auth, Header, RequestOptions, expand_env, is_sensitive_header_name};
+pub use header::{
+    Auth, Header, RequestOptions, expand_env, is_cross_origin_safe_header,
+    is_sensitive_header_name, strip_cross_origin_headers,
+};
 pub use link::Link;
 pub use parser::{LinkParser, ParseOptions, ParserRegistry};
 pub use path::{safe_join, sanitize_file_name, sanitize_relative_path, validate_relative_path};

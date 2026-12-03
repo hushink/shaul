@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use base64::Engine;
 use futures_util::StreamExt;
 use reqwest::header::{
-    ACCEPT_ENCODING, AUTHORIZATION, COOKIE, HeaderMap, HeaderName, HeaderValue, LOCATION,
+    ACCEPT_ENCODING, AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, LOCATION,
 };
 use reqwest::redirect::Policy;
 use reqwest::{Client, Method, Response, StatusCode};
@@ -208,7 +208,9 @@ impl HttpBackend {
             } else {
                 // A mirror on another origin must not receive the primary
                 // URL's credentials or credential-bearing file headers.
-                candidate.headers.retain(|header| !header.is_sensitive());
+                candidate
+                    .headers
+                    .retain(|header| shaul_core::is_cross_origin_safe_header(&header.name));
                 mirror_request = {
                     let mut filtered = request.clone();
                     filtered.options.request = request.options.request.for_origin(&file.url, url);
@@ -1302,11 +1304,7 @@ impl HttpBackend {
                         ));
                     }
                     if !options.request.allow_cross_origin_auth {
-                        for name in options.request.sensitive_header_names() {
-                            headers.remove(name.as_str());
-                        }
-                        headers.remove(AUTHORIZATION);
-                        headers.remove(COOKIE);
+                        shaul_core::strip_cross_origin_headers(&mut headers);
                     }
                 }
                 if switch_to_get {
