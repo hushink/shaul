@@ -26,8 +26,8 @@ Apache License 2.0
 ================================================================================
 
 Used by:
-- shaul-core 3.0.0 - https://github.com/hushink/shaul
-- shaul-ftp 3.0.0 - https://github.com/hushink/shaul
+- shaul-core 3.0.1 - https://github.com/hushink/shaul
+- shaul-ftp 3.0.1 - https://github.com/hushink/shaul
 - utf8_iter 1.1.0 - https://github.com/hsivonen/utf8_iter
 - utf_types 1.0.0 - https://github.com/hsivonen/utf_types
 - zeroize 1.9.2 - https://github.com/RustCrypto/utils
