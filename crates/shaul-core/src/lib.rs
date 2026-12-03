@@ -34,12 +34,16 @@ pub mod finalizer;
 pub mod header;
 /// Raw user input and its validation.
 pub mod link;
+/// Raw TCP proxy connectors shared by non-HTTP backends.
+pub mod net;
 /// Link parser trait, registry and parse options.
 pub mod parser;
 /// File-name sanitization and safe path joining.
 pub mod path;
 /// Byte-range arithmetic used for segmentation and resume.
 pub mod range;
+/// Shared bandwidth limiter for transfer backends.
+pub mod rate;
 /// Backend-agnostic descriptions of the resource to download.
 pub mod resource;
 /// Routing of links to parsers and resources to backends.

@@ -2,8 +2,10 @@
 
 use std::io;
 use std::net::{SocketAddr, SocketAddrV4};
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use url::Url;
 
 use thiserror::Error;
 use tokio::net::TcpStream;
@@ -89,12 +91,39 @@ impl PeerSession {
         address: SocketAddrV4,
         config: PeerSessionConfig,
     ) -> Result<Self, PeerError> {
-        let stream = timeout(
-            config.connect_timeout,
-            TcpStream::connect(SocketAddr::V4(address)),
-        )
-        .await
-        .map_err(|_| PeerError::Timeout("connecting to the peer"))??;
+        Self::connect_with_proxy(address, config, None, &[]).await
+    }
+
+    /// Connects to `address`, optionally through `proxy`, without sending a
+    /// hello yet.
+    pub async fn connect_with_proxy(
+        address: SocketAddrV4,
+        config: PeerSessionConfig,
+        proxy: Option<&Url>,
+        no_proxy: &[String],
+    ) -> Result<Self, PeerError> {
+        let stream = if proxy.is_none() {
+            timeout(
+                config.connect_timeout,
+                TcpStream::connect(SocketAddr::V4(address)),
+            )
+            .await
+            .map_err(|_| PeerError::Timeout("connecting to the peer"))??
+        } else {
+            timeout(
+                config.connect_timeout,
+                shaul_core::net::connect_tcp(
+                    &address.ip().to_string(),
+                    address.port(),
+                    proxy,
+                    no_proxy,
+                    config.connect_timeout,
+                ),
+            )
+            .await
+            .map_err(|_| PeerError::Timeout("connecting to the peer"))?
+            .map_err(|error| PeerError::Connect(error.to_string()))?
+        };
         let _ = stream.set_nodelay(true);
         Ok(Self {
             stream,
@@ -454,6 +483,9 @@ pub enum PeerError {
     /// The peer sent zlib-compressed data.
     #[error("compressed peer data is not supported")]
     CompressedPartUnsupported,
+    /// A direct or proxied connection could not be established.
+    #[error("connection error: {0}")]
+    Connect(String),
     /// The peer sent data outside the requested range.
     #[error("unexpected part range {start}..{end}")]
     UnexpectedRange {

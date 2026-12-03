@@ -9,9 +9,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use shaul_core::rate::RateLimiter;
 use shaul_core::{
     BackendCapabilities, CancellationToken, DownloadBackend, DownloadOutcome, DownloadRequest,
-    Error, EventKind, FileOutcome, Resource, ResourceKind, Result, validate_relative_path,
+    Error, EventKind, FileOutcome, ResolvedOptions, Resource, ResourceKind, Result,
+    validate_relative_path,
 };
 use shaul_http::segment::{
     apply_conflict_policy, create_dir_all, ensure_parent, relative_path, remove_dir_all_if_exists,
@@ -129,6 +131,7 @@ impl Ed2kBackend {
     async fn collect_sources(
         &self,
         metadata: &Ed2kMetadata,
+        options: &ResolvedOptions,
         cancel: &CancellationToken,
     ) -> Result<Vec<SocketAddrV4>> {
         let mut sources = Vec::new();
@@ -149,7 +152,7 @@ impl Ed2kBackend {
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            match self.query_server(server, metadata).await {
+            match self.query_server(server, metadata, options).await {
                 Ok(found) => {
                     for source in found {
                         if seen.insert(source) {
@@ -178,10 +181,16 @@ impl Ed2kBackend {
         &self,
         server: SocketAddrV4,
         metadata: &Ed2kMetadata,
+        options: &ResolvedOptions,
     ) -> Result<Vec<SocketAddrV4>> {
-        let mut session = ServerSession::connect(server, self.server_config())
-            .await
-            .map_err(|error| backend_error(format!("server {server}: {error}")))?;
+        let mut session = ServerSession::connect_with_proxy(
+            server,
+            self.server_config(),
+            options.proxy.as_ref(),
+            &options.no_proxy,
+        )
+        .await
+        .map_err(|error| backend_error(format!("server {server}: {error}")))?;
         session
             .login()
             .await
@@ -208,6 +217,7 @@ impl Ed2kBackend {
         reuse_existing: bool,
         part_indices: Option<&[usize]>,
         shared_progress: Option<&AtomicU64>,
+        limiter: Option<&Arc<RateLimiter>>,
         source_sink: &SourceSink,
     ) -> Result<()> {
         let _permit = self
@@ -216,9 +226,14 @@ impl Ed2kBackend {
             .acquire_owned()
             .await
             .map_err(|_| backend_error("ED2K peer limiter is closed".to_string()))?;
-        let mut session = PeerSession::connect(source, self.peer_config())
-            .await
-            .map_err(|error| backend_error(format!("peer {source}: {error}")))?;
+        let mut session = PeerSession::connect_with_proxy(
+            source,
+            self.peer_config(),
+            request.options.proxy.as_ref(),
+            &request.options.no_proxy,
+        )
+        .await
+        .map_err(|error| backend_error(format!("peer {source}: {error}")))?;
         session.enable_source_exchange(*metadata.hash.as_bytes(), source_sink.clone());
         session
             .handshake()
@@ -365,6 +380,9 @@ impl Ed2kBackend {
                     .download_range(*metadata.hash.as_bytes(), block_start, block_end)
                     .await
                     .map_err(|error| backend_error(format!("peer {source}: {error}")))?;
+                if let Some(limiter) = limiter {
+                    limiter.throttle(data.len() as u64, &request.cancel).await?;
+                }
                 if data.len() as u64 != block_end - block_start {
                     return Err(backend_error(format!("peer {source}: short ED2K block")));
                 }
@@ -580,12 +598,13 @@ impl DownloadBackend for Ed2kBackend {
         }
 
         let mut sources: VecDeque<SocketAddrV4> = self
-            .collect_sources(&metadata, &request.cancel)
+            .collect_sources(&metadata, &request.options, &request.cancel)
             .await?
             .into();
         let mut known: HashSet<SocketAddrV4> = sources.iter().copied().collect();
         let source_sink = SourceSink::default();
         let part_total = part_count(metadata.size) as usize;
+        let limiter = effective_rate(&request.options).map(|rate| Arc::new(RateLimiter::new(rate)));
         let worker_limit = sources.len().min(self.peer_limit()).min(part_total);
         if worker_limit > 1 {
             let parallel: Vec<SocketAddrV4> = sources.drain(..worker_limit).collect();
@@ -603,6 +622,7 @@ impl DownloadBackend for Ed2kBackend {
                     let temp_file = &temp_file;
                     let relative = &relative;
                     let source_sink = &source_sink;
+                    let limiter = limiter.clone();
                     async move {
                         backend
                             .download_from_peer(
@@ -614,6 +634,7 @@ impl DownloadBackend for Ed2kBackend {
                                 reuse_existing,
                                 Some(chunk.as_slice()),
                                 Some(progress.as_ref()),
+                                limiter.as_ref(),
                                 source_sink,
                             )
                             .await
@@ -669,6 +690,7 @@ impl DownloadBackend for Ed2kBackend {
                     reuse_existing,
                     None,
                     None,
+                    limiter.as_ref(),
                     &source_sink,
                 )
                 .await;
@@ -824,6 +846,16 @@ async fn verify_file_hash(path: &Path, metadata: &Ed2kMetadata) -> Result<()> {
 
 fn backend_error(message: String) -> Error {
     Error::Backend(message)
+}
+
+fn effective_rate(options: &ResolvedOptions) -> Option<u64> {
+    let global = options.rate_limit.filter(|value| *value > 0);
+    let task = options.task_rate_limit.filter(|value| *value > 0);
+    match (global, task) {
+        (Some(global), Some(task)) => Some(global.min(task)),
+        (Some(rate), None) | (None, Some(rate)) => Some(rate),
+        (None, None) => None,
+    }
 }
 
 #[cfg(test)]
@@ -1405,6 +1437,20 @@ mod tests {
             }
         });
         (address, handle)
+    }
+
+    #[test]
+    fn effective_rate_uses_the_lower_of_global_and_task_limits() {
+        let mut options = CoreConfig::default()
+            .resolve(Path::new("."), &TaskOptions::default())
+            .unwrap();
+        assert_eq!(effective_rate(&options), None);
+        options.rate_limit = Some(1_000);
+        assert_eq!(effective_rate(&options), Some(1_000));
+        options.task_rate_limit = Some(500);
+        assert_eq!(effective_rate(&options), Some(500));
+        options.rate_limit = Some(2_000);
+        assert_eq!(effective_rate(&options), Some(500));
     }
 
     #[test]

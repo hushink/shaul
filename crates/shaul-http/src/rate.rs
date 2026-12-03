@@ -1,43 +1,9 @@
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
+pub(crate) use shaul_core::rate::RateLimiter;
 use shaul_core::{Error, Result};
 use tokio_util::sync::CancellationToken;
-
-/// Aggregates reservations from all transfers sharing this limiter.
-pub(crate) struct RateLimiter {
-    bytes_per_second: u64,
-    next: Mutex<Instant>,
-}
-
-impl RateLimiter {
-    pub(crate) fn new(bytes_per_second: u64) -> Self {
-        Self {
-            bytes_per_second: bytes_per_second.max(1),
-            next: Mutex::new(Instant::now()),
-        }
-    }
-
-    /// Reserves `bytes` and returns how long the caller should wait before
-    /// consuming them. Reservations are serialized, so concurrent callers share
-    /// one aggregate rate.
-    pub(crate) fn reserve(&self, bytes: u64) -> Duration {
-        if bytes == 0 {
-            return Duration::ZERO;
-        }
-        let now = Instant::now();
-        let mut next = self
-            .next
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let start = (*next).max(now);
-        let seconds = bytes as f64 / self.bytes_per_second as f64;
-        let nanos = (seconds * 1_000_000_000.0).min(u64::MAX as f64) as u64;
-        let duration = Duration::from_nanos(nanos);
-        *next = start.checked_add(duration).unwrap_or(start);
-        start.saturating_duration_since(now)
-    }
-}
 
 /// Global, per-host and per-task limiters applied to one transfer.
 #[derive(Clone, Default)]

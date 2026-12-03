@@ -7,6 +7,7 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::net::TcpStream;
 use tokio::time::timeout;
+use url::Url;
 
 use crate::protocol::{
     LoginRequest, MessageError, SourceEntry, default_login_tags, get_sources_request,
@@ -50,12 +51,38 @@ impl ServerSession {
         address: SocketAddrV4,
         config: ServerSessionConfig,
     ) -> Result<Self, ServerError> {
-        let stream = timeout(
-            config.connect_timeout,
-            TcpStream::connect(SocketAddr::V4(address)),
-        )
-        .await
-        .map_err(|_| ServerError::Timeout("connecting to the server"))??;
+        Self::connect_with_proxy(address, config, None, &[]).await
+    }
+
+    /// Connects to `address`, optionally through `proxy`.
+    pub async fn connect_with_proxy(
+        address: SocketAddrV4,
+        config: ServerSessionConfig,
+        proxy: Option<&Url>,
+        no_proxy: &[String],
+    ) -> Result<Self, ServerError> {
+        let stream = if proxy.is_none() {
+            timeout(
+                config.connect_timeout,
+                TcpStream::connect(SocketAddr::V4(address)),
+            )
+            .await
+            .map_err(|_| ServerError::Timeout("connecting to the server"))??
+        } else {
+            timeout(
+                config.connect_timeout,
+                shaul_core::net::connect_tcp(
+                    &address.ip().to_string(),
+                    address.port(),
+                    proxy,
+                    no_proxy,
+                    config.connect_timeout,
+                ),
+            )
+            .await
+            .map_err(|_| ServerError::Timeout("connecting to the server"))?
+            .map_err(|error| ServerError::Connect(error.to_string()))?
+        };
         let _ = stream.set_nodelay(true);
         Ok(Self { stream, config })
     }
@@ -151,6 +178,9 @@ pub enum ServerError {
     /// The operation did not complete within its timeout.
     #[error("timed out while {0}")]
     Timeout(&'static str),
+    /// A direct or proxied connection could not be established.
+    #[error("connection error: {0}")]
+    Connect(String),
 }
 
 #[cfg(test)]
@@ -214,6 +244,60 @@ mod tests {
             crate::wire::opcode::FOUND_SOURCES,
             payload,
         )
+    }
+
+    async fn spawn_connect_proxy(target: SocketAddr) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            loop {
+                let read = client.read(&mut chunk).await.unwrap();
+                request.extend_from_slice(&chunk[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let request = String::from_utf8_lossy(&request);
+            assert!(
+                request.starts_with(&format!("CONNECT {target} ")),
+                "{request}"
+            );
+            let mut upstream = TcpStream::connect(target).await.unwrap();
+            client
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .await
+                .unwrap();
+            let _ = copy_bidirectional(&mut client, &mut upstream).await;
+        });
+        (address, handle)
+    }
+
+    #[tokio::test]
+    async fn logs_in_through_an_http_connect_proxy() {
+        let (address, mock) = spawn_server(|mut stream| async move {
+            let login = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(login.opcode, crate::wire::opcode::LOGIN_REQUEST);
+            wire::write_packet(&mut stream, &id_change(0x0102_0304))
+                .await
+                .unwrap();
+        })
+        .await;
+        let (proxy, proxy_handle) = spawn_connect_proxy(SocketAddr::V4(address)).await;
+        let proxy_url = Url::parse(&format!("http://{proxy}")).unwrap();
+        let mut session =
+            ServerSession::connect_with_proxy(address, config([7; 16]), Some(&proxy_url), &[])
+                .await
+                .unwrap();
+        let outcome = session.login().await.unwrap();
+        assert_eq!(outcome.client_id, 0x0102_0304);
+        drop(session);
+        mock.await.unwrap();
+        proxy_handle.await.unwrap();
     }
 
     #[tokio::test]

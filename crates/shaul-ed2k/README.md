@@ -56,6 +56,8 @@ CLI owns the `[ed2k]` table in `config.toml` and maps it to this type.
 ## Limits
 
 - IPv4 and outbound connections only; LowID peers cannot be dialled directly.
+- Server and peer TCP connections honor `network.proxy` / `no_proxy`
+  (`http://` CONNECT or `socks5://`) and the global/task bandwidth limits.
 - Kad, UDP source queries, obfuscation, IPv6 and seeding are not implemented.
 - Peers may send zlib-compressed file parts; both `OP_COMPRESSEDPART` variants
   are decompressed and verified. This client never sends compressed data.

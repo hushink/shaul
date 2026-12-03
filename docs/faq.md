@@ -334,8 +334,10 @@ and telemetry examples.
 Yes in the 1.1 line:
 
 - `network.proxy` / `--proxy` accepts `http://`, `https://` and `socks5://`.
-  Set it to an empty string to bypass environment proxies and connect
-  directly.
+  HTTP/Hub and HLS/DASH use `reqwest`; ED2K server/peer connections use
+  `http://` CONNECT or `socks5://`; BitTorrent uses `bt.proxy` with
+  `socks5://`. Set the shared proxy to an empty string to bypass environment
+  proxies and connect directly.
 - `network.no_proxy` / `--no-proxy` is a comma-separated bypass list.
 - `network.ca_certificate` / `--cacert` adds PEM root certificates for
   private or corporate HTTPS endpoints.
@@ -352,9 +354,10 @@ Yes in the 1.1 line:
   `download.file_jobs`; the connection budget still applies across all files.
   Hub metadata requests and FTP transfers are not counted.
 
-The proxy covers HTTP/Hub metadata and file transfers. FTP and BitTorrent
-traffic are not proxied, and BitTorrent rate limiting is not part of this
-slice. The library facade does not read config files or environment variables;
+The proxy covers HTTP/Hub, ED2K server and peer TCP, and the BitTorrent peer
+TCP transport (`bt.proxy`). FTP is not proxied yet; BitTorrent DHT/UDP traffic
+does not follow a SOCKS TCP proxy. Rate limits cover HTTP/Hub, ED2K and
+BitTorrent; FTP limiting is not implemented yet. The library facade does not read config files or environment variables;
 only the CLI does. Library callers fill the fields they need with the config
 builders or their own deserialization.
 

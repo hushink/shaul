@@ -38,8 +38,10 @@
 - CLI 增加 `--proxy`、`--no-proxy`。
 - 支持 `http://`、`https://`、`socks5://`；代理认证放在 URL 中。
 - 读取 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`，显式配置优先。
-- HTTP/Hub 使用共享 reqwest 代理；BitTorrent 通过 `BtConfig::proxy` 提供
-  SOCKS5 peer TCP 代理。BitTorrent DHT/UDP 的代理语义不同，仍不在承诺范围。
+- HTTP/Hub 使用共享 reqwest 代理；ED2K server/peer TCP 使用
+  `network.proxy`（HTTP CONNECT 或 SOCKS5）；BitTorrent 通过
+  `BtConfig::proxy` 提供 SOCKS5 peer TCP 代理。BitTorrent DHT/UDP 的代理
+  语义不同，仍不在承诺范围；FTP 代理尚未接入。
 - 本地代理 e2e 测试：绝对 URI、CONNECT、认证、重定向、Hub 下载经代理。
 
 ### 限速
@@ -48,8 +50,9 @@
 - `TaskOptions.rate_limit`：额外的单任务上限；与全局上限同时生效，取较低值。
 - CLI `--limit`，复用现有字节单位解析。
 - token bucket 覆盖所有 HTTP Range 流；暂停/取消必须立即释放等待。
-- 默认不限速；HTTP/Hub 使用共享 token bucket，BitTorrent 通过 librqbit
-  `LimitsConfig` 提供独立的下载/上传限速。
+- 默认不限速；HTTP/Hub 与 ED2K 使用共享 token bucket（ED2K 对同一任务的所有
+  peer 聚合限速），BitTorrent 通过 librqbit `LimitsConfig` 提供独立的下载/
+  上传限速；FTP 限速尚未接入。
 - 测试：吞吐不超过上限 + 容差、单任务覆盖生效、取消不挂死。
 
 ### 可替换解压器

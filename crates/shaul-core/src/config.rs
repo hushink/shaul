@@ -151,6 +151,26 @@ impl Default for NetworkConfig {
     }
 }
 
+fn ambient_env(names: &[&str]) -> Option<String> {
+    names.iter().find_map(|name| {
+        std::env::var(name)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+    })
+}
+
+fn ambient_proxy() -> Option<url::Url> {
+    let raw = ambient_env(&[
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+    ])?;
+    url::Url::parse(raw.trim()).ok()
+}
+
 /// Fully resolved per-task options handed to backends and finalizers.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -187,6 +207,10 @@ pub struct ResolvedOptions {
     pub mirrors: Vec<url::Url>,
     /// Byte size of each ranged HTTP segment.
     pub segment_size: u64,
+    /// Effective proxy URL for raw TCP backends.
+    pub proxy: Option<url::Url>,
+    /// Hosts that bypass `proxy` for raw TCP backends.
+    pub no_proxy: Vec<String>,
     /// Whether resume is enabled for this task.
     pub resume: bool,
     /// Stop a live stream capture after this many seconds of media.
@@ -278,6 +302,33 @@ impl CoreConfig {
         }
     }
 
+    fn resolved_proxy(&self) -> Result<Option<url::Url>> {
+        match self.proxy_setting() {
+            ProxySetting::Disabled => Ok(None),
+            ProxySetting::Url(url) => url::Url::parse(url.trim())
+                .map(Some)
+                .map_err(|error| Error::Config(format!("invalid proxy URL: {error}"))),
+            ProxySetting::Ambient => Ok(ambient_proxy()),
+        }
+    }
+
+    fn resolved_no_proxy(&self) -> Vec<String> {
+        let raw = self
+            .network
+            .no_proxy
+            .clone()
+            .or_else(|| ambient_env(&["NO_PROXY", "no_proxy"]));
+        raw.map(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|entry| !entry.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
     /// Parse the configured default headers into validated [`Header`] values.
     pub fn header_defaults(&self) -> Result<Vec<Header>> {
         self.headers
@@ -310,6 +361,8 @@ impl CoreConfig {
             disk_space_check: self.download.disk_space_check,
             mirrors: options.mirrors.clone(),
             segment_size: self.download.segment_size.max(64 * 1024),
+            proxy: self.resolved_proxy()?,
+            no_proxy: self.resolved_no_proxy(),
             resume: options.resume.unwrap_or(self.download.resume),
             live_duration_secs: options.live_duration_secs,
             live_segments: options.live_segments,
