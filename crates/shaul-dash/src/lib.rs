@@ -12,11 +12,13 @@
 //! Static multi-Period lists concatenate only when MIME/codecs match and every
 //! Period has no init or the same init. Bounded dynamic (live) captures use
 //! SegmentTemplate + SegmentTimeline or a constant-duration SegmentTemplate;
-//! dynamic captures are not resumable. Optional alternate-audio muxing (VOD and
-//! bounded live) downloads the best audio AdaptationSet and invokes an external
-//! `ffmpeg` when `TaskOptions::mux_audio` is enabled. Dynamic multi-Period
-//! manifests, DRM, low-latency `availabilityTimeOffset`, subtitles and explicit
-//! multi-track selection are not supported.
+//! dynamic captures are not resumable. Dynamic multi-Period manifests are
+//! followed across polls when Periods use compatible MIME/codecs and the same
+//! initialization segment. Optional alternate-audio muxing (VOD and bounded
+//! live) downloads the best audio AdaptationSet and invokes an external
+//! `ffmpeg` when `TaskOptions::mux_audio` is enabled. DRM, low-latency
+//! `availabilityTimeOffset`, subtitles and explicit multi-track selection are
+//! not supported.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

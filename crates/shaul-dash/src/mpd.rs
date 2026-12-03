@@ -220,9 +220,19 @@ fn now_epoch_secs() -> f64 {
 
 #[derive(Clone, Debug)]
 struct Period {
+    id: Option<String>,
     start: Option<f64>,
     duration: Option<f64>,
     adaptation_sets: Vec<AdaptationSet>,
+}
+
+/// Stable identity of one Period during a live capture.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PeriodKey {
+    /// `Period@id`, when present.
+    pub id: Option<String>,
+    /// Computed presentation start in milliseconds, when known.
+    pub start_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug)]
@@ -337,11 +347,6 @@ impl DashManifest {
                 "DASH manifest contains no Period".to_string(),
             ));
         }
-        if dynamic && period_nodes.len() > 1 {
-            return Err(Error::Backend(
-                "dynamic multi-period DASH is not supported".to_string(),
-            ));
-        }
         let mut periods = Vec::new();
         for period_node in period_nodes {
             if period_node.attributes.contains_key("href") {
@@ -369,6 +374,7 @@ impl DashManifest {
                 ));
             }
             periods.push(Period {
+                id: period_node.attr("id").map(str::to_string),
                 start: period_start,
                 duration: period_duration,
                 adaptation_sets,
@@ -432,7 +438,10 @@ impl DashManifest {
         let include = glob_set(include)?;
         let exclude = glob_set(exclude)?;
         if self.dynamic {
-            let period = &self.periods[0];
+            // A live manifest lists the current Period last; earlier entries
+            // are usually already expired.
+            let index = self.periods.len() - 1;
+            let period = &self.periods[index];
             let (set, representation) =
                 best_representation(period, &include, &exclude, None, required_category)?;
             return resolve_selected(
@@ -440,7 +449,7 @@ impl DashManifest {
                 period,
                 set,
                 representation,
-                self.period_total_duration(0),
+                self.period_total_duration(index),
             );
         }
 
@@ -547,6 +556,71 @@ impl DashManifest {
         }
         Err(Error::Backend(format!(
             "DASH representation {id} disappeared from the manifest"
+        )))
+    }
+
+    /// Number of Periods in this manifest.
+    pub fn period_count(&self) -> usize {
+        self.periods.len()
+    }
+
+    /// Stable identity for `index`, used to follow Periods across live polls.
+    pub fn period_key(&self, index: usize) -> Option<PeriodKey> {
+        let period = self.periods.get(index)?;
+        Some(PeriodKey {
+            id: period.id.clone(),
+            start_ms: self
+                .period_start_seconds(index)
+                .map(|seconds| (seconds * 1000.0).round() as i64),
+        })
+    }
+
+    /// Selects a representation inside one Period, preferring `preferred_id`.
+    pub fn select_in_period(
+        &self,
+        index: usize,
+        preferred_id: Option<&str>,
+        include: &[String],
+        exclude: &[String],
+        required_category: Option<u8>,
+    ) -> Result<SelectedRepresentation> {
+        let period = self
+            .periods
+            .get(index)
+            .ok_or_else(|| Error::Backend(format!("DASH Period {index} is out of range")))?;
+        let include = glob_set(include)?;
+        let exclude = glob_set(exclude)?;
+        let (set, representation) =
+            best_representation(period, &include, &exclude, preferred_id, required_category)?;
+        resolve_selected(
+            self,
+            period,
+            set,
+            representation,
+            self.period_total_duration(index),
+        )
+    }
+
+    /// Selects an exact representation id inside one Period.
+    pub fn select_representation_in_period(
+        &self,
+        index: usize,
+        id: &str,
+    ) -> Result<SelectedRepresentation> {
+        let period = self
+            .periods
+            .get(index)
+            .ok_or_else(|| Error::Backend(format!("DASH Period {index} is out of range")))?;
+        let total_duration = self.period_total_duration(index);
+        for set in &period.adaptation_sets {
+            for representation in &set.representations {
+                if representation.id == id {
+                    return resolve_selected(self, period, set, representation, total_duration);
+                }
+            }
+        }
+        Err(Error::Backend(format!(
+            "DASH representation {id} disappeared from Period {index}"
         )))
     }
 
@@ -2045,6 +2119,45 @@ mod tests {
     fn rejects_dynamic_multi_period_manifests() {
         let text = r#"<MPD type="dynamic"><Period/><Period/></MPD>"#;
         assert!(DashManifest::parse(&base(), text).is_err());
+    }
+
+    #[test]
+    fn selects_periods_of_a_dynamic_multi_period_manifest() {
+        let text = r#"<MPD type="dynamic" minimumUpdatePeriod="PT1S">
+          <Period id="p1" start="PT0S">
+            <AdaptationSet mimeType="video/mp4">
+              <SegmentTemplate media="p1-$Time$.m4s" initialization="init.mp4" timescale="1">
+                <SegmentTimeline><S t="0" d="2" r="1"/></SegmentTimeline>
+              </SegmentTemplate>
+              <Representation id="v1" bandwidth="1"/>
+            </AdaptationSet>
+          </Period>
+          <Period id="p2" start="PT4S">
+            <AdaptationSet mimeType="video/mp4">
+              <SegmentTemplate media="p2-$Time$.m4s" initialization="init.mp4" timescale="1">
+                <SegmentTimeline><S t="4" d="2" r="1"/></SegmentTimeline>
+              </SegmentTemplate>
+              <Representation id="v2" bandwidth="1"/>
+            </AdaptationSet>
+          </Period>
+        </MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        assert_eq!(manifest.period_count(), 2);
+        assert_eq!(manifest.period_key(0).unwrap().id.as_deref(), Some("p1"));
+        assert_ne!(manifest.period_key(0), manifest.period_key(1));
+
+        let selected = manifest.select(&[], &[]).unwrap();
+        assert_eq!(selected.id, "v2");
+        let first = manifest.select_in_period(0, None, &[], &[], None).unwrap();
+        assert_eq!(first.id, "v1");
+        assert_eq!(
+            manifest
+                .select_representation_in_period(1, "v2")
+                .unwrap()
+                .id,
+            "v2"
+        );
+        assert!(manifest.select_representation_in_period(1, "v1").is_err());
     }
 
     #[test]

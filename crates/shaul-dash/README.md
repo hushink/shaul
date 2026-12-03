@@ -61,6 +61,11 @@ backend is protocol-isolated: `shaul-core` does not depend on DASH.
   at a duration/segment limit, when the MPD becomes static, or when the Period
   ends. Constant-duration captures start at the live edge (adjusted by
   `suggestedPresentationDelay`)
+- Dynamic multi-Period manifests: each new Period is selected with the previous
+  representation id when available, must use compatible MIME/codecs and the
+  same initialization segment, and its segments are recorded in Period order.
+  Per-Period Timeline state is kept separately, so timing may restart in each
+  Period
 - `SegmentList` with optional `Initialization` and `mediaRange` byte ranges
 - `SegmentBase`/BaseURL single-object representations (the whole object is
   downloaded; `sidx` is not parsed)
@@ -83,7 +88,6 @@ These items are not implemented and do not change the currently supported
 behavior. DASH-specific follow-ups are tracked here instead of the project
 roadmap:
 
-- Dynamic multi-Period manifests and Period switching during a live capture
 - Static Periods with different initialization segments, MIME types or codecs
   (these need remuxing)
 - A `--period` option to download one Period when remuxing is not possible

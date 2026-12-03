@@ -56,6 +56,9 @@ $ shaul download https://example.com/live/manifest.mpd --live-segments 300
   `minimumUpdatePeriod` 轮询、按 presentation time 去重，并在达到时长/分片
   上限、清单变为静态或 Period 结束时停止。constant-duration 录制从 live
   edge（按 `suggestedPresentationDelay` 调整）开始
+- 动态多 Period 清单：新 Period 优先沿用之前的 Representation id，要求
+  MIME/codecs 兼容且 init 段相同，并按 Period 顺序记录分片。每个 Period 独立
+  维护 SegmentTimeline 状态，时间戳可以在新 Period 中重新开始
 - `SegmentList`，包括可选 `Initialization` 与 `mediaRange` 字节范围
 - `SegmentBase`/BaseURL 单对象 Representation（下载整个对象，不解析 `sidx`）
 - BaseURL 沿 MPD → Period → AdaptationSet → Representation 继承
@@ -74,7 +77,6 @@ $ shaul download https://example.com/live/manifest.mpd --live-segments 300
 以下项目尚未实现，不影响当前已支持的能力。DASH 专属的后续工作集中记录在
 此 crate README，而不是根 roadmap：
 
-- 动态多 Period 清单，以及直播过程中的 Period 切换
 - init/MIME/codecs 不一致的静态多 Period 清单（这些需要转封装）
 - 在无法转封装时，用 `--period` 只下载单个 Period
 - `availabilityTimeOffset`、低延迟分块和显式从 DVR 窗口起点录制

@@ -219,28 +219,32 @@ instead of producing a silent gap.
 Dynamic captures are not resumable and always start from a fresh temp directory
 and the current window. `shaul clean --orphans` removes temp files from failed
 dynamic captures as well as completed/cancelled tasks. Dynamic multi-period
-manifests, DRM, subtitles, alternate audio muxing and low-latency
-`availabilityTimeOffset` are not supported yet.
+manifests and alternate audio muxing (`--mux-audio`) are supported; DRM,
+subtitles and low-latency `availabilityTimeOffset` are not.
 
 ## Does shaul support multi-period DASH?
 
-Yes for static manifests, with a safe subset. shaul selects a representation in
-each Period (preferring the first Period's representation `id` when available),
-then concatenates the Periods in order. Every Period must have the same default
-extension and compatible MIME type/codecs, and either no initialization segment
-in all Periods or exactly the same initialization segment in every Period. The
-common init is written once.
+Yes, for static and dynamic manifests, with a safe subset. shaul selects a
+representation in each Period (preferring the previous representation `id` when
+available), then concatenates the Periods in order. Every Period must have the
+same default extension and compatible MIME type/codecs, and either no
+initialization segment in all Periods or exactly the same initialization
+segment in every Period. The common init is written once.
+
+For live multi-Period manifests, each poll records the still-available tail of
+the previous Period and the current window of any new Period. Timeline state is
+kept per Period, so timing may restart at a Period boundary.
 
 If the Periods use different init segments or codecs, shaul fails with an
 explicit error because byte-concatenating them would produce an invalid file;
-remux the media with an external tool first. Dynamic multi-period manifests and
-selection of a single Period are not supported yet.
+remux the media with an external tool first. Selecting a single Period with
+`--period` is not supported yet.
 
 ## Does shaul support DASH?
 
 Yes, through the optional `dash` feature (the CLI enables it). Point shaul at
 an HTTP(S) `.mpd` URL. It accepts static (`type="static"`) and dynamic
-(`type="dynamic"`) single-period manifests and selects the highest-bandwidth
+(`type="dynamic"`) manifests and selects the highest-bandwidth
 video representation; audio-only manifests fall back to the best audio
 representation. `--include`/`--exclude`
 globs match `id`, `mimeType`, `codecs`, `lang`, resolution or `bandwidth`.
@@ -254,11 +258,12 @@ DASH resumes VOD at segment granularity using a manifest SHA-256, the
 representation id and the segment count. Dynamic (`type="dynamic"`) manifests
 can also be recorded as bounded live captures with SegmentTemplate +
 SegmentTimeline or constant-duration SegmentTemplate + `availabilityStartTime`;
-see the live questions below. Static multi-period manifests are supported when
-all periods use compatible representations (see below). DRM
-(`ContentProtection`), dynamic multi-period manifests, subtitles, alternate
-audio muxing, `sidx` parsing, low-latency `availabilityTimeOffset` and ffmpeg
-remuxing are not supported yet. `--mirror` and the final-output content cache do not apply. Completed
+see the live questions below. Static and dynamic multi-period manifests are
+supported when all periods use compatible representations (see below), and
+`--mux-audio` remuxes a separate audio AdaptationSet through an external
+`ffmpeg`. DRM (`ContentProtection`), subtitles, `sidx` parsing and low-latency
+`availabilityTimeOffset` are not supported yet. `--mirror` and the final-output
+content cache do not apply. Completed
 segments live in `<output>.shaul.dash.parts/`; `shaul clean --orphans` removes
 that directory for completed or cancelled tasks, along with the concatenation
 `.part`.
