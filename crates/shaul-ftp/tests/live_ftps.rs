@@ -1,9 +1,10 @@
-//! Opt-in live test for explicit FTPS.
+//! Opt-in live test for explicit or implicit FTPS.
 //!
 //! Supply a public FTPS URL and run with `--ignored`:
 //!
 //! ```text
 //! $env:SHAUL_FTPS_TEST_URL = 'ftps://user:password@example.com/readme.txt'
+//! $env:SHAUL_FTPS_TEST_URL = 'ftpsi://user:password@example.com:990/readme.txt'
 //! cargo test -p shaul-ftp --test live_ftps -- --ignored --nocapture
 //! ```
 //!

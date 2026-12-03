@@ -1,18 +1,20 @@
 //! FTP support for shaul.
 //!
-//! The [`FtpParser`] turns `ftp://` and explicit `ftps://` links into a
-//! single-file [`ResourceKind::Custom`](shaul_core::ResourceKind::Custom)
-//! resource, and [`FtpBackend`] transfers it with `suppaftp`. `ftps://`
-//! upgrades both the control and data connections with `AUTH TLS`. FTP has no
-//! Range requests, so the backend is single-stream; it uses `SIZE`, `MDTM` and
-//! `REST` for conservative resume when the server supports them.
+//! The [`FtpParser`] turns `ftp://`, explicit `ftps://` and implicit
+//! `ftpsi://` links into a single-file
+//! [`ResourceKind::Custom`](shaul_core::ResourceKind::Custom) resource, and
+//! [`FtpBackend`] transfers it with `suppaftp`. `ftps://` upgrades both the
+//! control and data connections with `AUTH TLS`; `ftpsi://` starts TLS
+//! immediately and negotiates `PBSZ 0`/`PROT P` for the data connection. FTP
+//! has no Range requests, so the backend is single-stream; it uses `SIZE`,
+//! `MDTM` and `REST` for conservative resume when the server supports them.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 /// Single-stream FTP download backend.
 pub mod backend;
-/// Parser for `ftp://` links.
+/// Parser for `ftp://`, `ftps://` and `ftpsi://` links.
 pub mod parser;
 
 pub use backend::FtpBackend;

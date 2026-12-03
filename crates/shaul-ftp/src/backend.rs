@@ -11,9 +11,9 @@ use shaul_core::{
     DownloadRequest, Error, EventKind, EventSink, FileOutcome, FileResume, Resource, ResourceFile,
     ResourceKind, Result, TaskResume, Validator, VerifyMode, metrics, part_path,
 };
-use suppaftp::FtpError;
 use suppaftp::tokio::{AsyncRustlsConnector, AsyncRustlsFtpStream};
 use suppaftp::types::FileType;
+use suppaftp::{FtpError, Status};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 use tokio_util::sync::CancellationToken;
 
@@ -79,7 +79,8 @@ impl DownloadBackend for FtpBackend {
             .ok_or_else(|| Error::Backend("FTP resource has no file".to_string()))?
             .clone();
         let url = file.url.clone();
-        let secure = url.scheme().eq_ignore_ascii_case("ftps");
+        let implicit = url.scheme().eq_ignore_ascii_case("ftpsi");
+        let secure = implicit || url.scheme().eq_ignore_ascii_case("ftps");
         if !url.scheme().eq_ignore_ascii_case("ftp") && !secure {
             return Err(Error::Backend(
                 "FTP backend received a non-ftp URL".to_string(),
@@ -89,7 +90,7 @@ impl DownloadBackend for FtpBackend {
             .host_str()
             .ok_or_else(|| Error::Backend("FTP URL has no host".to_string()))?
             .to_string();
-        let port = url.port().unwrap_or(21);
+        let port = url.port().unwrap_or(if implicit { 990 } else { 21 });
         let remote_path = percent_decode_str(url.path())
             .decode_utf8()
             .map_err(|_| Error::Backend("FTP path is not valid UTF-8".to_string()))?
@@ -120,6 +121,7 @@ impl DownloadBackend for FtpBackend {
             &request,
             self.ca_certificate.as_deref(),
             secure,
+            implicit,
             &host,
             port,
             &remote_path,
@@ -300,6 +302,7 @@ impl DownloadBackend for FtpBackend {
                         &request,
                         self.ca_certificate.as_deref(),
                         secure,
+                        implicit,
                         &host,
                         port,
                         &remote_path,
@@ -438,6 +441,7 @@ async fn connect_and_probe(
     request: &DownloadRequest,
     ca_certificate: Option<&Path>,
     secure: bool,
+    implicit: bool,
     host: &str,
     port: u16,
     remote_path: &str,
@@ -452,9 +456,16 @@ async fn connect_and_probe(
             request.options.connect_timeout,
         )
         .await?;
-        AsyncRustlsFtpStream::connect_with_stream(tcp)
-            .await
-            .map_err(ftp_error)
+        if implicit {
+            let connector = tls_connector(ca_certificate)?;
+            AsyncRustlsFtpStream::connect_secure_implicit_with_stream(tcp, connector, host)
+                .await
+                .map_err(ftp_error)
+        } else {
+            AsyncRustlsFtpStream::connect_with_stream(tcp)
+                .await
+                .map_err(ftp_error)
+        }
     };
     let mut stream = tokio::time::timeout(request.options.connect_timeout, connect)
         .await
@@ -477,7 +488,20 @@ async fn connect_and_probe(
             .map_err(|error| FtpError::ConnectionError(std::io::Error::other(error.to_string())))
         })
     });
-    if secure {
+    if implicit {
+        tokio::time::timeout(request.options.timeout, async {
+            stream
+                .custom_command("PBSZ 0", &[Status::CommandOk])
+                .await?;
+            stream
+                .custom_command("PROT P", &[Status::CommandOk])
+                .await?;
+            Ok::<(), FtpError>(())
+        })
+        .await
+        .map_err(|_| Error::Backend("FTP protection negotiation timed out".to_string()))?
+        .map_err(ftp_error)?;
+    } else if secure {
         let connector = tls_connector(ca_certificate)?;
         stream = tokio::time::timeout(
             request.options.connect_timeout,
@@ -784,6 +808,7 @@ mod tests {
 
     async fn spawn_ftps_server(
         body: Vec<u8>,
+        implicit: bool,
     ) -> (
         std::net::SocketAddr,
         tempfile::TempDir,
@@ -811,19 +836,26 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
-            socket.write_all(b"220 shaul-test ready\r\n").await.unwrap();
-            let mut plain = BufReader::new(socket);
-            let mut line = String::new();
-            plain.read_line(&mut line).await.unwrap();
-            assert_eq!(line.trim().to_uppercase(), "AUTH TLS");
-            plain
-                .get_mut()
-                .write_all(b"234 AUTH TLS OK\r\n")
-                .await
-                .unwrap();
-            let socket = plain.into_inner();
-            let tls = acceptor.accept(socket).await.unwrap();
-            let mut control = BufReader::new(tls);
+            let mut control = if implicit {
+                let tls = acceptor.accept(socket).await.unwrap();
+                let mut control = BufReader::new(tls);
+                reply(&mut control, "220 shaul-test ready").await;
+                control
+            } else {
+                socket.write_all(b"220 shaul-test ready\r\n").await.unwrap();
+                let mut plain = BufReader::new(socket);
+                let mut line = String::new();
+                plain.read_line(&mut line).await.unwrap();
+                assert_eq!(line.trim().to_uppercase(), "AUTH TLS");
+                plain
+                    .get_mut()
+                    .write_all(b"234 AUTH TLS OK\r\n")
+                    .await
+                    .unwrap();
+                let socket = plain.into_inner();
+                let tls = acceptor.accept(socket).await.unwrap();
+                BufReader::new(tls)
+            };
 
             assert_eq!(read_command(&mut control).await.to_uppercase(), "PBSZ 0");
             reply(&mut control, "200 PBSZ OK").await;
@@ -936,7 +968,7 @@ mod tests {
         use std::sync::atomic::Ordering;
 
         let body = b"proxied ftps payload ".repeat(256);
-        let (ftp_address, cert_dir, server) = spawn_ftps_server(body.clone()).await;
+        let (ftp_address, cert_dir, server) = spawn_ftps_server(body.clone(), false).await;
         let (proxy, tunnels, proxy_handle) = spawn_connect_proxy().await;
         let backend = FtpBackend::new().with_ca_certificate(cert_dir.path().join("ca.pem"));
         let dir = tempfile::tempdir().unwrap();
@@ -988,12 +1020,59 @@ mod tests {
     #[tokio::test]
     async fn downloads_over_explicit_ftps_with_a_private_ca() {
         let body = b"ftps payload ".repeat(512);
-        let (address, cert_dir, server) = spawn_ftps_server(body.clone()).await;
+        let (address, cert_dir, server) = spawn_ftps_server(body.clone(), false).await;
         let backend = FtpBackend::new().with_ca_certificate(cert_dir.path().join("ca.pem"));
         let dir = tempfile::tempdir().unwrap();
         let core = CoreConfig::default();
         let options = core.resolve(dir.path(), &TaskOptions::default()).unwrap();
         let url = format!("ftps://127.0.0.1:{}/file.bin", address.port());
+        let file = ResourceFile {
+            path: "file.bin".to_string(),
+            url: url.parse().unwrap(),
+            size: None,
+            checksum: None,
+            headers: Vec::new(),
+            metadata: BTreeMap::new(),
+            use_response_filename: false,
+        };
+        let resource = Resource {
+            kind: ResourceKind::Custom {
+                protocol: FTP_PROTOCOL.to_string(),
+            },
+            name: "file.bin".to_string(),
+            files: vec![file],
+            request: RequestOptions::default(),
+            checksum: None,
+            revision: None,
+            metadata: BTreeMap::new(),
+        };
+        let request = DownloadRequest {
+            task_id: TaskId::nil(),
+            resource,
+            destination: dir.path().to_path_buf(),
+            options,
+            resume: None,
+            cancel: CancellationToken::new(),
+            events: EventSink::default(),
+            checkpoint: Arc::new(NoopCheckpoint),
+        };
+        let outcome = backend.download(request).await.unwrap();
+        let DownloadOutcome::Completed(files) = outcome else {
+            panic!("expected a completed download");
+        };
+        assert_eq!(std::fs::read(&files[0].path).unwrap(), body);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn downloads_over_implicit_ftps_with_a_private_ca() {
+        let body = b"implicit ftps payload ".repeat(512);
+        let (address, cert_dir, server) = spawn_ftps_server(body.clone(), true).await;
+        let backend = FtpBackend::new().with_ca_certificate(cert_dir.path().join("ca.pem"));
+        let dir = tempfile::tempdir().unwrap();
+        let core = CoreConfig::default();
+        let options = core.resolve(dir.path(), &TaskOptions::default()).unwrap();
+        let url = format!("ftpsi://127.0.0.1:{}/file.bin", address.port());
         let file = ResourceFile {
             path: "file.bin".to_string(),
             url: url.parse().unwrap(),

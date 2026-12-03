@@ -12,10 +12,12 @@ use url::Url;
 pub const FTP_PROTOCOL: &str = "ftp";
 
 fn is_ftp_scheme(scheme: &str) -> bool {
-    scheme.eq_ignore_ascii_case(FTP_PROTOCOL) || scheme.eq_ignore_ascii_case("ftps")
+    scheme.eq_ignore_ascii_case(FTP_PROTOCOL)
+        || scheme.eq_ignore_ascii_case("ftps")
+        || scheme.eq_ignore_ascii_case("ftpsi")
 }
 
-/// Parser for `ftp://` and explicit `ftps://` links.
+/// Parser for `ftp://`, explicit `ftps://` and implicit `ftpsi://` links.
 pub struct FtpParser;
 
 #[async_trait]
@@ -178,5 +180,23 @@ mod tests {
     #[test]
     fn supports_the_ftps_scheme() {
         assert!(FtpParser.supports(&Link::new("ftps://example.com/file").unwrap()));
+    }
+
+    #[tokio::test]
+    async fn parses_an_implicit_ftps_link() {
+        let resource = parse("ftpsi://user:secret@example.com:990/dir/file.bin")
+            .await
+            .unwrap();
+        assert_eq!(resource.files[0].url.scheme(), "ftpsi");
+        assert!(matches!(
+            &resource.request.auth,
+            Some(Auth::Basic { username, password })
+                if username == "user" && password == "secret"
+        ));
+    }
+
+    #[test]
+    fn supports_the_ftpsi_scheme() {
+        assert!(FtpParser.supports(&Link::new("ftpsi://example.com/file").unwrap()));
     }
 }

@@ -199,7 +199,7 @@ Tokio runtime.
 | ModelScope | `ms://org/repo`, `ms://datasets/org/repo`, repository URLs |
 | BitTorrent | magnet links, 40-character v1 info hashes, local `.torrent` files |
 | ED2K | `ed2k://` file links with a size and ED2K hash |
-| FTP | `ftp://user:password@example.com/path/file.bin` or `ftps://…` |
+| FTP | `ftp://user:password@example.com/path/file.bin`, `ftps://…` (explicit TLS) or `ftpsi://…` (implicit TLS) |
 | Custom protocols | `ResourceKind::Custom { protocol }` plus a custom parser/backend |
 
 Hugging Face and ModelScope links accept `--revision`, `--include` and

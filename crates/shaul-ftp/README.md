@@ -7,8 +7,8 @@
 
 FTP backend for [shaul](https://crates.io/crates/shaul).
 
-This crate adds an optional `ftp://` / `ftps://` parser and a single-stream,
-resumable FTP backend. It uses [`suppaftp`](https://crates.io/crates/suppaftp)
+This crate adds an optional `ftp://` / `ftps://` / `ftpsi://` parser and a
+single-stream, resumable FTP backend. It uses [`suppaftp`](https://crates.io/crates/suppaftp)
 and supports `SIZE`, `MDTM` and `REST` when the server provides them. FTP does
 not expose Range requests, so downloads are not segmented.
 
@@ -38,12 +38,14 @@ backend is protocol-isolated: `shaul-core` does not depend on FTP or
   checksum and size are known.
 - Global and per-task bandwidth limits apply to the FTP data stream.
 - `ftps://` enables explicit FTPS (`AUTH TLS`) on the control and data
-  connections. Certificates are verified against the operating-system trust
-  store; `FtpBackend::with_ca_certificate` (or `network.ca_certificate` in the
-  CLI) adds private PEM roots.
+  connections. `ftpsi://` selects implicit FTPS, where TLS starts on the first
+  byte (default port 990) and `PBSZ 0`/`PROT P` protect the data channel.
+  Certificates are verified against the operating-system trust store;
+  `FtpBackend::with_ca_certificate` (or `network.ca_certificate` in the CLI)
+  adds private PEM roots.
 - Control and passive-mode data connections honor `network.proxy` /
-  `no_proxy` (`http://` CONNECT or `socks5://`), including FTPS over a proxy.
-- Implicit FTPS (TLS from the first byte, typically port 990) is not enabled.
+  `no_proxy` (`http://` CONNECT or `socks5://`), including explicit and
+  implicit FTPS over a proxy.
 
 ## Live-network test
 
@@ -53,6 +55,8 @@ operating-system trust store:
 
 ```console
 $env:SHAUL_FTPS_TEST_URL = 'ftps://user:password@example.com/readme.txt'
+# Or implicit FTPS:
+$env:SHAUL_FTPS_TEST_URL = 'ftpsi://user:password@example.com:990/readme.txt'
 cargo test -p shaul-ftp --test live_ftps -- --ignored --nocapture
 ```
 

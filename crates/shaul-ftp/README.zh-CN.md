@@ -34,12 +34,14 @@ $ shaul download ftp://user:password@example.com/pub/file.bin --dir ./downloads
   并从零开始。
 - 已知校验值和文件大小时，FTP 传输也会参与可选的内容寻址缓存。
 - 全局与单任务限速会作用于 FTP 数据流。
-- `ftps://` 启用显式 FTPS（`AUTH TLS`），控制连接与数据连接都会加密。证书
+- `ftps://` 启用显式 FTPS（`AUTH TLS`），`ftpsi://` 启用隐式 FTPS（从第一个
+  字节开始 TLS，默认 990 端口，并通过 `PBSZ 0`/`PROT P` 加密数据连接）。
+  控制连接与数据连接都会加密。证书
   默认使用操作系统信任库校验；`FtpBackend::with_ca_certificate`（CLI 中的
   `network.ca_certificate`）可追加私有 PEM 根证书。
 - 控制连接与被动模式数据连接都遵循 `network.proxy` / `no_proxy`
   （`http://` CONNECT 或 `socks5://`），FTPS 也可以经代理传输。
-- 未启用隐式 FTPS（从第一个字节开始 TLS，通常为 990 端口）。
+- 显式与隐式 FTPS 均可经代理传输。
 
 ## 真实网络测试
 
