@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.1](https://github.com/hushink/shaul/compare/shaul-v3.0.0...shaul-v3.0.1) - 2026-12-03
+
+### Fixed
+
+- *(net)* keep tunneled bytes after an HTTP CONNECT response
+
 ## [3.0.0](https://github.com/hushink/shaul/compare/shaul-v2.0.0...shaul-v3.0.0) - 2026-12-03
 
 ### Added
