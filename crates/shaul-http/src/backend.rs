@@ -2122,15 +2122,7 @@ impl HttpBackend {
         }
 
         while next < file_jobs {
-            spawn_file_job(
-                &mut tasks,
-                self.clone(),
-                request,
-                &shared,
-                &cancel,
-                next,
-            )
-            .await;
+            spawn_file_job(&mut tasks, self.clone(), request, &shared, &cancel, next).await;
             next += 1;
         }
         while let Some(joined) = tasks.join_next().await {
@@ -2151,15 +2143,7 @@ impl HttpBackend {
                 }
             }
             if first_error.is_none() && !cancelled && next < total_files {
-                spawn_file_job(
-                    &mut tasks,
-                    self.clone(),
-                    request,
-                    &shared,
-                    &cancel,
-                    next,
-                )
-                .await;
+                spawn_file_job(&mut tasks, self.clone(), request, &shared, &cancel, next).await;
                 next += 1;
             }
         }

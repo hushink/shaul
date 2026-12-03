@@ -422,9 +422,7 @@ impl HubClient {
         request: &RequestOptions,
         max_bytes: usize,
     ) -> Result<T> {
-        let (value, _) = self
-            .get_json_limited_page(url, request, max_bytes)
-            .await?;
+        let (value, _) = self.get_json_limited_page(url, request, max_bytes).await?;
         Ok(value)
     }
 
@@ -606,10 +604,7 @@ fn parse_next_link(header: &str) -> Option<&str> {
             let mut pair = parameter.splitn(2, '=');
             let name = pair.next().map(str::trim).unwrap_or_default();
             let value = pair.next().map(str::trim).unwrap_or_default();
-            name.eq_ignore_ascii_case("rel")
-                && value
-                    .trim_matches('"')
-                    .eq_ignore_ascii_case("next")
+            name.eq_ignore_ascii_case("rel") && value.trim_matches('"').eq_ignore_ascii_case("next")
         });
         is_next.then_some(target)
     })
@@ -1021,8 +1016,8 @@ mod tests {
         assert!(next_page_url(&base, "not a link header").unwrap().is_none());
     }
 
-    async fn spawn_paginated_tree_server()
-    -> (Url, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    async fn spawn_paginated_tree_server() -> (Url, std::sync::Arc<std::sync::atomic::AtomicUsize>)
+    {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 

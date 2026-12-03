@@ -431,9 +431,7 @@ fn is_windows_reserved_name(stem: &str) -> bool {
             && stem.as_bytes()[3] != b'0')
 }
 
-fn validate_torrent_paths(
-    info: &ValidatedTorrentMetaV1Info<ByteBufOwned>,
-) -> Result<()> {
+fn validate_torrent_paths(info: &ValidatedTorrentMetaV1Info<ByteBufOwned>) -> Result<()> {
     for file in info.iter_file_details() {
         let mut components = 0_usize;
         for component in file.filename.iter_components() {
@@ -572,9 +570,30 @@ mod tests {
     #[test]
     fn rejects_components_that_windows_could_interpret_as_paths_or_devices() {
         for component in [
-            "", ".", "..", "C:", "C:evil", "evil:stream", "bad<name", "bad>name", "bad|name",
-            "bad?name", "bad*name", "bad\"name", "bad/name", "bad\\name", "line\nbreak", "CON",
-            "con.txt", "NUL", "Com1.log", "LPT9", "name.", "name ", "CONIN$", "CONOUT$",
+            "",
+            ".",
+            "..",
+            "C:",
+            "C:evil",
+            "evil:stream",
+            "bad<name",
+            "bad>name",
+            "bad|name",
+            "bad?name",
+            "bad*name",
+            "bad\"name",
+            "bad/name",
+            "bad\\name",
+            "line\nbreak",
+            "CON",
+            "con.txt",
+            "NUL",
+            "Com1.log",
+            "LPT9",
+            "name.",
+            "name ",
+            "CONIN$",
+            "CONOUT$",
         ] {
             assert!(
                 validate_torrent_component(component).is_err(),
@@ -621,9 +640,7 @@ mod tests {
         std::fs::write(&torrent_path, malicious_torrent_bytes()).unwrap();
 
         let destination = base.path().join("downloads");
-        let options = core
-            .resolve(&destination, &TaskOptions::default())
-            .unwrap();
+        let options = core.resolve(&destination, &TaskOptions::default()).unwrap();
         let resource = Resource {
             kind: ResourceKind::Custom {
                 protocol: BT_PROTOCOL.to_string(),
