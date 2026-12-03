@@ -259,6 +259,15 @@ pub fn apply_env(config: &mut Config) -> Result<()> {
     if let Some(value) = env("SHAUL_BT_INITIAL_PEERS") {
         config.bt.initial_peers = split_list(&value);
     }
+    if let Some(value) = env_parse::<u64>("SHAUL_BT_DOWNLOAD_LIMIT")? {
+        config.bt.download_limit = (value > 0).then_some(value);
+    }
+    if let Some(value) = env_parse::<u64>("SHAUL_BT_UPLOAD_LIMIT")? {
+        config.bt.upload_limit = (value > 0).then_some(value);
+    }
+    if let Some(value) = env("SHAUL_BT_PROXY") {
+        config.bt.proxy = non_empty_string(value);
+    }
 
     if let Some(value) = env("SHAUL_ED2K_SERVERS") {
         config.ed2k.servers = split_list(&value);
@@ -348,6 +357,17 @@ pub fn get_value(config: &Config, key: &str) -> Result<String> {
             .map(|value| value.to_string())
             .unwrap_or_default(),
         "bt.initial_peers" => config.bt.initial_peers.join(","),
+        "bt.download_limit" => config
+            .bt
+            .download_limit
+            .map(|value| value.to_string())
+            .unwrap_or_default(),
+        "bt.upload_limit" => config
+            .bt
+            .upload_limit
+            .map(|value| value.to_string())
+            .unwrap_or_default(),
+        "bt.proxy" => config.bt.proxy.clone().unwrap_or_default(),
         "ed2k.servers" => config.ed2k.servers.join(","),
         "ed2k.server_list" => config
             .ed2k
@@ -489,6 +509,25 @@ pub fn set_value(config: &mut Config, key: &str, value: &str) -> Result<()> {
         }
         "bt.initial_peers" => {
             config.bt.initial_peers = split_list(value);
+        }
+        "bt.download_limit" => {
+            config.bt.download_limit = if value.trim().is_empty() {
+                None
+            } else {
+                let value: u64 = parse_value(value)?;
+                (value > 0).then_some(value)
+            };
+        }
+        "bt.upload_limit" => {
+            config.bt.upload_limit = if value.trim().is_empty() {
+                None
+            } else {
+                let value: u64 = parse_value(value)?;
+                (value > 0).then_some(value)
+            };
+        }
+        "bt.proxy" => {
+            config.bt.proxy = non_empty_string(value.to_string());
         }
         "ed2k.servers" => {
             config.ed2k.servers = split_list(value);
@@ -683,6 +722,12 @@ struct PartialBt {
     peer_limit: Option<usize>,
     #[serde(default)]
     initial_peers: Option<Vec<String>>,
+    #[serde(default)]
+    download_limit: Option<u64>,
+    #[serde(default)]
+    upload_limit: Option<u64>,
+    #[serde(default)]
+    proxy: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -826,6 +871,15 @@ impl PartialConfig {
                     .map(|value| value.trim().to_string())
                     .filter(|value| !value.is_empty())
                     .collect();
+            }
+            if let Some(value) = bt.download_limit {
+                config.bt.download_limit = (value > 0).then_some(value);
+            }
+            if let Some(value) = bt.upload_limit {
+                config.bt.upload_limit = (value > 0).then_some(value);
+            }
+            if let Some(value) = bt.proxy {
+                config.bt.proxy = non_empty_string(value);
             }
         }
         if let Some(ed2k) = self.ed2k {

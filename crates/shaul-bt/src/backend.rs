@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,9 +8,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use librqbit::file_info::FileInfo;
+use librqbit::limits::LimitsConfig;
 use librqbit::{
-    AddTorrent, AddTorrentOptions, DhtSessionConfig, ListenerOptions, Session, SessionOptions,
-    SessionPersistenceConfig, TorrentStatsState,
+    AddTorrent, AddTorrentOptions, ConnectionOptions, DhtSessionConfig, ListenerOptions, Session,
+    SessionOptions, SessionPersistenceConfig, TorrentStatsState,
 };
 use shaul_core::{
     BackendCapabilities, CoreConfig, DownloadBackend, DownloadOutcome, DownloadRequest, Error,
@@ -40,7 +42,14 @@ struct BtOptions {
     persistence: bool,
     peer_limit: Option<usize>,
     initial_peers: Vec<String>,
+    download_limit: Option<u64>,
+    upload_limit: Option<u64>,
+    proxy: Option<String>,
     client_name: String,
+}
+
+fn limit_bps(value: Option<u64>) -> Option<NonZeroU32> {
+    value.and_then(|value| NonZeroU32::new(value.min(u32::MAX as u64) as u32))
 }
 
 impl BtBackend {
@@ -49,6 +58,13 @@ impl BtBackend {
     /// Construction does not create directories or validate BT-only settings,
     /// so commands such as `shaul list` have no BT-related side effects.
     pub fn new(core: &CoreConfig, bt: &BtConfig) -> Result<Self> {
+        if let Some(proxy) = &bt.proxy
+            && !proxy.starts_with("socks5://")
+        {
+            return Err(Error::Config(
+                "BitTorrent proxy must be a socks5:// URL".to_string(),
+            ));
+        }
         let state_dir = core.state_dir()?.join("bt");
         let output_root = absolute_path(&core.download.dir);
         Ok(Self {
@@ -62,6 +78,9 @@ impl BtBackend {
                 persistence: bt.persistence,
                 peer_limit: bt.peer_limit,
                 initial_peers: bt.initial_peers.clone(),
+                download_limit: bt.download_limit,
+                upload_limit: bt.upload_limit,
+                proxy: bt.proxy.clone(),
                 client_name: format!("shaul/{}", env!("CARGO_PKG_VERSION")),
             },
         })
@@ -84,6 +103,14 @@ impl BtBackend {
                         }),
                         listen: self.options.listen.then(ListenerOptions::default),
                         peer_limit: self.options.peer_limit,
+                        ratelimits: LimitsConfig {
+                            download_bps: limit_bps(self.options.download_limit),
+                            upload_bps: limit_bps(self.options.upload_limit),
+                        },
+                        connect: self.options.proxy.as_ref().map(|proxy| ConnectionOptions {
+                            proxy_url: Some(proxy.clone()),
+                            ..ConnectionOptions::default()
+                        }),
                         client_name_and_version: Some(self.options.client_name.clone()),
                         ..SessionOptions::default()
                     };
@@ -377,6 +404,31 @@ fn absolute_path(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maps_limit_values_and_validates_the_proxy_scheme() {
+        assert_eq!(limit_bps(Some(0)), None);
+        assert_eq!(limit_bps(Some(10)).map(NonZeroU32::get), Some(10));
+        assert_eq!(
+            limit_bps(Some(u64::MAX)).map(NonZeroU32::get),
+            Some(u32::MAX)
+        );
+
+        let base = tempfile::tempdir().unwrap();
+        let mut core = CoreConfig::default();
+        core.download.dir = base.path().join("downloads");
+        core.state_dir = Some(base.path().join("state"));
+
+        let http_proxy = BtConfig::builder().proxy("http://127.0.0.1:8080").build();
+        assert!(BtBackend::new(&core, &http_proxy).is_err());
+
+        let socks_proxy = BtConfig::builder()
+            .proxy("socks5://127.0.0.1:1080")
+            .download_limit(1024)
+            .upload_limit(512)
+            .build();
+        assert!(BtBackend::new(&core, &socks_proxy).is_ok());
+    }
 
     #[test]
     fn construction_does_not_create_directories() {

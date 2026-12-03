@@ -24,6 +24,8 @@ BitTorrent support for [shaul](https://github.com/hushink/shaul), built on
 - Existing destination files are never replaced unless overwrite/`--force` is set
 - Lazy session construction: creating the backend has no filesystem side effects
 - `--output` is rejected; BitTorrent always writes under a destination directory
+- Optional download/upload rate limits and a SOCKS5 peer proxy via
+  `BtConfig::download_limit`, `upload_limit` and `proxy`
 
 ## Usage
 

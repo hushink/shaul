@@ -38,7 +38,8 @@
 - CLI 增加 `--proxy`、`--no-proxy`。
 - 支持 `http://`、`https://`、`socks5://`；代理认证放在 URL 中。
 - 读取 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`，显式配置优先。
-- 首期覆盖 HTTP 与 Hub；BitTorrent DHT/UDP 代理语义不同，不在本期承诺。
+- HTTP/Hub 使用共享 reqwest 代理；BitTorrent 通过 `BtConfig::proxy` 提供
+  SOCKS5 peer TCP 代理。BitTorrent DHT/UDP 的代理语义不同，仍不在承诺范围。
 - 本地代理 e2e 测试：绝对 URI、CONNECT、认证、重定向、Hub 下载经代理。
 
 ### 限速
@@ -47,7 +48,8 @@
 - `TaskOptions.rate_limit`：额外的单任务上限；与全局上限同时生效，取较低值。
 - CLI `--limit`，复用现有字节单位解析。
 - token bucket 覆盖所有 HTTP Range 流；暂停/取消必须立即释放等待。
-- 默认不限速；先覆盖 HTTP/Hub，BitTorrent 限速后续通过 librqbit 能力补齐。
+- 默认不限速；HTTP/Hub 使用共享 token bucket，BitTorrent 通过 librqbit
+  `LimitsConfig` 提供独立的下载/上传限速。
 - 测试：吞吐不超过上限 + 容差、单任务覆盖生效、取消不挂死。
 
 ### 可替换解压器

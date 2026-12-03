@@ -19,6 +19,14 @@ pub struct BtConfig {
     pub peer_limit: Option<usize>,
     /// `ip:port` endpoints used directly as initial peers.
     pub initial_peers: Vec<String>,
+    /// Download rate limit in bytes per second.
+    pub download_limit: Option<u64>,
+    /// Upload rate limit in bytes per second. Pieces are served only while the
+    /// torrent is downloading; shaul never seeds.
+    pub upload_limit: Option<u64>,
+    /// SOCKS5 proxy URL (`socks5://[user:pass@]host:port`) for peer
+    /// connections.
+    pub proxy: Option<String>,
 }
 
 impl Default for BtConfig {
@@ -30,6 +38,9 @@ impl Default for BtConfig {
             persistence: true,
             peer_limit: None,
             initial_peers: Vec::new(),
+            download_limit: None,
+            upload_limit: None,
+            proxy: None,
         }
     }
 }
@@ -91,6 +102,24 @@ impl BtConfigBuilder {
         self
     }
 
+    /// Sets the download rate limit in bytes per second.
+    pub fn download_limit(mut self, bytes_per_second: u64) -> Self {
+        self.config.download_limit = Some(bytes_per_second);
+        self
+    }
+
+    /// Sets the upload rate limit in bytes per second.
+    pub fn upload_limit(mut self, bytes_per_second: u64) -> Self {
+        self.config.upload_limit = Some(bytes_per_second);
+        self
+    }
+
+    /// Sets the SOCKS5 proxy URL for peer connections.
+    pub fn proxy(mut self, proxy: impl Into<String>) -> Self {
+        self.config.proxy = Some(proxy.into());
+        self
+    }
+
     /// Returns the configured value.
     pub fn build(self) -> BtConfig {
         self.config
@@ -112,6 +141,9 @@ mod tests {
             .persistence(false)
             .peer_limit(4)
             .initial_peers(["1.2.3.4:6881", "5.6.7.8:6881"])
+            .download_limit(1_000_000)
+            .upload_limit(250_000)
+            .proxy("socks5://127.0.0.1:1080")
             .build();
         assert!(!config.dht);
         assert!(!config.trackers);
@@ -122,5 +154,8 @@ mod tests {
             config.initial_peers,
             vec!["1.2.3.4:6881".to_string(), "5.6.7.8:6881".to_string()]
         );
+        assert_eq!(config.download_limit, Some(1_000_000));
+        assert_eq!(config.upload_limit, Some(250_000));
+        assert_eq!(config.proxy.as_deref(), Some("socks5://127.0.0.1:1080"));
     }
 }
