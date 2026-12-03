@@ -861,9 +861,11 @@ fn tls_connector(ca_certificate: Option<&Path>) -> Result<AsyncRustlsConnector> 
                 path.display()
             ))
         })?;
-        let mut reader = std::io::BufReader::new(pem.as_slice());
+        use rustls_pki_types::CertificateDer;
+        use rustls_pki_types::pem::PemObject;
+
         let mut added = false;
-        for cert in rustls_pemfile::certs(&mut reader) {
+        for cert in CertificateDer::pem_slice_iter(&pem) {
             let cert = cert.map_err(|error| {
                 Error::Config(format!(
                     "invalid CA certificate {}: {error}",
