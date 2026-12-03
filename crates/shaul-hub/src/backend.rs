@@ -377,6 +377,9 @@ impl HubBackend {
             shaul_core::ensure_free_space(&request.destination, size)?;
         }
 
+        // One group per file keeps per-file transfer-byte progress smooth.
+        // Sharing a group across files would only expose block-granular
+        // per-item progress, which is worse for the CLI progress display.
         let group = match session.new_file_download_group() {
             Ok(builder) => builder
                 .with_token_refresh_url(token_url, headers)
