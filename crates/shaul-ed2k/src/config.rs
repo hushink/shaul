@@ -37,6 +37,9 @@ pub struct Ed2kConfig {
     /// Whether to initiate CryptLayer obfuscation for peers whose source
     /// exchange entry advertises support.
     pub obfuscation: bool,
+    /// Whether to query configured servers for sources over UDP as well as
+    /// TCP.
+    pub udp_source_query: bool,
 }
 
 impl Default for Ed2kConfig {
@@ -54,6 +57,7 @@ impl Default for Ed2kConfig {
             listen_port: 0,
             callback_timeout_secs: 30,
             obfuscation: true,
+            udp_source_query: true,
         }
     }
 }
@@ -151,6 +155,12 @@ impl Ed2kConfigBuilder {
         self
     }
 
+    /// Enables or disables UDP source queries to configured servers.
+    pub fn udp_source_query(mut self, enabled: bool) -> Self {
+        self.config.udp_source_query = enabled;
+        self
+    }
+
     /// Returns the configured value.
     pub fn build(self) -> Ed2kConfig {
         self.config
@@ -178,6 +188,17 @@ mod tests {
     fn obfuscation_defaults_on_and_builds() {
         assert!(Ed2kConfig::default().obfuscation);
         assert!(!Ed2kConfig::builder().obfuscation(false).build().obfuscation);
+    }
+
+    #[test]
+    fn udp_source_queries_default_on_and_build() {
+        assert!(Ed2kConfig::default().udp_source_query);
+        assert!(
+            !Ed2kConfig::builder()
+                .udp_source_query(false)
+                .build()
+                .udp_source_query
+        );
     }
 
     #[test]

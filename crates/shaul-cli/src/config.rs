@@ -305,6 +305,9 @@ pub fn apply_env(config: &mut Config) -> Result<()> {
     if let Some(value) = env_parse::<bool>("SHAUL_ED2K_OBFUSCATION")? {
         config.ed2k.obfuscation = value;
     }
+    if let Some(value) = env_parse::<bool>("SHAUL_ED2K_UDP_SOURCE_QUERY")? {
+        config.ed2k.udp_source_query = value;
+    }
     Ok(())
 }
 
@@ -401,6 +404,7 @@ pub fn get_value(config: &Config, key: &str) -> Result<String> {
         "ed2k.listen_port" => config.ed2k.listen_port.to_string(),
         "ed2k.callback_timeout_secs" => config.ed2k.callback_timeout_secs.to_string(),
         "ed2k.obfuscation" => config.ed2k.obfuscation.to_string(),
+        "ed2k.udp_source_query" => config.ed2k.udp_source_query.to_string(),
         "state_dir" => config
             .state_dir
             .as_ref()
@@ -575,6 +579,7 @@ pub fn set_value(config: &mut Config, key: &str, value: &str) -> Result<()> {
         "ed2k.listen_port" => config.ed2k.listen_port = parse_value(value)?,
         "ed2k.callback_timeout_secs" => config.ed2k.callback_timeout_secs = parse_value(value)?,
         "ed2k.obfuscation" => config.ed2k.obfuscation = parse_value(value)?,
+        "ed2k.udp_source_query" => config.ed2k.udp_source_query = parse_value(value)?,
         "state_dir" => {
             config.state_dir = if value.trim().is_empty() {
                 None
@@ -777,6 +782,8 @@ struct PartialEd2k {
     callback_timeout_secs: Option<u64>,
     #[serde(default)]
     obfuscation: Option<bool>,
+    #[serde(default)]
+    udp_source_query: Option<bool>,
 }
 
 impl PartialConfig {
@@ -950,6 +957,9 @@ impl PartialConfig {
             }
             if let Some(value) = ed2k.obfuscation {
                 config.ed2k.obfuscation = value;
+            }
+            if let Some(value) = ed2k.udp_source_query {
+                config.ed2k.udp_source_query = value;
             }
         }
         if let Some(value) = self.state_dir {
@@ -1198,6 +1208,17 @@ verify_aich = false
         set_value(&mut config, "ed2k.obfuscation", "false").unwrap();
         assert_eq!(get_value(&config, "ed2k.obfuscation").unwrap(), "false");
         assert!(!config.ed2k.obfuscation);
+    }
+
+    #[test]
+    fn gets_and_sets_ed2k_udp_source_query() {
+        let mut config = Config::default();
+        set_value(&mut config, "ed2k.udp_source_query", "false").unwrap();
+        assert_eq!(
+            get_value(&config, "ed2k.udp_source_query").unwrap(),
+            "false"
+        );
+        assert!(!config.ed2k.udp_source_query);
     }
 
     #[test]

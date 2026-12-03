@@ -30,6 +30,7 @@ use crate::peer::{PeerSession, PeerSessionConfig, SourceSink};
 use crate::protocol::{AichAnswerParse, FileIdentifier, LOW_ID_LIMIT};
 use crate::server::{CallbackOutcome, ServerSession, ServerSessionConfig, random_user_hash};
 use crate::server_met::read_server_met;
+use crate::udp::query_sources_udp;
 
 /// Maximum time spent waiting in a peer's upload queue.
 const QUEUE_TIMEOUT_SECS: u64 = 300;
@@ -37,6 +38,9 @@ const QUEUE_TIMEOUT_SECS: u64 = 300;
 /// How long to wait for an immediate `OP_CALLBACKFAIL` before assuming the
 /// server forwarded the request.
 const CALLBACK_FAIL_WAIT_SECS: u64 = 1;
+
+/// Time to wait for a server's UDP source reply.
+const UDP_SOURCE_TIMEOUT_SECS: u64 = 3;
 
 /// Time allowed for a peer to answer an AICH hash-set request before falling
 /// back to the legacy MD4 hash set.
@@ -215,6 +219,37 @@ impl Ed2kBackend {
                     }
                 }
                 Err(error) => tracing::warn!(%server, %error, "ED2K server query failed"),
+            }
+            if self.config.udp_source_query {
+                match query_sources_udp(
+                    server,
+                    *metadata.hash.as_bytes(),
+                    metadata.size,
+                    Duration::from_secs(UDP_SOURCE_TIMEOUT_SECS),
+                )
+                .await
+                {
+                    Ok(entries) => {
+                        for entry in entries {
+                            if let Some(address) = entry.socket_addr() {
+                                if address.port() != 0 && seen.insert(address) {
+                                    sources.push(DirectSource::plain(address));
+                                }
+                                continue;
+                            }
+                            let low = LowIdSource {
+                                client_id: entry.client_id,
+                                server,
+                            };
+                            if seen_low.insert(low) {
+                                low_sources.push(low);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        tracing::debug!(%server, %error, "ED2K server UDP source query failed");
+                    }
+                }
             }
             if sources.len() + low_sources.len() >= source_target {
                 break;
@@ -1773,6 +1808,54 @@ mod tests {
 
         let disabled = Ed2kBackend::new(&Ed2kConfig::builder().obfuscation(false).build());
         assert_eq!(disabled.obfuscation_hash(&source), None);
+    }
+
+    #[tokio::test]
+    async fn collects_sources_over_server_udp() {
+        let data: Vec<u8> = (0..1000).map(|index| (index % 251) as u8).collect();
+        let hash = *hash_bytes(&data).as_bytes();
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_port = udp.local_addr().unwrap().port();
+        assert!(udp_port > 4, "ephemeral UDP port");
+        let server = SocketAddrV4::new(Ipv4Addr::LOCALHOST, udp_port - 4);
+        let responder = tokio::spawn(async move {
+            let mut buffer = [0_u8; 64];
+            let (_, from) = udp.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(buffer[0], PROTOCOL_EDONKEY);
+            assert_eq!(buffer[1], 0x94);
+            assert_eq!(&buffer[2..18], &hash);
+            let mut response = vec![PROTOCOL_EDONKEY, 0x9B];
+            response.extend_from_slice(&hash);
+            response.push(1);
+            response.extend_from_slice(&[10, 0, 0, 1]);
+            response.extend_from_slice(&4662_u16.to_le_bytes());
+            udp.send_to(&response, from).await.unwrap();
+        });
+
+        let core = CoreConfig::default();
+        let ed2k = Ed2kConfig::builder()
+            .servers([server.to_string()])
+            .connect_timeout_secs(1)
+            .io_timeout_secs(1)
+            .build();
+        let backend = Ed2kBackend::new(&ed2k);
+        let metadata = parse_metadata(&resource(&data).metadata).unwrap();
+        let options = core
+            .resolve(Path::new("."), &TaskOptions::default())
+            .unwrap();
+        let (direct, low) = backend
+            .collect_sources(&metadata, &options, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            direct,
+            vec![DirectSource::plain(SocketAddrV4::new(
+                Ipv4Addr::new(10, 0, 0, 1),
+                4662
+            ))]
+        );
+        assert!(low.is_empty());
+        responder.await.unwrap();
     }
 
     #[test]

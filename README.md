@@ -292,9 +292,9 @@ HTTPS URLs also accept `/tree/<rev>`, `/blob/<rev>/<path>` and
   manage the list explicitly.
 - IPv4 only. LowID peers are reached through server callbacks when a reachable
   listen port is configured; peer TCP streams support eMule CryptLayer
-  obfuscation when SX2 supplies the peer's user hash. Kad, UDP source queries,
-  server-connection DH obfuscation, compression of file data and IPv6 are not
-  implemented.
+  obfuscation when SX2 supplies the peer's user hash, and configured servers
+  are also queried for sources over UDP. Kad (the DHT), server-connection DH
+  obfuscation, compression of file data and IPv6 are not implemented.
 
 ### Integrity and post-processing
 

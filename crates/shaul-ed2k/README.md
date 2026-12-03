@@ -36,6 +36,9 @@ server, and never sends source-exchange answers.
   performs the RC4 handshake before `OP_HELLO`. Inbound obfuscated connections
   (including callbacks) are detected and accepted, and peers that require
   encryption are rejected on plain connections.
+- Server UDP source queries: configured servers are also asked with
+  `OP_GLOBGETSOURCES`/`OP_GLOBGETSOURCES2` on their TCP port plus four, and
+  the returned sources are merged with TCP results. This is not Kad.
 
 ## Usage
 
@@ -70,7 +73,7 @@ CLI owns the `[ed2k]` table in `config.toml` and maps it to this type.
   `listen_port` (zero picks an ephemeral port) is reachable.
 - Server and peer TCP connections honor `network.proxy` / `no_proxy`
   (`http://` CONNECT or `socks5://`) and the global/task bandwidth limits.
-- Kad, UDP source queries, IPv6, server-connection DH obfuscation and seeding
+- Kad (the Kademlia DHT), IPv6, server-connection DH obfuscation and seeding
   are not implemented.
 - Peers may send zlib-compressed file parts; both `OP_COMPRESSEDPART` variants
   are decompressed and verified. This client never sends compressed data.
