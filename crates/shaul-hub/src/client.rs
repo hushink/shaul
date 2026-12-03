@@ -30,6 +30,27 @@ pub struct HubEntry {
     pub metadata: BTreeMap<String, String>,
 }
 
+/// Network settings the Xet client can honor. Xet owns a separate HTTP stack,
+/// so a configured proxy, no-proxy list or custom CA forces the HTTP backend.
+#[cfg(feature = "xet")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct XetSettings {
+    pub(crate) compatible: bool,
+    pub(crate) connect_timeout: Duration,
+    pub(crate) read_timeout: Duration,
+}
+
+#[cfg(feature = "xet")]
+pub(crate) fn xet_settings_for(core: &CoreConfig) -> XetSettings {
+    XetSettings {
+        compatible: core.network.proxy.is_none()
+            && core.network.no_proxy.is_none()
+            && core.network.ca_certificate.is_none(),
+        connect_timeout: Duration::from_secs(core.network.connect_timeout_secs.max(1)),
+        read_timeout: Duration::from_secs(core.network.timeout_secs.max(1)),
+    }
+}
+
 /// HTTP client, endpoint and cache configuration shared by Hub parsers and
 /// the Hub backend.
 #[derive(Clone)]
@@ -42,6 +63,8 @@ pub struct HubClient {
     global_headers: Vec<Header>,
     user_agent: String,
     timeout: Duration,
+    #[cfg(feature = "xet")]
+    xet_settings: XetSettings,
 }
 
 impl HubClient {
@@ -73,7 +96,15 @@ impl HubClient {
             global_headers: core.header_defaults()?,
             user_agent: core.network.user_agent.clone(),
             timeout: Duration::from_secs(core.network.timeout_secs.max(1)),
+            #[cfg(feature = "xet")]
+            xet_settings: xet_settings_for(core),
         })
+    }
+
+    /// Network settings Xet can honor.
+    #[cfg(feature = "xet")]
+    pub(crate) fn xet_settings(&self) -> XetSettings {
+        self.xet_settings
     }
 
     /// Configured Hugging Face endpoint.
@@ -1148,6 +1179,39 @@ mod tests {
             error.to_string().contains("too large"),
             "unexpected error: {error}"
         );
+    }
+
+    #[cfg(feature = "xet")]
+    #[test]
+    fn xet_settings_follow_the_http_network_configuration() {
+        let core = CoreConfig::default();
+        let settings = xet_settings_for(&core);
+        assert!(settings.compatible);
+        assert_eq!(settings.connect_timeout, Duration::from_secs(15));
+        assert_eq!(settings.read_timeout, Duration::from_secs(60));
+
+        let mut proxied = CoreConfig::default();
+        proxied.network.proxy = Some("http://127.0.0.1:8080".to_string());
+        assert!(!xet_settings_for(&proxied).compatible);
+
+        let mut disabled = CoreConfig::default();
+        disabled.network.proxy = Some(String::new());
+        assert!(!xet_settings_for(&disabled).compatible);
+
+        let mut no_proxy = CoreConfig::default();
+        no_proxy.network.no_proxy = Some("localhost".to_string());
+        assert!(!xet_settings_for(&no_proxy).compatible);
+
+        let mut custom_ca = CoreConfig::default();
+        custom_ca.network.ca_certificate = Some(PathBuf::from("ca.pem"));
+        assert!(!xet_settings_for(&custom_ca).compatible);
+
+        let mut timeouts = CoreConfig::default();
+        timeouts.network.connect_timeout_secs = 7;
+        timeouts.network.timeout_secs = 11;
+        let settings = xet_settings_for(&timeouts);
+        assert_eq!(settings.connect_timeout, Duration::from_secs(7));
+        assert_eq!(settings.read_timeout, Duration::from_secs(11));
     }
 
     #[test]

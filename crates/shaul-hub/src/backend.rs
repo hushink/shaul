@@ -19,6 +19,8 @@ use tokio::sync::Mutex;
 
 use crate::cache;
 use crate::client::HubClient;
+#[cfg(feature = "xet")]
+use crate::client::XetSettings;
 use crate::config::HubConfig;
 use crate::resource::{HUB_PROTOCOL, HubProvider, HubRepoType, HubResourceSpec};
 
@@ -38,8 +40,11 @@ pub struct HubBackend {
 }
 
 #[cfg(feature = "xet")]
-fn build_xet_session() -> Option<XetSession> {
-    let builder = XetSessionBuilder::new();
+fn build_xet_session(settings: XetSettings) -> Option<XetSession> {
+    let mut config = xet_runtime::config::XetConfig::new();
+    config.client.connect_timeout = settings.connect_timeout;
+    config.client.read_timeout = settings.read_timeout;
+    let builder = XetSessionBuilder::new_with_config(config);
     let builder = if let Ok(handle) = tokio::runtime::Handle::try_current() {
         builder.with_tokio_handle(handle)
     } else {
@@ -295,7 +300,27 @@ impl HubBackend {
         if !self.use_xet {
             return Ok(None);
         }
-        let Some(session) = self.xet.get_or_init(build_xet_session).as_ref() else {
+        if request.cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let settings = self.client.xet_settings();
+        if !settings.compatible {
+            tracing::debug!(
+                "Xet is disabled because a proxy, no-proxy list or custom CA is configured; using HTTP"
+            );
+            return Ok(None);
+        }
+        if request.options.rate_limit_bps().is_some()
+            || request.options.per_host_rate_limit.is_some()
+        {
+            tracing::debug!("Xet is disabled while a rate limit is configured; using HTTP");
+            return Ok(None);
+        }
+        let Some(session) = self
+            .xet
+            .get_or_init(|| build_xet_session(settings))
+            .as_ref()
+        else {
             return Ok(None);
         };
         let Some(info) = xet_file_info(file) else {
@@ -395,7 +420,17 @@ impl HubBackend {
                 }
             }
         });
-        if let Err(error) = group.download_file_to_path(info, final_path.clone()).await {
+        let download_result = tokio::select! {
+            result = group.download_file_to_path(info, final_path.clone()) => result,
+            _ = request.cancel.cancelled() => {
+                let _ = group.abort();
+                stop.cancel();
+                let _ = progress.await;
+                let _ = cache::remove_file_if_exists(&final_path).await;
+                return Err(Error::Cancelled);
+            }
+        };
+        if let Err(error) = download_result {
             let _ = group.abort();
             stop.cancel();
             let _ = progress.await;
@@ -905,6 +940,103 @@ mod xet_tests {
         assert_eq!(files[0].size, content.len() as u64);
         let written = tokio::fs::read(&files[0].path).await.unwrap();
         assert_eq!(written, content);
+        server.abort();
+    }
+
+    async fn local_xet_fixture() -> (
+        std::net::SocketAddr,
+        tokio::task::JoinHandle<()>,
+        XetFileInfo,
+        Vec<u8>,
+    ) {
+        let content = b"shaul xet cancellation fixture".repeat(64);
+        let cas_dir = tempfile::tempdir().unwrap();
+        let cas_endpoint = format!("local://{}", cas_dir.path().join("cas").display());
+        let info = upload_to_local_cas(&cas_endpoint, &content).await;
+        let (address, server) = spawn_token_server(cas_endpoint).await;
+        (address, server, info, content)
+    }
+
+    #[test]
+    fn xet_session_uses_the_network_timeouts() {
+        let settings = XetSettings {
+            compatible: true,
+            connect_timeout: Duration::from_secs(7),
+            read_timeout: Duration::from_secs(11),
+        };
+        let session = build_xet_session(settings).unwrap();
+        assert_eq!(
+            session.config().client.connect_timeout,
+            Duration::from_secs(7)
+        );
+        assert_eq!(
+            session.config().client.read_timeout,
+            Duration::from_secs(11)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancellation_stops_a_xet_download_before_writing() {
+        let (address, server, info, content) = local_xet_fixture().await;
+        let core = CoreConfig::default();
+        let hub = HubConfig::builder()
+            .hf_endpoint(format!("http://{address}"))
+            .build();
+        let client = Arc::new(HubClient::new(&core, &hub).unwrap());
+        let backend = HubBackend::with_http_and_xet(client, HttpBackend::new(&core).unwrap());
+        let destination = tempfile::tempdir().unwrap();
+        let checksum = Checksum::new(
+            ChecksumAlgorithm::Sha256,
+            hex::encode(Sha256::digest(&content)),
+        )
+        .unwrap();
+        let file = ResourceFile {
+            path: "data.bin".to_string(),
+            url: format!("http://{address}/files/data.bin").parse().unwrap(),
+            size: info.file_size,
+            checksum: Some(checksum),
+            headers: Vec::new(),
+            metadata: BTreeMap::from([("hub.xet_hash".to_string(), info.hash)]),
+            use_response_filename: false,
+        };
+        let resource = Resource {
+            kind: ResourceKind::Custom {
+                protocol: HUB_PROTOCOL.to_string(),
+            },
+            name: "org/repo".to_string(),
+            files: vec![file],
+            request: Default::default(),
+            checksum: None,
+            revision: Some("main".to_string()),
+            metadata: BTreeMap::from([
+                (META_PROVIDER.to_string(), "huggingface".to_string()),
+                (META_REPO.to_string(), "org/repo".to_string()),
+                (META_REPO_TYPE.to_string(), "model".to_string()),
+                (META_REVISION.to_string(), "main".to_string()),
+            ]),
+        };
+        let options = core
+            .resolve(destination.path(), &TaskOptions::default())
+            .unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let request = DownloadRequest {
+            task_id: TaskId::nil(),
+            resource,
+            destination: destination.path().to_path_buf(),
+            options,
+            resume: None,
+            cancel,
+            events: EventSink::default(),
+            checkpoint: Arc::new(NoopCheckpoint),
+        };
+
+        let error = backend.download(request).await.unwrap_err();
+        assert!(error.is_cancelled(), "unexpected error: {error}");
+        assert!(
+            !destination.path().join("data.bin").exists(),
+            "a cancelled Xet download must not leave a file behind"
+        );
         server.abort();
     }
 
