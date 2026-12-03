@@ -146,31 +146,31 @@ pub fn apply_env(config: &mut Config) -> Result<()> {
     if let Some(value) = env_parse::<usize>("SHAUL_FILE_JOBS")? {
         config.download.file_jobs = value.max(1);
     }
-    if let Some(value) = env_parse::<bool>("SHAUL_CONTENT_CACHE")? {
+    if let Some(value) = env_bool("SHAUL_CONTENT_CACHE")? {
         config.download.content_cache = value;
     }
     if let Some(value) = env("SHAUL_CONTENT_CACHE_DIR") {
         config.download.content_cache_dir = Some(PathBuf::from(value));
     }
-    if let Some(value) = env_parse::<bool>("SHAUL_DISK_SPACE_CHECK")? {
+    if let Some(value) = env_bool("SHAUL_DISK_SPACE_CHECK")? {
         config.download.disk_space_check = value;
     }
     if let Some(value) = env("SHAUL_SEGMENT_SIZE") {
         config.download.segment_size = parse_bytes(&value)?;
     }
-    if let Some(value) = env_parse::<bool>("SHAUL_RESUME")? {
+    if let Some(value) = env_bool("SHAUL_RESUME")? {
         config.download.resume = value;
     }
     if let Some(value) = env("SHAUL_VERIFY") {
         config.download.verify = parse_verify_mode(&value)?;
     }
-    if let Some(value) = env_parse::<bool>("SHAUL_EXTRACT")? {
+    if let Some(value) = env_bool("SHAUL_EXTRACT")? {
         config.download.extract = value;
     }
     if let Some(value) = env("SHAUL_EXTRACT_DIR") {
         config.download.extract_dir = Some(PathBuf::from(value));
     }
-    if let Some(value) = env_parse::<bool>("SHAUL_DELETE_ARCHIVE")? {
+    if let Some(value) = env_bool("SHAUL_DELETE_ARCHIVE")? {
         config.download.delete_archive = value;
     }
     if let Some(value) = env("SHAUL_STATE_DIR") {
@@ -188,7 +188,7 @@ pub fn apply_env(config: &mut Config) -> Result<()> {
     if let Some(value) = env("SHAUL_USER_AGENT") {
         config.network.user_agent = value;
     }
-    if let Some(value) = env_parse::<bool>("SHAUL_ALLOW_CROSS_ORIGIN_AUTH")? {
+    if let Some(value) = env_bool("SHAUL_ALLOW_CROSS_ORIGIN_AUTH")? {
         config.network.allow_cross_origin_auth = value;
     }
     if let Some(value) = env("SHAUL_PROXY").or_else(|| {
@@ -237,7 +237,7 @@ pub fn apply_env(config: &mut Config) -> Result<()> {
     if let Some(value) = env("SHAUL_MODELSCOPE_ENDPOINT") {
         config.hub.modelscope_endpoint = Some(value);
     }
-    if let Some(value) = env_parse::<bool>("SHAUL_HUB_USE_CACHE")? {
+    if let Some(value) = env_bool("SHAUL_HUB_USE_CACHE")? {
         config.hub.use_cache = value;
     }
     if env_flag("HF_HUB_DISABLE_XET").unwrap_or(false) {
@@ -247,16 +247,16 @@ pub fn apply_env(config: &mut Config) -> Result<()> {
         config.hub.xet = Some(value);
     }
 
-    if let Some(value) = env_parse::<bool>("SHAUL_BT_DHT")? {
+    if let Some(value) = env_bool("SHAUL_BT_DHT")? {
         config.bt.dht = value;
     }
-    if let Some(value) = env_parse::<bool>("SHAUL_BT_TRACKERS")? {
+    if let Some(value) = env_bool("SHAUL_BT_TRACKERS")? {
         config.bt.trackers = value;
     }
-    if let Some(value) = env_parse::<bool>("SHAUL_BT_LISTEN")? {
+    if let Some(value) = env_bool("SHAUL_BT_LISTEN")? {
         config.bt.listen = value;
     }
-    if let Some(value) = env_parse::<bool>("SHAUL_BT_PERSISTENCE")? {
+    if let Some(value) = env_bool("SHAUL_BT_PERSISTENCE")? {
         config.bt.persistence = value;
     }
     if let Some(value) = env_parse::<usize>("SHAUL_BT_PEER_LIMIT")? {
@@ -293,13 +293,13 @@ pub fn apply_env(config: &mut Config) -> Result<()> {
     if let Some(value) = env_parse::<u64>("SHAUL_ED2K_IO_TIMEOUT_SECS")? {
         config.ed2k.io_timeout_secs = value;
     }
-    if let Some(value) = env_parse::<bool>("SHAUL_ED2K_VERIFY_AICH")? {
+    if let Some(value) = env_bool("SHAUL_ED2K_VERIFY_AICH")? {
         config.ed2k.verify_aich = value;
     }
     if let Some(value) = env("SHAUL_ED2K_CLIENT_NAME") {
         config.ed2k.client_name = non_empty_string(value);
     }
-    if let Some(value) = env_parse::<bool>("SHAUL_ED2K_CALLBACK")? {
+    if let Some(value) = env_bool("SHAUL_ED2K_CALLBACK")? {
         config.ed2k.callback = value;
     }
     if let Some(value) = env_parse::<u16>("SHAUL_ED2K_LISTEN_PORT")? {
@@ -308,16 +308,16 @@ pub fn apply_env(config: &mut Config) -> Result<()> {
     if let Some(value) = env_parse::<u64>("SHAUL_ED2K_CALLBACK_TIMEOUT_SECS")? {
         config.ed2k.callback_timeout_secs = value;
     }
-    if let Some(value) = env_parse::<bool>("SHAUL_ED2K_OBFUSCATION")? {
+    if let Some(value) = env_bool("SHAUL_ED2K_OBFUSCATION")? {
         config.ed2k.obfuscation = value;
     }
-    if let Some(value) = env_parse::<bool>("SHAUL_ED2K_UDP_SOURCE_QUERY")? {
+    if let Some(value) = env_bool("SHAUL_ED2K_UDP_SOURCE_QUERY")? {
         config.ed2k.udp_source_query = value;
     }
-    if let Some(value) = env_parse::<bool>("SHAUL_ED2K_SERVER_OBFUSCATION")? {
+    if let Some(value) = env_bool("SHAUL_ED2K_SERVER_OBFUSCATION")? {
         config.ed2k.server_obfuscation = value;
     }
-    if let Some(value) = env_parse::<bool>("SHAUL_ED2K_KAD")? {
+    if let Some(value) = env_bool("SHAUL_ED2K_KAD")? {
         config.ed2k.kad = value;
     }
     if let Some(value) = env("SHAUL_ED2K_KAD_NODES") {
@@ -1065,6 +1065,23 @@ fn env_flag(name: &str) -> Option<bool> {
     })
 }
 
+/// Parses the usual shell-style boolean spellings instead of relying on
+/// `bool::from_str`, which only accepts `true` and `false`.
+fn parse_env_bool(name: &str, value: &str) -> Result<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(Error::Config(format!("invalid value for {name}: {value}"))),
+    }
+}
+
+fn env_bool(name: &str) -> Result<Option<bool>> {
+    match env(name) {
+        Some(value) => parse_env_bool(name, &value).map(Some),
+        None => Ok(None),
+    }
+}
+
 fn env_parse<T: FromStr>(name: &str) -> Result<Option<T>> {
     match env(name) {
         Some(value) => value
@@ -1102,6 +1119,17 @@ fn split_list(value: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boolean_env_values_accept_common_spellings() {
+        for value in ["1", "true", "TRUE", "yes", "on"] {
+            assert!(parse_env_bool("SHAUL_TEST", value).unwrap(), "{value}");
+        }
+        for value in ["0", "false", "FALSE", "no", "off"] {
+            assert!(!parse_env_bool("SHAUL_TEST", value).unwrap(), "{value}");
+        }
+        assert!(parse_env_bool("SHAUL_TEST", "maybe").is_err());
+    }
 
     #[test]
     fn file_overrides_environment_layer() {
