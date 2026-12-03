@@ -16,7 +16,7 @@ multi-protocol download engine.
 - Positioned writes into one preallocated `.part` file
 - `If-Range`, `416` and `200 + Content-Range` handling
 - Single-stream fallback when a server ignores `Range`
-- Manual redirect handling with cross-origin credential stripping
+- Manual redirect handling that keeps only safe headers across origins
 - Non-GET requests (`POST`/`PUT`/`PATCH`, ...) with an optional body; sent once
   without segmentation, resume or mirrors
 - Exact byte-range downloads via `HttpBackend::download_range`, with a
@@ -37,10 +37,10 @@ The easiest entry point is the [`shaul`](https://crates.io/crates/shaul)
 facade. To embed only the HTTP stack:
 
 ```rust,no_run
-use shaul_core::Config;
+use shaul_core::CoreConfig;
 
 fn main() -> shaul_core::Result<()> {
-    let config = Config::default();
+    let config = CoreConfig::builder().build();
     let router = shaul_http::default_router(&config)?;
     let _ = router;
     Ok(())

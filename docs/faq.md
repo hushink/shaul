@@ -123,9 +123,9 @@ downloads are not cached. `shaul stats` reports entries/bytes and
 ## Can a Hub snapshot download files in parallel?
 
 Yes. Set `download.file_jobs` (or `--file-jobs N`) to the number of files a
-multi-file task may download concurrently. The default is 1, which preserves
-the previous sequential behavior. Per-file checkpoints are merged into the
-same sidecar, so pause/resume still works across the whole task.
+multi-file task may download concurrently. The default is 4. Per-file
+checkpoints are merged into the same sidecar, so pause/resume still works
+across the whole task.
 
 ## Can I supply mirrors for a direct link?
 
@@ -133,7 +133,9 @@ Yes. Repeat `--mirror URL` (or set `TaskOptions::mirrors`) to add alternate
 full URLs for the same file. Mirrors are tried only after the primary URL
 fails. A mirror must match the primary's size and, when no checksum is known,
 must not expose a different strong ETag; incompatible mirrors are skipped with
-a warning. Cross-origin auth stripping still applies.
+a warning. Cross-origin auth stripping still applies. For DASH, each mirror is
+an alternate `.mpd` URL; the successful manifest's URL becomes the base for
+segment resolution.
 
 ## Does shaul use Hugging Face Xet?
 
@@ -143,6 +145,21 @@ through `hf-xet` (Apache-2.0) using the Hub `xet-read-token` endpoint. Auth,
 protocol or token failures fall back to the normal HTTP resolve path, so a
 missing or expired token never blocks a file that is available over HTTP.
 Direct-link Xet URLs and non-Hub providers use HTTP.
+
+Xet can be disabled with `--no-xet`, `hub.xet = false`, `SHAUL_HUB_XET=0`, or
+`HF_HUB_DISABLE_XET=1`. Plain HTTP uses the configured `HF_ENDPOINT` and
+reports byte-level progress. Xet progress is estimated from network transfer
+bytes until reconstructed blocks complete, because the Xet progress API only
+reports reconstructed bytes at block boundaries. HTTP resolve URLs are rebuilt
+from the current endpoint at run time, so changing `HF_ENDPOINT` also applies
+to tasks created earlier. If a task was started with the wrong endpoint, cancel
+it and run it again.
+
+File transfers use HTTP/1.1. Some CDNs throttle many range requests
+multiplexed over one HTTP/2 connection; HTTP/1.1 gives each segment its own
+connection. On a slow mirror, combine `--no-xet` with multiple connections,
+for example `shaul --no-xet download ... -n 16` (raise `--per-host-active` if
+you use more than 16).
 
 The Xet path currently has unit coverage for metadata/header construction and
 fallback, but no external-network test; Xet CAS downloads are verified through
@@ -154,7 +171,10 @@ Yes: plain `ftp://` links are available through the optional `ftp` feature (the
 CLI enables it). FTP has no HTTP Range semantics, so downloads are
 single-stream; resume uses `REST` plus `SIZE`/`MDTM` when the server supports
 them. FTP authentication uses Basic credentials (`--basic` or URL userinfo).
-FTPS, FTP proxies and recursive directory downloads are not enabled yet.
+`ftps://` links enable explicit FTPS with `AUTH TLS` on the control and data
+connections; verification uses the operating-system trust store plus
+`network.ca_certificate`. Implicit FTPS, FTP proxies and recursive directory
+downloads are not enabled yet.
 
 ## Does shaul support HLS?
 
@@ -216,34 +236,47 @@ instead of producing a silent gap.
 Dynamic captures are not resumable and always start from a fresh temp directory
 and the current window. `shaul clean --orphans` removes temp files from failed
 dynamic captures as well as completed/cancelled tasks. Dynamic multi-period
-manifests, DRM, subtitles, alternate audio muxing and low-latency
-`availabilityTimeOffset` are not supported yet.
+manifests and alternate audio muxing (`--mux-audio`) are supported. Static text
+and image tracks can be downloaded as sidecars with `--subtitles` and
+`--thumbnails`. DRM and low-latency `availabilityTimeOffset` are not supported.
 
 ## Does shaul support multi-period DASH?
 
-Yes for static manifests, with a safe subset. shaul selects a representation in
-each Period (preferring the first Period's representation `id` when available),
-then concatenates the Periods in order. Every Period must have the same default
-extension and compatible MIME type/codecs, and either no initialization segment
-in all Periods or exactly the same initialization segment in every Period. The
-common init is written once.
+Yes, for static and dynamic manifests, with a safe subset. shaul selects a
+representation in each Period (preferring the previous representation `id` when
+available), then concatenates the Periods in order. Every Period must have the
+same default extension and compatible MIME type/codecs, and either no
+initialization segment in all Periods or exactly the same initialization
+segment in every Period. The common init is written once.
 
-If the Periods use different init segments or codecs, shaul fails with an
-explicit error because byte-concatenating them would produce an invalid file;
-remux the media with an external tool first. Dynamic multi-period manifests and
-selection of a single Period are not supported yet.
+For live multi-Period manifests, each poll records the still-available tail of
+the previous Period and the current window of any new Period. Timeline state is
+kept per Period, so timing may restart at a Period boundary.
+
+If the Periods use different init segments, MIME types or codecs, shaul fails
+with an explicit error because byte-concatenating them would produce an
+invalid file. Pass `--remux-periods` (or `TaskOptions::remux_periods`) to
+download each Period separately and join them with an external `ffmpeg` stream
+copy; this requires `ffmpeg` and does not re-encode incompatible codecs.
+Alternatively, select one Period with `--period <Period@id|1-based index>`
+(also `TaskOptions::period`), which downloads only that Period's video and,
+with `--mux-audio`, audio from the same Period. `--period` is only valid for
+static manifests; live captures cannot select a Period.
 
 ## Does shaul support DASH?
 
 Yes, through the optional `dash` feature (the CLI enables it). Point shaul at
 an HTTP(S) `.mpd` URL. It accepts static (`type="static"`) and dynamic
-(`type="dynamic"`) single-period manifests and selects the highest-bandwidth
+(`type="dynamic"`) manifests and selects the highest-bandwidth
 video representation; audio-only manifests fall back to the best audio
 representation. `--include`/`--exclude`
 globs match `id`, `mimeType`, `codecs`, `lang`, resolution or `bandwidth`.
 SegmentTemplate (constant duration, `endNumber` or SegmentTimeline),
 SegmentList and SegmentBase/BaseURL single-object representations are
-supported, including BaseURL inheritance and byte ranges. Initialization and media segments
+supported, including BaseURL inheritance and byte ranges. When
+`SegmentBase@indexRange` is present, the `sidx` is fetched with a Range
+request and expanded into byte-range subsegments (including the
+`Initialization` range). Initialization and media segments
 download concurrently through the shared HTTP stack and are concatenated into
 one `.mp4` or `.webm` file.
 
@@ -251,22 +284,35 @@ DASH resumes VOD at segment granularity using a manifest SHA-256, the
 representation id and the segment count. Dynamic (`type="dynamic"`) manifests
 can also be recorded as bounded live captures with SegmentTemplate +
 SegmentTimeline or constant-duration SegmentTemplate + `availabilityStartTime`;
-see the live questions below. Static multi-period manifests are supported when
-all periods use compatible representations (see below). DRM
-(`ContentProtection`), dynamic multi-period manifests, subtitles, alternate
-audio muxing, `sidx` parsing, low-latency `availabilityTimeOffset` and ffmpeg
-remuxing are not supported yet. `--mirror` and the final-output content cache do not apply. Completed
+see the live questions below. Static and dynamic multi-period manifests are
+supported when all periods use compatible representations (see below), and
+`--mux-audio` remuxes a separate audio AdaptationSet through an external
+`ffmpeg`. `--subtitles` downloads static text AdaptationSets as sidecar files
+named `<output>.<lang>.<ext>`, and `--thumbnails` saves image segments under
+`<output>.thumbnails/`. DRM (`ContentProtection`) and low-latency
+`availabilityTimeOffset` are not supported yet. `--mirror` URLs are alternate
+DASH manifest sources; `xlink:href` references are resolved while loading the
+manifest. The final-output content cache does not apply. Completed
 segments live in `<output>.shaul.dash.parts/`; `shaul clean --orphans` removes
 that directory for completed or cancelled tasks, along with the concatenation
 `.part`.
 
 ## Does BitTorrent seed after completion?
 
-No. shaul is leech-only: it responds to uploads while downloading, then pauses
-the torrent after completion. Piece state and fastresume data are owned by
-librqbit under `<state_dir>/bt`. Existing destination files are never replaced
-unless `--force`/`--overwrite` is passed; resume normally works through
-librqbit's persisted state.
+No. shaul is leech-only by default: piece uploads are disabled and the torrent
+is paused after completion. Set `bt.upload = true` (or
+`BtConfig::upload(true)`) to serve pieces while downloading. Piece state and
+fastresume data are owned by librqbit under `<state_dir>/bt`. Existing
+destination files are never replaced unless `--force`/`--overwrite` is passed;
+resume normally works through librqbit's persisted state.
+
+## Does ED2K upload or seed?
+
+No. The ED2K backend is strictly download-only: file, hash-set and upload
+requests from peers are refused with `OP_FILEREQANSNOFIL`, files are never
+offered to servers or peers, and source-exchange answers are never sent. It
+uses only the configured server list and downloads from dialable IPv4 peers;
+AICH block repair re-downloads corrupt blocks and uploads nothing.
 
 ## How do `add`, `run`, `pause` and `resume` interact?
 
@@ -326,13 +372,15 @@ and telemetry examples.
 Yes in the 1.1 line:
 
 - `network.proxy` / `--proxy` accepts `http://`, `https://` and `socks5://`.
-  Set it to an empty string to bypass environment proxies and connect
-  directly.
+  HTTP/Hub and HLS/DASH use `reqwest`; ED2K server/peer connections use
+  `http://` CONNECT or `socks5://`; BitTorrent uses `bt.proxy` with
+  `socks5://`. Set the shared proxy to an empty string to bypass environment
+  proxies and connect directly.
 - `network.no_proxy` / `--no-proxy` is a comma-separated bypass list.
 - `network.ca_certificate` / `--cacert` adds PEM root certificates for
   private or corporate HTTPS endpoints.
-- `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` are read by
-  `Config::load`; explicit config and CLI values win.
+- `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` are read by the CLI
+  configuration layering; explicit config and CLI values win.
 - `download.rate_limit` sets a global bytes-per-second cap.
 - `download.per_host_rate_limit` / `--per-host-limit` adds a cap shared by all
   transfers to one host.
@@ -344,10 +392,13 @@ Yes in the 1.1 line:
   `download.file_jobs`; the connection budget still applies across all files.
   Hub metadata requests and FTP transfers are not counted.
 
-The proxy covers HTTP/Hub metadata and file transfers. FTP and BitTorrent
-traffic are not proxied, and BitTorrent rate limiting is not part of this
-slice. The library does not read environment variables unless the caller uses
-`Config::load`; `Config::default()` requires the caller to fill these fields.
+The proxy covers HTTP/Hub, ED2K server and peer TCP, FTP control and
+passive-mode data connections, and the BitTorrent peer TCP transport
+(`bt.proxy`). BitTorrent DHT/UDP traffic does not follow a SOCKS TCP proxy.
+Rate limits cover HTTP/Hub, ED2K, FTP and BitTorrent; implicit FTPS is not
+implemented yet. The library facade does not read config files or environment variables;
+only the CLI does. Library callers fill the fields they need with the config
+builders or their own deserialization.
 
 ## What do the JSON outputs contain?
 

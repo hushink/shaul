@@ -38,6 +38,33 @@ $ shaul download https://example.com/live/manifest.mpd --live-duration 10m
 $ shaul download https://example.com/live/manifest.mpd --live-segments 300
 ```
 
+按 `Period@id` 或 1 起始的位置只下载静态多 Period 清单中的一个 Period。
+当整个拼接需要转封装时，这是可用的回退方案：
+
+```console
+$ shaul download https://example.com/video/manifest.mpd --period p2
+$ shaul download https://example.com/video/manifest.mpd --period 2
+```
+
+当各 Period 的 init 段、MIME 类型或 codecs 不一致时，可用
+`--remux-periods` 分别下载每个 Period，再通过外部 `ffmpeg` 流拷贝拼接：
+
+```console
+$ shaul download https://example.com/video/manifest.mpd --remux-periods
+```
+
+把静态文本轨下载为输出文件旁边的 sidecar 文件：
+
+```console
+$ shaul download https://example.com/video/manifest.mpd --subtitles
+```
+
+把静态图片轨（缩略图）下载到 sidecar 目录：
+
+```console
+$ shaul download https://example.com/video/manifest.mpd --thumbnails
+```
+
 `DashParser` 与 `DashBackend` 也可以注册到自定义 router。后端与协议解耦：
 `shaul-core` 不依赖 DASH。
 
@@ -47,7 +74,11 @@ $ shaul download https://example.com/live/manifest.mpd --live-segments 300
   （`type="dynamic"`）清单
 - 默认选择最高码率的视频 Representation；纯音频清单回退到最佳音频
 - 静态多 Period 清单在 MIME/codecs 一致、且所有 Period 都没有 init 或使用
-  同一 init 时按顺序拼接；公共 init 只写一次
+  同一 init 时按顺序拼接；公共 init 只写一次。Period 互不兼容时，可用
+  `--period <id|1 起始索引>` 只下载其中一个 Period；`--mux-audio` 会从同一个
+  Period 选择音轨。也可以用 `--remux-periods`（或
+  `TaskOptions::remux_periods`）把每个 Period 下载到独立临时目录，再用外部
+  `ffmpeg` 流拷贝拼接。直播录制不支持 Period 选择
 - `SegmentTemplate`：`$Number$`、`$Time$`、`$RepresentationID$`、
   `$Bandwidth$`、`%0Nd` 补零、constant `duration`、`endNumber` 或
   `SegmentTimeline`（非负重复次数）
@@ -56,28 +87,52 @@ $ shaul download https://example.com/live/manifest.mpd --live-segments 300
   `minimumUpdatePeriod` 轮询、按 presentation time 去重，并在达到时长/分片
   上限、清单变为静态或 Period 结束时停止。constant-duration 录制从 live
   edge（按 `suggestedPresentationDelay` 调整）开始
+- 动态多 Period 清单：新 Period 优先沿用之前的 Representation id，要求
+  MIME/codecs 兼容且 init 段相同，并按 Period 顺序记录分片。每个 Period 独立
+  维护 SegmentTimeline 状态，时间戳可以在新 Period 中重新开始
 - `SegmentList`，包括可选 `Initialization` 与 `mediaRange` 字节范围
-- `SegmentBase`/BaseURL 单对象 Representation（下载整个对象，不解析 `sidx`）
+- `SegmentBase`/BaseURL 单对象 Representation。存在
+  `SegmentBase@indexRange` 时，后端用 Range 请求抓取 `sidx`，把媒体引用展开为
+  字节范围子分片，并单独下载 `Initialization` 范围，因此对象内部也能进行
+  分片级续传。层级索引引用或无法读取的索引会回退为下载整个对象
 - BaseURL 沿 MPD → Period → AdaptationSet → Representation 继承
 - 通过共享 HTTP 后端并发下载分片，代理、认证、超时、重试、限速和连接预算
   都生效
 - 点播分片级续传：暂停或失败后复用已完成分片文件（动态录制不可续传）
+- 可选的点播与有界直播交替音轨混流：`--mux-audio`（或
+  `TaskOptions::mux_audio`）会把最佳音频 AdaptationSet 下载到独立的可续传
+  临时目录，并通过外部 `ffmpeg` 与视频混流（`SHAUL_FFMPEG` 可覆盖可执行文件
+  路径）；`--audio-include` / `--audio-exclude` 可按 Representation id、
+  Adaptation id、MIME、codecs、语言、分辨率或码率选择音轨。直播会同时录制
+  音视频窗口，停止后混流
+- 静态清单可选字幕 sidecar：`--subtitles`（或 `TaskOptions::subtitles`）
+  会把每个文本 AdaptationSet 下载为 `<output>.<lang>.<ext>`（`vtt`、
+  `ttml`、`srt` 等）。跨 Period 按 AdaptationSet id、再按语言匹配；每个
+  AdaptationSet 选择最高码率的 Representation，标签重复时追加数字后缀。
+  直播录制不包含字幕
+- 静态清单可选缩略图 sidecar：`--thumbnails`（或
+  `TaskOptions::thumbnails`）会把每个图片 AdaptationSet 写入
+  `<output>.thumbnails/NNNNN.jpg`（`png`、`webp` 等）。多个图片轨使用
+  `<output>.thumbnails.<label>/`。图片分片保持独立文件，不做拼接。直播录制
+  不包含缩略图
+- `--mirror` URL 作为备用清单源：先请求主清单，失败后按顺序尝试镜像，分片
+  相对于成功的清单 URL 解析。跨源镜像只接收安全允许列表中的请求头，默认不会
+  收到主清单的自定义头或凭据，除非开启 `allow_cross_origin_auth`
+- 加载清单时会解析 Period、AdaptationSet、Representation 等元素上的
+  `xlink:href`。相对 URL 相对于引用它的文档解析；跨源 XLink 文档默认不会
+  收到主清单凭据。`actuate="onRequest"`、MPD 级 XLink、XLink 元素带本地内容
+  以及超过 8 层的嵌套都会被拒绝
 
 ## TODO / future work
 
 以下项目尚未实现，不影响当前已支持的能力。DASH 专属的后续工作集中记录在
 此 crate README，而不是根 roadmap：
 
-- 动态多 Period 清单，以及直播过程中的 Period 切换
-- init/MIME/codecs 不一致的静态多 Period 清单（这些需要转封装）
-- 在无法转封装时，用 `--period` 只下载单个 Period
+- 无法通过 ffmpeg 流拷贝拼接、必须重新编码的 Period codecs（
+  `--remux-periods` 只做流拷贝，不转码）
 - `availabilityTimeOffset`、低延迟分块和显式从 DVR 窗口起点录制
-- DRM（`ContentProtection`、CENC）与 `xlink:href`
-- 字幕、缩略图、交替音轨混流和多音轨选择
-- ffmpeg 转封装
-- `sidx` 解析和分片内字节级续传
+- DRM（`ContentProtection`、CENC）
 - 最终输出的内容寻址缓存
-- `--mirror` 支持（当前 DASH 任务会忽略）
 
 输出扩展名：WebM Representation 为 `.webm`，其余为 `.mp4`。`--output` 优先。
 
@@ -88,6 +143,12 @@ $ shaul download https://example.com/live/manifest.mpd --live-segments 300
 - 已完成分片存放在 `<output>.shaul.dash.parts/`，通过
   `<output>.shaul.part` 拼接；成功后删除临时目录。已完成或已取消任务遗留的
   目录及拼接 `.part` 可由 `shaul clean --orphans` 清理。
+- 使用 `--remux-periods` 时，每个静态 Period 下载到
+  `<output>.shaul.dash.parts/period-NNNNN/`（音轨在
+  `period-NNNNN.audio/`），生成 `period-NNNNN.<ext>`，最后由 ffmpeg 拼接为
+  最终输出。
+- 缩略图与字幕分片同样下载到 `<output>.shaul.dash.parts/` 下，主输出写完后
+  移动到各自的 sidecar 位置。续传会复用已完成的 sidecar 分片。
 - 跨源清单和分片 URL 默认剥离敏感请求头，除非开启
   `allow_cross_origin_auth`。
 - 当清单使用独立音频 AdaptationSet 时，视频 Representation 会产出无音轨的

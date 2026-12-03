@@ -34,8 +34,13 @@ HTTPS URLs also accept `/tree/<rev>`, `/blob/<rev>/<path>`,
 - Hardlink-or-copy from cache blobs into the destination
 - Include/exclude globs for selecting files
 - Optional Hugging Face Xet downloads through the `xet` feature, with HTTP
-  fallback when token or CAS operations fail
+  fallback when token or CAS operations fail. `HubConfig::xet` (or the
+  `HF_HUB_DISABLE_XET` / `SHAUL_HUB_XET` environment variables) can disable it
 - Xet is skipped when checksum verification is required but no checksum is known
+- Xet progress is estimated from network transfer bytes until reconstructed
+  blocks complete
+- HTTP download URLs are rebuilt from the configured endpoint at run time, so a
+  changed endpoint applies to tasks created earlier
 - Rejection of unsafe repository paths and file names before joining or caching
 - Provider credentials resolved at run time and never written to task sidecars
 

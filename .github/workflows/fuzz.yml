@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [hls_playlist, dash_mpd, sidecar_json]
+        target: [hls_playlist, dash_mpd, sidecar_json, ed2k_link, ed2k_wire, ed2k_messages]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly

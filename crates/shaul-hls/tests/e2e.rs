@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use aes::Aes128;
 use cbc::cipher::{Array, BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
-use shaul_core::{Config, DownloadEngine, Link, SidecarStore, TaskOptions, TaskState};
+use shaul_core::{CoreConfig, DownloadEngine, Link, SidecarStore, TaskOptions, TaskState};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -316,8 +316,8 @@ async fn respond(socket: &mut TcpStream, status: &str, body: &[u8]) {
     let _ = socket.shutdown().await;
 }
 
-fn test_config(dir: &Path) -> Config {
-    let mut config = Config::default();
+fn test_config(dir: &Path) -> CoreConfig {
+    let mut config = CoreConfig::default();
     config.state_dir = Some(dir.join("state"));
     config.download.dir = dir.join("downloads");
     config.download.connections = 2;
@@ -328,7 +328,7 @@ fn test_config(dir: &Path) -> Config {
     config
 }
 
-fn engine(config: &Config) -> DownloadEngine {
+fn engine(config: &CoreConfig) -> DownloadEngine {
     let router = shaul_hls::default_router(config).unwrap();
     let store = Arc::new(SidecarStore::new(config.state_dir().unwrap()).unwrap());
     DownloadEngine::new(Arc::new(router), store, config.clone())
@@ -927,6 +927,84 @@ async fn live_capture_requires_a_limit() {
 
     let requests = server.take_requests();
     assert!(!requests.iter().any(|path| path == "/live-102.ts"));
+}
+
+#[tokio::test]
+async fn resume_keeps_the_stored_output_path_when_rename_is_enabled() {
+    let server = HlsServer::spawn(Some("/seg-002.ts")).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let engine = engine(&config);
+
+    let task = engine
+        .add(
+            Link::new(server.url("/master.m3u8")).unwrap(),
+            config.download.dir.clone(),
+            TaskOptions {
+                connections: Some(1),
+                rename_on_conflict: true,
+                ..TaskOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(engine.run_task(task.id).await.is_err());
+    let task = engine.status(task.id).await.unwrap();
+    assert_eq!(task.state, TaskState::Failed);
+
+    let temp_dir = config.download.dir.join("master.ts.shaul.hls.parts");
+    let mut completed = Vec::new();
+    if let Ok(mut entries) = tokio::fs::read_dir(&temp_dir).await {
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if name.starts_with("segment-") {
+                completed.push(name.to_string());
+            }
+        }
+    }
+    assert!(
+        !completed.is_empty(),
+        "at least one segment should have completed before the failure"
+    );
+    tokio::fs::write(config.download.dir.join("master.ts"), b"existing")
+        .await
+        .unwrap();
+
+    let _ = server.take_requests();
+    engine.resume(task.id).await.unwrap();
+    let task = engine.run_task(task.id).await.unwrap();
+    assert_eq!(task.state, TaskState::Completed);
+    assert!(
+        !config.download.dir.join("master-1.ts").exists(),
+        "resume must keep the stored output path instead of renaming"
+    );
+    assert_eq!(
+        tokio::fs::read(config.download.dir.join("master.ts"))
+            .await
+            .unwrap(),
+        [1u8; 4096]
+            .into_iter()
+            .chain([2u8; 4096])
+            .chain([3u8; 4096])
+            .collect::<Vec<_>>()
+    );
+
+    let requests = server.take_requests();
+    for name in &completed {
+        let index = name
+            .strip_prefix("segment-")
+            .and_then(|name| name.strip_suffix(".bin"))
+            .and_then(|name| name.parse::<usize>().ok())
+            .unwrap();
+        let path = format!("/seg-{index:03}.ts");
+        assert!(
+            !requests.iter().any(|request| request == &path),
+            "{path} should not be requested again"
+        );
+    }
 }
 
 #[tokio::test]

@@ -8,12 +8,12 @@ use async_trait::async_trait;
 use base64::Engine;
 use futures_util::StreamExt;
 use reqwest::header::{
-    ACCEPT_ENCODING, AUTHORIZATION, COOKIE, HeaderMap, HeaderName, HeaderValue, LOCATION,
+    ACCEPT_ENCODING, AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, LOCATION,
 };
 use reqwest::redirect::Policy;
 use reqwest::{Client, Method, Response, StatusCode};
 use shaul_core::{
-    BackendCapabilities, ByteRange, Checksum, ChecksumAlgorithm, Config, ContentCache,
+    BackendCapabilities, ByteRange, Checksum, ChecksumAlgorithm, ContentCache, CoreConfig,
     DownloadBackend, DownloadOutcome, DownloadRequest, Error, EventKind, EventSink, FileOutcome,
     FileResume, Header, ProxySetting, ResolvedOptions, Resource, ResourceFile, ResourceKind,
     Result, ResumeCheckpoint, TaskId, TaskResume, Telemetry, Validator, VerifyMode,
@@ -76,9 +76,14 @@ pub struct HttpBackend {
 impl HttpBackend {
     /// Build a backend using the connection, proxy and user-agent settings
     /// from `config`.
-    pub fn new(config: &Config) -> Result<Self> {
+    pub fn new(config: &CoreConfig) -> Result<Self> {
+        // Bulk file transfers use HTTP/1.1. Some CDNs (notably the Hugging
+        // Face mirror -> Xet CAS bridge path) throttle many range requests
+        // multiplexed on one HTTP/2 connection; HTTP/1.1 gives each segment
+        // its own connection and is substantially faster there.
         let mut builder = Client::builder()
             .redirect(Policy::none())
+            .http1_only()
             .connect_timeout(Duration::from_secs(
                 config.network.connect_timeout_secs.max(1),
             ))
@@ -162,10 +167,9 @@ impl HttpBackend {
             .clone()
             .or_else(|| file.checksum.clone());
         let single_shot = !request.options.request.is_replay_safe();
-        if single_shot
-            && let Some(outcome) = self.completed_outcome(request, file, task_resume).await?
-        {
-            // A finished non-GET task must not send its request again.
+        // A completed manifest whose output still exists needs no network
+        // round trip at all, including for replay-safe GET requests.
+        if let Some(outcome) = self.completed_outcome(request, file, task_resume).await? {
             return Ok(outcome);
         }
         if single_shot && !request.options.mirrors.is_empty() {
@@ -204,7 +208,9 @@ impl HttpBackend {
             } else {
                 // A mirror on another origin must not receive the primary
                 // URL's credentials or credential-bearing file headers.
-                candidate.headers.retain(|header| !header.is_sensitive());
+                candidate
+                    .headers
+                    .retain(|header| shaul_core::is_cross_origin_safe_header(&header.name));
                 mirror_request = {
                     let mut filtered = request.clone();
                     filtered.options.request = request.options.request.for_origin(&file.url, url);
@@ -1298,11 +1304,7 @@ impl HttpBackend {
                         ));
                     }
                     if !options.request.allow_cross_origin_auth {
-                        for name in options.request.sensitive_header_names() {
-                            headers.remove(name.as_str());
-                        }
-                        headers.remove(AUTHORIZATION);
-                        headers.remove(COOKIE);
+                        shaul_core::strip_cross_origin_headers(&mut headers);
                     }
                 }
                 if switch_to_get {
@@ -1533,11 +1535,14 @@ impl HttpBackend {
                 .await
             {
                 Ok(()) => {
-                    let _guard = checkpoint_lock.lock().await;
                     // Make the bytes durable before the sidecar claims them.
+                    // sync_all only needs the file handle, so run it before
+                    // taking the checkpoint lock that serializes manifest
+                    // writes across segment workers.
                     part.sync_all()
                         .await
                         .map_err(|error| FetchError::Fatal(Error::Io(error)))?;
+                    let _guard = checkpoint_lock.lock().await;
                     let snapshot = {
                         let mut state = resume_state.lock().await;
                         if let Some(entry) = state.files.get_mut(key) {
@@ -2075,11 +2080,27 @@ impl HttpBackend {
     async fn download_concurrent(&self, request: &DownloadRequest) -> Result<DownloadOutcome> {
         let shared = Arc::new(Mutex::new(request.resume.clone().unwrap_or_default()));
         let cancel = request.cancel.child_token();
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(
-            request.options.file_jobs.max(1),
-        ));
-        let mut tasks = tokio::task::JoinSet::new();
-        for (index, file) in request.resource.files.iter().cloned().enumerate() {
+        let total_files = request.resource.files.len();
+        let file_jobs = request.options.file_jobs.max(1).min(total_files);
+        let mut tasks: tokio::task::JoinSet<Result<(usize, FileOutcome)>> =
+            tokio::task::JoinSet::new();
+        let mut outcomes: Vec<Option<FileOutcome>> = (0..total_files).map(|_| None).collect();
+        let mut next = 0_usize;
+        let mut first_error = None;
+        let mut cancelled = false;
+
+        // A windowed JoinSet keeps at most `file_jobs` request copies alive;
+        // cloning the whole request for every file up front is quadratic in
+        // the file count for large repositories.
+        async fn spawn_file_job(
+            tasks: &mut tokio::task::JoinSet<Result<(usize, FileOutcome)>>,
+            backend: HttpBackend,
+            request: &DownloadRequest,
+            shared: &Arc<Mutex<TaskResume>>,
+            cancel: &CancellationToken,
+            index: usize,
+        ) {
+            let file = request.resource.files[index].clone();
             let key = file.url.as_str().to_string();
             let mut local = TaskResume::default();
             if let Some(stored) = shared.lock().await.files.get(&key).cloned() {
@@ -2092,14 +2113,7 @@ impl HttpBackend {
                 inner: request.checkpoint.clone(),
             });
             file_request.checkpoint = checkpoint.clone();
-            let backend = self.clone();
-            let permit = semaphore.clone();
             tasks.spawn(async move {
-                let _permit = permit
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| Error::Other("file job semaphore closed".to_string()))?;
-                let mut local = local;
                 let outcome = backend
                     .download_file(&file_request, &file, &mut local)
                     .await?;
@@ -2108,10 +2122,10 @@ impl HttpBackend {
             });
         }
 
-        let mut outcomes: Vec<Option<FileOutcome>> =
-            (0..request.resource.files.len()).map(|_| None).collect();
-        let mut first_error = None;
-        let mut cancelled = false;
+        while next < file_jobs {
+            spawn_file_job(&mut tasks, self.clone(), request, &shared, &cancel, next).await;
+            next += 1;
+        }
         while let Some(joined) = tasks.join_next().await {
             match joined {
                 Ok(Ok((index, outcome))) => outcomes[index] = Some(outcome),
@@ -2128,6 +2142,10 @@ impl HttpBackend {
                         .get_or_insert_with(|| Error::Other(format!("file job failed: {error}")));
                     cancel.cancel();
                 }
+            }
+            if first_error.is_none() && !cancelled && next < total_files {
+                spawn_file_job(&mut tasks, self.clone(), request, &shared, &cancel, next).await;
+                next += 1;
             }
         }
         if let Some(error) = first_error {
@@ -2441,7 +2459,7 @@ async fn sleep_or_cancel(duration: Duration, cancel: &CancellationToken) -> Resu
     }
 }
 
-fn proxy_from_config(config: &Config) -> Result<Option<reqwest::Proxy>> {
+fn proxy_from_config(config: &CoreConfig) -> Result<Option<reqwest::Proxy>> {
     let ProxySetting::Url(url) = config.proxy_setting() else {
         return Ok(None);
     };
@@ -2788,7 +2806,7 @@ mod tests {
         let (url, count) = spawn_counting_server(body.clone()).await;
         let url = url::Url::parse(&url).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let config = Config::default();
+        let config = CoreConfig::default();
         let backend = HttpBackend::new(&config).unwrap();
         let options = config
             .resolve(dir.path(), &shaul_core::TaskOptions::default())
@@ -2823,6 +2841,59 @@ mod tests {
             count.load(std::sync::atomic::Ordering::SeqCst),
             1,
             "a whole-object segment must not send a Range probe"
+        );
+    }
+
+    #[tokio::test]
+    async fn skips_the_probe_when_the_manifest_and_output_are_complete() {
+        let body = b"already downloaded".to_vec();
+        let (url, count) = spawn_counting_server(body.clone()).await;
+        let url = url::Url::parse(&url).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("seg.ts"), &body).unwrap();
+        let config = CoreConfig::default();
+        let backend = HttpBackend::new(&config).unwrap();
+        let options = config
+            .resolve(dir.path(), &shaul_core::TaskOptions::default())
+            .unwrap();
+        let resource = Resource::http_file(url.clone(), options.request.clone(), None).unwrap();
+        let mut resume = TaskResume::default();
+        resume.files.insert(
+            url.as_str().to_string(),
+            FileResume {
+                url: url.as_str().to_string(),
+                final_path: "seg.ts".to_string(),
+                part_path: "seg.ts.part".to_string(),
+                validator: Validator::default(),
+                total_size: Some(body.len() as u64),
+                segment_size: 64 * 1024,
+                completed: vec![ByteRange::new(0, body.len() as u64).unwrap()],
+                checksum: None,
+                metadata: std::collections::BTreeMap::new(),
+                updated_at_ms: 0,
+            },
+        );
+        let request = DownloadRequest {
+            task_id: uuid::Uuid::now_v7(),
+            resource,
+            destination: dir.path().to_path_buf(),
+            options,
+            resume: Some(resume),
+            cancel: CancellationToken::new(),
+            events: EventSink::default(),
+            checkpoint: Arc::new(TestCheckpoint),
+        };
+
+        let outcome = backend.download(request).await.unwrap();
+        let DownloadOutcome::Completed(files) = outcome else {
+            panic!("expected a completed download");
+        };
+        assert_eq!(files.len(), 1);
+        assert_eq!(std::fs::read(dir.path().join("seg.ts")).unwrap(), body);
+        assert_eq!(
+            count.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a completed file must not be probed again"
         );
     }
 
@@ -2882,7 +2953,7 @@ mod tests {
 
     async fn download_from_tls(url: &str, ca_certificate: Option<&std::path::Path>) -> Result<u64> {
         let dir = tempfile::tempdir().unwrap();
-        let mut config = Config::default();
+        let mut config = CoreConfig::default();
         config.network.retries = 0;
         config.network.timeout_secs = 5;
         config.network.ca_certificate = ca_certificate.map(std::path::Path::to_path_buf);
@@ -2961,7 +3032,7 @@ mod tests {
         ca_certificate: Option<&std::path::Path>,
     ) -> Result<u64> {
         let dir = tempfile::tempdir().unwrap();
-        let mut config = Config::default();
+        let mut config = CoreConfig::default();
         config.network.retries = 0;
         config.network.timeout_secs = 5;
         config.network.proxy = Some(proxy.to_string());
@@ -3134,7 +3205,7 @@ mod tests {
 
     #[test]
     fn proxy_configuration_distinguishes_disabled_and_ambient() {
-        let mut config = Config::default();
+        let mut config = CoreConfig::default();
         assert!(proxy_from_config(&config).unwrap().is_none());
 
         config.network.proxy = Some(String::new());

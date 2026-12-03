@@ -73,6 +73,10 @@ pub struct Cli {
     #[arg(long = "cacert", global = true, value_name = "PATH")]
     pub cacert: Option<PathBuf>,
 
+    /// Disable Hugging Face Xet transfers (use plain HTTP)
+    #[arg(long = "no-xet", global = true)]
+    pub no_xet: bool,
+
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -99,6 +103,8 @@ pub enum Commands {
     Info(InfoArgs),
     /// Manage configuration
     Config(ConfigArgs),
+    /// Manage ED2K servers
+    Ed2k(Ed2kArgs),
     /// Check config, directories, proxy and provider credentials
     Doctor,
     /// Show task and content-cache statistics
@@ -186,6 +192,22 @@ pub struct DownloadArgs {
     #[arg(long, value_name = "N")]
     pub live_segments: Option<usize>,
 
+    /// Download only one DASH Period (id or 1-based index)
+    #[arg(long, value_name = "ID|INDEX")]
+    pub period: Option<String>,
+
+    /// Remux static DASH Periods with different init/MIME/codecs via ffmpeg
+    #[arg(long)]
+    pub remux_periods: bool,
+
+    /// Download DASH text tracks as separate sidecar files
+    #[arg(long)]
+    pub subtitles: bool,
+
+    /// Download DASH image tracks as separate sidecar files
+    #[arg(long)]
+    pub thumbnails: bool,
+
     /// Require checksum verification (fails if no checksum is known)
     #[arg(long, conflicts_with = "no_verify")]
     pub verify: bool,
@@ -262,6 +284,18 @@ pub struct DownloadArgs {
     #[arg(long)]
     pub exclude: Vec<String>,
 
+    /// Mux a separate HLS/DASH audio rendition into the output with ffmpeg
+    #[arg(long)]
+    pub mux_audio: bool,
+
+    /// Include glob for HLS/DASH audio renditions (repeatable)
+    #[arg(long)]
+    pub audio_include: Vec<String>,
+
+    /// Exclude glob for HLS/DASH audio renditions (repeatable)
+    #[arg(long)]
+    pub audio_exclude: Vec<String>,
+
     /// HTTP method for direct HTTP(S) downloads (default GET)
     #[arg(long, value_name = "METHOD")]
     pub method: Option<String>,
@@ -299,6 +333,22 @@ pub struct InfoArgs {
     /// Exclude glob for Hub, HLS or DASH selection (repeatable)
     #[arg(long)]
     pub exclude: Vec<String>,
+
+    /// DASH Period id or 1-based index
+    #[arg(long, value_name = "ID|INDEX")]
+    pub period: Option<String>,
+
+    /// Allow incompatible static DASH Periods to be remuxed
+    #[arg(long)]
+    pub remux_periods: bool,
+
+    /// Include glob for HLS/DASH audio renditions (repeatable)
+    #[arg(long)]
+    pub audio_include: Vec<String>,
+
+    /// Exclude glob for HLS/DASH audio renditions (repeatable)
+    #[arg(long)]
+    pub audio_exclude: Vec<String>,
 
     #[command(flatten)]
     pub request: RequestArgs,
@@ -390,6 +440,30 @@ pub struct ConfigArgs {
     pub command: ConfigCmd,
 }
 
+/// ED2K server management.
+#[derive(Args, Debug)]
+pub struct Ed2kArgs {
+    /// ED2K server command.
+    #[command(subcommand)]
+    pub command: Ed2kCmd,
+}
+
+/// ED2K server management commands.
+#[derive(Subcommand, Debug)]
+pub enum Ed2kCmd {
+    /// Add an `ed2k://|server|IP|PORT|/` link to the server list
+    AddServer(AddServerArgs),
+    /// Download and validate `ed2k.server_list_url` into `ed2k.server_list`
+    UpdateServerlist,
+}
+
+/// Arguments for `ed2k add-server`.
+#[derive(Args, Debug)]
+pub struct AddServerArgs {
+    /// `ed2k://|server|IP|PORT|/` link
+    pub link: String,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum ConfigCmd {
     /// Print the resolved config file path
@@ -472,11 +546,7 @@ impl DownloadArgs {
         } else {
             None
         };
-        let rate_limit = self
-            .limit
-            .as_deref()
-            .map(shaul::config::parse_bytes)
-            .transpose()?;
+        let rate_limit = self.limit.as_deref().map(shaul::parse_bytes).transpose()?;
         let mirrors = self
             .mirror
             .iter()
@@ -542,6 +612,11 @@ impl DownloadArgs {
             resume,
             live_duration_secs,
             live_segments,
+            period: self.period.clone(),
+            remux_periods: self.remux_periods.then_some(true),
+            subtitles: self.subtitles.then_some(true),
+            thumbnails: self.thumbnails.then_some(true),
+            mux_audio: self.mux_audio.then_some(true),
             verify,
             checksum,
             extract,
@@ -557,6 +632,8 @@ impl DownloadArgs {
             revision: self.revision.clone(),
             include: self.include.clone(),
             exclude: self.exclude.clone(),
+            audio_include: self.audio_include.clone(),
+            audio_exclude: self.audio_exclude.clone(),
             overwrite: self.overwrite || self.force,
             rename_on_conflict: self.rename,
             force: self.force,
@@ -572,6 +649,11 @@ impl InfoArgs {
             revision: self.revision.clone(),
             include: self.include.clone(),
             exclude: self.exclude.clone(),
+            period: self.period.clone(),
+            remux_periods: self.remux_periods,
+            mirrors: Vec::new(),
+            audio_include: self.audio_include.clone(),
+            audio_exclude: self.audio_exclude.clone(),
         })
     }
 }

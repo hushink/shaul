@@ -3,10 +3,11 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use shaul_core::{
-    BitTorrentSource, Error, Link, LinkParser, ParseOptions, Resource, ResourceKind, Result,
-    sanitize_file_name,
+    Error, Link, LinkParser, ParseOptions, Resource, ResourceKind, Result, sanitize_file_name,
 };
 use url::Url;
+
+use crate::resource::{BT_PROTOCOL, META_MAGNET, META_TORRENT_PATH};
 
 /// Recognizes magnet links, bare v1 info hashes and local `.torrent` files.
 #[derive(Clone, Debug, Default)]
@@ -42,13 +43,12 @@ impl LinkParser for TorrentParser {
                 .unwrap_or_else(|| "torrent".to_string());
             let mut metadata = BTreeMap::new();
             metadata.insert(
-                "bt.torrent_path".to_string(),
+                META_TORRENT_PATH.to_string(),
                 absolute.to_string_lossy().to_string(),
             );
             return Ok(Resource {
-                kind: ResourceKind::BitTorrent {
-                    source: BitTorrentSource::TorrentFile,
-                    name: Some(name.clone()),
+                kind: ResourceKind::Custom {
+                    protocol: BT_PROTOCOL.to_string(),
                 },
                 name,
                 files: Vec::new(),
@@ -68,11 +68,10 @@ impl LinkParser for TorrentParser {
             .map(|value| sanitize_file_name(&value))
             .filter(|value| !value.is_empty());
         let mut metadata = BTreeMap::new();
-        metadata.insert("bt.magnet".to_string(), raw.to_string());
+        metadata.insert(META_MAGNET.to_string(), raw.to_string());
         Ok(Resource {
-            kind: ResourceKind::BitTorrent {
-                source: BitTorrentSource::Magnet,
-                name: name.clone(),
+            kind: ResourceKind::Custom {
+                protocol: BT_PROTOCOL.to_string(),
             },
             name: name.unwrap_or_else(|| "torrent".to_string()),
             files: Vec::new(),
@@ -130,6 +129,7 @@ fn absolute_path(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::resource::{BitTorrentSource, source_from_resource};
 
     #[tokio::test]
     async fn parses_magnet_links() {
@@ -141,14 +141,15 @@ mod tests {
         let resource = parser.parse(&link, &ParseOptions::default()).await.unwrap();
         assert_eq!(resource.name, "hello");
         assert!(matches!(
-            resource.kind,
-            ResourceKind::BitTorrent {
-                source: BitTorrentSource::Magnet,
-                ..
-            }
+            &resource.kind,
+            ResourceKind::Custom { protocol } if protocol == BT_PROTOCOL
         ));
         assert_eq!(
-            resource.metadata.get("bt.magnet").map(String::as_str),
+            source_from_resource(&resource).unwrap(),
+            BitTorrentSource::Magnet
+        );
+        assert_eq!(
+            resource.metadata.get(META_MAGNET).map(String::as_str),
             Some(link.as_str())
         );
     }
@@ -164,12 +165,13 @@ mod tests {
         let resource = parser.parse(&link, &ParseOptions::default()).await.unwrap();
         assert_eq!(resource.name, "sample");
         assert!(matches!(
-            resource.kind,
-            ResourceKind::BitTorrent {
-                source: BitTorrentSource::TorrentFile,
-                ..
-            }
+            &resource.kind,
+            ResourceKind::Custom { protocol } if protocol == BT_PROTOCOL
         ));
+        assert_eq!(
+            source_from_resource(&resource).unwrap(),
+            BitTorrentSource::TorrentFile
+        );
     }
 
     #[tokio::test]

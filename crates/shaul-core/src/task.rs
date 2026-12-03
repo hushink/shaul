@@ -178,7 +178,7 @@ impl TaskState {
 }
 
 /// Per-task overrides captured when a task is added. Unset fields fall back to
-/// the corresponding [`Config`](crate::config::Config) defaults.
+/// the corresponding [`CoreConfig`](crate::config::CoreConfig) defaults.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TaskOptions {
     /// Output file or directory override for a single-file direct link.
@@ -195,7 +195,9 @@ pub struct TaskOptions {
     #[serde(default)]
     pub file_jobs: Option<usize>,
     /// Alternate HTTP(S) URLs for the same file. They are tried after the
-    /// primary URL fails and must pass a size/validator compatibility check.
+    /// primary URL fails; direct HTTP files must pass a size/validator
+    /// compatibility check, while DASH treats each mirror as an alternate
+    /// manifest source.
     #[serde(default)]
     pub mirrors: Vec<Url>,
     /// Queue priority; larger values are scheduled first.
@@ -210,6 +212,25 @@ pub struct TaskOptions {
     /// Stop a live stream capture after this many segments.
     #[serde(default)]
     pub live_segments: Option<usize>,
+    /// DASH Period id or 1-based index. Selects one Period from a static
+    /// multi-Period manifest instead of downloading all of them.
+    #[serde(default)]
+    pub period: Option<String>,
+    /// Allow static DASH Periods with different initialization segments,
+    /// MIME types or codecs to be downloaded separately and remuxed with an
+    /// external `ffmpeg`.
+    #[serde(default)]
+    pub remux_periods: Option<bool>,
+    /// Download DASH text tracks as separate sidecar files.
+    #[serde(default)]
+    pub subtitles: Option<bool>,
+    /// Download DASH image tracks as sidecar files.
+    #[serde(default)]
+    pub thumbnails: Option<bool>,
+    /// Mux a separate HLS/DASH audio rendition into the video output with an
+    /// external `ffmpeg`.
+    #[serde(default)]
+    pub mux_audio: Option<bool>,
     /// Checksum verification policy for this task.
     #[serde(default)]
     pub verify: Option<VerifyMode>,
@@ -243,6 +264,12 @@ pub struct TaskOptions {
     /// Glob patterns excluding Hub or BitTorrent files from the download.
     #[serde(default)]
     pub exclude: Vec<String>,
+    /// Glob patterns selecting an HLS/DASH audio rendition to mux.
+    #[serde(default)]
+    pub audio_include: Vec<String>,
+    /// Glob patterns excluding HLS/DASH audio renditions.
+    #[serde(default)]
+    pub audio_exclude: Vec<String>,
     /// Overwrite existing destination files.
     #[serde(default)]
     pub overwrite: bool,

@@ -34,12 +34,16 @@ pub mod finalizer;
 pub mod header;
 /// Raw user input and its validation.
 pub mod link;
+/// Raw TCP proxy connectors shared by non-HTTP backends.
+pub mod net;
 /// Link parser trait, registry and parse options.
 pub mod parser;
 /// File-name sanitization and safe path joining.
 pub mod path;
 /// Byte-range arithmetic used for segmentation and resume.
 pub mod range;
+/// Shared bandwidth limiter for transfer backends.
+pub mod rate;
 /// Backend-agnostic descriptions of the resource to download.
 pub mod resource;
 /// Routing of links to parsers and resources to backends.
@@ -63,7 +67,9 @@ pub use blocking::BlockingEngine;
 pub use cache::{CachePruneReport, CacheStats, ContentCache};
 pub use checksum::{Checksum, ChecksumAlgorithm, compute_file_checksum};
 pub use config::{
-    BtConfig, Config, DownloadConfig, HubConfig, NetworkConfig, ProxySetting, ResolvedOptions,
+    CoreConfig, CoreConfigBuilder, DownloadConfig, DownloadConfigBuilder, NetworkConfig,
+    NetworkConfigBuilder, ProxySetting, ResolvedOptions, parse_bytes, parse_verify_mode,
+    shaul_home, verify_mode_str,
 };
 pub use disk::ensure_free_space;
 pub use engine::DownloadEngine;
@@ -73,14 +79,15 @@ pub use finalizer::{
     ExtractFinalizer, ExtractorFinalizer, FinalizeContext, FinalizeResult, Finalizer,
     FinalizerPipeline, VerifyFinalizer,
 };
-pub use header::{Auth, Header, RequestOptions, expand_env, is_sensitive_header_name};
+pub use header::{
+    Auth, Header, RequestOptions, expand_env, is_cross_origin_safe_header,
+    is_sensitive_header_name, strip_cross_origin_headers,
+};
 pub use link::Link;
 pub use parser::{LinkParser, ParseOptions, ParserRegistry};
 pub use path::{safe_join, sanitize_file_name, sanitize_relative_path, validate_relative_path};
 pub use range::{ByteRange, completed_bytes, merge_ranges, missing_ranges, split_range};
-pub use resource::{
-    BitTorrentSource, HubProvider, HubRepoType, Resource, ResourceFile, ResourceKind,
-};
+pub use resource::{Resource, ResourceFile, ResourceKind};
 pub use router::{RoutedResource, Router, backend_arc, parser_arc};
 pub use store::{RunLockGuard, SidecarStore, TaskStore, TaskUpdate};
 pub use task::{

@@ -9,7 +9,7 @@
 **English** | [简体中文](README.zh-CN.md)
 
 A resumable, pluggable download engine for Rust — one API for HTTP(S), HLS,
-DASH, Hugging Face, ModelScope, BitTorrent, FTP and optional Xet.
+DASH, Hugging Face, ModelScope, BitTorrent, FTP, ED2K and optional Xet.
 
 shaul combines segmented transfers, safe resume, checksum verification,
 archive extraction, a persistent queue and an optional content-addressed cache
@@ -17,9 +17,9 @@ behind a small set of replaceable components. Use it as a library or through
 the `shaul` command.
 
 > [!NOTE]
-> The CLI enables BitTorrent, FTP, HLS, DASH and Xet. Library users start with
-> the default feature set and opt in with `features = ["bt"]`, `["ftp"]`,
-> `["hls"]`, `["dash"]` and/or `["xet"]`.
+> The CLI enables BitTorrent, ED2K, FTP, HLS, DASH and Xet. Library users start
+> with the default feature set and opt in with `features = ["bt"]`, `["ed2k"]`,
+> `["ftp"]`, `["hls"]`, `["dash"]` and/or `["xet"]`.
 
 ## Why shaul
 
@@ -77,7 +77,7 @@ Optional protocol support:
 
 ```toml
 [dependencies]
-shaul = { version = "1.4", features = ["bt", "dash", "ftp", "hls", "xet"] }
+shaul = { version = "1.4", features = ["bt", "dash", "ed2k", "ftp", "hls", "xet"] }
 ```
 
 `shaul` has an empty default feature set; every protocol feature is opt-in.
@@ -125,8 +125,13 @@ $ shaul download https://modelscope.cn/models/org/repo
 $ shaul download 'magnet:?xt=urn:btih:<info-hash>&dn=example'
 $ shaul download ./example.torrent --include '*.mkv' --dir ./media
 
-# FTP
+# FTP; a URL ending in / downloads the directory recursively
 $ shaul download ftp://user:password@example.com/pub/file.bin --dir ./downloads
+$ shaul download ftp://user:password@example.com/pub/ --dir ./downloads
+
+# ED2K: register a server, then download an ed2k:// file link
+$ shaul ed2k add-server 'ed2k://|server|1.2.3.4|4661|/'
+$ shaul download 'ed2k://|file|example.bin|123456789|<ed2k-hash>|/'
 
 # Proxy, bandwidth and host limits
 $ shaul download https://example.com/file.bin \
@@ -180,9 +185,9 @@ async fn main() -> shaul::Result<()> {
 ```
 
 `default_engine` registers the Hub and direct HTTP parsers/backends. Enable
-`bt`, `ftp` and/or `xet` to add those backends. Use `engine.subscribe()` for
-typed progress events, or `default_blocking_engine` when you do not own a Tokio
-runtime.
+`bt`, `ed2k`, `ftp` and/or `xet` to add those backends. Use `engine.subscribe()`
+for typed progress events, or `default_blocking_engine` when you do not own a
+Tokio runtime.
 
 ## Supported inputs
 
@@ -194,7 +199,8 @@ runtime.
 | Hugging Face | `hf://org/repo`, `hf://datasets/org/repo`, repository URLs |
 | ModelScope | `ms://org/repo`, `ms://datasets/org/repo`, repository URLs |
 | BitTorrent | magnet links, 40-character v1 info hashes, local `.torrent` files |
-| FTP | `ftp://user:password@example.com/path/file.bin` |
+| ED2K | `ed2k://` file links with a size and ED2K hash |
+| FTP | `ftp://user:password@example.com/path/file.bin`, `ftps://…` (explicit TLS) or `ftpsi://…` (implicit TLS) |
 | Custom protocols | `ResourceKind::Custom { protocol }` plus a custom parser/backend |
 
 Hugging Face and ModelScope links accept `--revision`, `--include` and
@@ -236,19 +242,22 @@ HTTPS URLs also accept `/tree/<rev>`, `/blob/<rev>/<path>` and
 - Live media playlists can be recorded with `--live-duration` or
   `--live-segments`. The backend polls at `#EXT-X-TARGETDURATION`, records only
   new media sequence numbers, and stops at the limit or `#EXT-X-ENDLIST`.
-  Live captures are not resumable.
+  New segments are downloaded concurrently up to `--connections`. Live captures
+  are not resumable.
 - TS output and fMP4 playlists with a single `#EXT-X-MAP`. SAMPLE-AES is not
   supported yet.
 
 ### DASH
 
-- HTTP(S) `.mpd` manifests: static lists with one or more Periods, or dynamic
-  lists with a single Period. The highest-bandwidth video Representation is
-  selected by default; repeat `--include`/`--exclude` with globs matching `id`,
-  `mimeType`, `codecs`, `lang`, resolution or `bandwidth` to choose another.
+- HTTP(S) `.mpd` manifests: static or dynamic lists with one or more Periods.
+  The highest-bandwidth video Representation is selected by default; repeat
+  `--include`/`--exclude` with globs matching `id`, `mimeType`, `codecs`,
+  `lang`, resolution or `bandwidth` to choose another.
 - `SegmentTemplate` (`$Number$`, `$Time$`, `$RepresentationID$`,
   `$Bandwidth$`, constant duration, `endNumber` or `SegmentTimeline`),
   `SegmentList`, and `SegmentBase`/BaseURL single-object representations.
+  A `sidx` index (`SegmentBase@indexRange`) is fetched with a Range request and
+  expanded into byte-range subsegments, including the `Initialization` range.
 - BaseURL inheritance across MPD, Period, AdaptationSet and Representation;
   byte ranges reuse the exact `Range` HTTP path.
 - Initialization and media segments download concurrently through the shared
@@ -257,19 +266,67 @@ HTTPS URLs also accept `/tree/<rev>`, `/blob/<rev>/<path>` and
   segment count.
 - Static multi-Period manifests concatenate compatible representations: all
   Periods must share MIME/codecs and either have no initialization segment or
-  the same initialization segment. The common init is written once. Different
-  init segments require remuxing and fail explicitly.
+  the same initialization segment. The common init is written once. When the
+  Periods are incompatible, `--period <id|1-based index>` downloads one Period
+  (video and, with `--mux-audio`, audio from that same Period), or
+  `--remux-periods` downloads each Period separately and joins them with an
+  external `ffmpeg` stream copy.
+- Separate audio AdaptationSets can be muxed with `--mux-audio` through an
+  external `ffmpeg`; `--audio-include`/`--audio-exclude` select the rendition.
+- `--subtitles` downloads static text AdaptationSets as sidecar files named
+  `<output>.<lang>.<ext>` (`vtt`, `ttml`, `srt`, ...), matched across Periods
+  by AdaptationSet id or language. With `--period`, only that Period's text
+  tracks are selected.
+- `--thumbnails` downloads static image AdaptationSets into
+  `<output>.thumbnails/` as individual `NNNNN.jpg`/`.png`/`.webp` files;
+  multiple image tracks use `<output>.thumbnails.<label>/`. Sidecar outputs
+  follow `--overwrite`/`--rename`, and their segments count toward the global
+  segment budget.
+- `--mirror` URLs are alternate DASH manifest sources. The primary manifest is
+  tried first; segments resolve relative to the manifest that succeeded, and
+  cross-origin mirrors do not receive custom headers or credentials by default.
+- `xlink:href` references on Periods, AdaptationSets and Representations are
+  resolved while loading the manifest; relative URLs use the referencing
+  document as their base.
 - Dynamic (live) manifests can be recorded with `--live-duration` or
   `--live-segments` when they use `SegmentTemplate` + `SegmentTimeline`, or a
   constant-duration `SegmentTemplate` with `availabilityStartTime`. The backend
   polls at `minimumUpdatePeriod`, deduplicates by presentation time, and stops
-  at the limit, when the MPD becomes static, or when the Period ends.
+  at the limit, when the MPD becomes static, or when the Period ends. New
+  segments are downloaded concurrently up to `--connections`.
   Constant-duration captures start at the live edge and use `publishTime` (or
   the local clock) to compute availability. Dynamic captures are not resumable.
-- DRM (`ContentProtection`), dynamic multi-Period manifests, multi-Period
-  manifests with different init segments/MIME/codecs, `availabilityTimeOffset`
-  and low-latency chunked delivery, subtitles, alternate audio muxing and
-  remuxing are not supported yet.
+- DRM (`ContentProtection`), transcoding Period codecs that cannot be joined
+  with an ffmpeg stream copy, `availabilityTimeOffset` and low-latency chunked
+  delivery are not supported yet.
+
+### ED2K
+
+- `ed2k://|file|...` links over the eD2K server protocol: TCP login, source
+  queries, direct peer downloads and receive-only SX2 source exchange.
+- Source data is verified with the eMule Red ED2K hash and part hashes. Links
+  with an AICH root are verified against the AICH tree; corrupt parts are
+  located at 184,320-byte block level and repaired with `OP_AICHREQUEST`.
+- Resume revalidates each part against MD4/AICH hashes and can finish a
+  complete temporary file without touching the network.
+- Strictly download-only: upload requests are refused, files are never offered
+  to servers or peers, and source-exchange answers are never sent.
+- Servers come from `[ed2k]` configuration (`servers` / `server_list`) and are
+  never bundled. `shaul ed2k add-server` and `shaul ed2k update-serverlist`
+  manage the list explicitly.
+- IPv4 and IPv6 peers and configured servers are dialled directly. Link sources
+  may use `[2001:db8::1]:4662`, and IPv6 server links and `servers` entries are
+  accepted. LowID callbacks, SX2 source exchange, `server.met` entries and Kad
+  remain IPv4-only. Peer TCP streams support eMule CryptLayer obfuscation when
+  SX2 supplies the peer's user hash. Servers advertising
+  `ST_TCPPORTOBFUSCATION` are reached with eMule's 768-bit Diffie-Hellman
+  handshake, and configured servers are also queried for sources over UDP.
+- Query-only Kad (the Kademlia DHT): loads an eMule `nodes.dat` (v1/v2/v3)
+  and/or bootstrap seeds, walks the DHT towards the file hash, and asks the
+  closest nodes for sources. Outgoing requests use Kad2 UDP obfuscation and
+  compressed Kad responses are accepted. Kad is never written to: sources,
+  keywords, notes and request answers are not published. Compression of file
+  data is not implemented.
 
 ### Integrity and post-processing
 
@@ -286,7 +343,16 @@ HTTPS URLs also accept `/tree/<rev>`, `/blob/<rev>/<path>` and
   environment variables or official credential files.
 - Optional HF-compatible or ModelScope cache with hardlink-or-copy placement.
 - Optional Xet downloads for Hugging Face files that advertise `xetHash`.
-  Token or protocol failures fall back to regular HTTP.
+  Token or protocol failures fall back to regular HTTP. Disable Xet with
+  `--no-xet`, `hub.xet = false`, `SHAUL_HUB_XET=0`, or
+  `HF_HUB_DISABLE_XET=1`. Xet progress is estimated from network transfer bytes
+  until reconstructed blocks complete. File transfers use HTTP/1.1 because
+  some CDNs throttle HTTP/2 range requests; combine `--no-xet` with `-n 16`
+  on a slow mirror. Xet uses its own HTTP stack, so it falls back to the HTTP
+  backend when a proxy, no-proxy list, custom CA certificate or rate limit is
+  configured; the configured connect and read timeouts do apply to Xet.
+  Download URLs are rebuilt from the current endpoint at run time, so changing
+  `HF_ENDPOINT` also applies to existing tasks.
 
 ### Queue and automation
 
@@ -314,6 +380,10 @@ Precedence is:
 CLI flags > config file > environment variables > defaults
 ```
 
+The configuration file belongs to the CLI. Library users build
+`shaul::Config` with `Config::builder()` or deserialize it in their own code;
+the facade does not read files or environment variables.
+
 `shaul config path` prints the resolved config path. `--config PATH` or
 `SHAUL_CONFIG` overrides it. The default is `~/.shaul/config.toml`; task state
 defaults to `~/.shaul/tasks` and caches to `~/.shaul/cache`.
@@ -325,14 +395,14 @@ order.
 ```toml
 [download]
 dir = "."
-connections = 8
+connections = 16
 per_host = 16
 per_host_active = 16
 global = 64
 segment_size = 8388608
 rate_limit = 0
 per_host_rate_limit = 0
-file_jobs = 1
+file_jobs = 4
 content_cache = false
 # content_cache_dir = "/var/cache/shaul/content"
 disk_space_check = true
@@ -364,6 +434,7 @@ dht = true
 trackers = true
 listen = true
 persistence = true
+upload = false
 # peer_limit = 50
 # initial_peers = ["1.2.3.4:6881"]
 
@@ -409,8 +480,10 @@ redacts sensitive headers and removes query strings from HTTP task views.
   `<output>.shaul.hls.parts/` or `<output>.shaul.dash.parts/`, concatenated
   through `<output>.shaul.part`, and the temporary directory is removed on
   success. Resume is segment-level; a changed playlist or manifest fingerprint
-  restarts. `--mirror` and the final-output content cache do not apply.
-  Cross-origin playlist/key/segment URLs strip sensitive headers unless
+  restarts. `--mirror` applies to DASH manifests but not HLS playlists, and
+  the final-output content cache does not apply.
+  Cross-origin playlist/key/segment URLs keep only a safe allowlist of request
+  headers; custom headers and credentials are dropped unless
   `allow_cross_origin_auth` is set. Live HLS and dynamic DASH captures always
   start fresh and are not resumable; cancelling or failing leaves the recorded
   segments for inspection, and `clean --orphans` also removes temp files from
@@ -426,12 +499,23 @@ redacts sensitive headers and removes query strings from HTTP task views.
   a temporary directory and renamed into place. `--rename` suffixes an
   existing extraction target; `--no-delete-archive` keeps the archive even when
   the config deletes archives.
-- `--output` is for single-file direct HTTP/FTP/HLS/DASH links. Use `--dir`
-  for Hub repositories and BitTorrent; those backends reject `--output`.
-- BitTorrent is leech-only: uploads are served while downloading, then the
-  torrent is paused after completion. Existing destination files are refused
+- `--output` is for single-file direct HTTP/FTP/HLS/DASH/ED2K links. Use
+  `--dir` for Hub repositories and BitTorrent; those backends reject
+  `--output`.
+- BitTorrent is leech-only by default: piece uploads are disabled, and the
+  torrent is paused after completion. Set `bt.upload = true` to serve pieces
+  while downloading. Existing destination files are refused
   unless `--force` is passed; librqbit's persisted state normally handles
   resume.
+- Upgrading from 2.x: Hub and BitTorrent resources no longer use dedicated
+  `ResourceKind` variants, so sidecars whose `kind` is `hub` or `bit_torrent`
+  are not readable. Unreadable sidecars are moved to
+  `<state_dir>/tasks/legacy/` automatically; re-add those tasks after
+  upgrading.
+- ED2K is strictly download-only and uses only the configured server list. It
+  refuses peer upload requests, never publishes files, stages parts under
+  `<output>.shaul.ed2k.parts/`, and verifies the final Red ED2K hash plus AICH
+  when the link carries a root. `--mirror` and the content cache do not apply.
 
 ## Library documentation
 

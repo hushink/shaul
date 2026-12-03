@@ -1,10 +1,13 @@
 use std::time::Duration;
 
-use reqwest::header::{AUTHORIZATION, COOKIE, LOCATION};
+#[cfg(test)]
+use reqwest::header::AUTHORIZATION;
+use reqwest::header::LOCATION;
 use reqwest::redirect::Policy;
 use reqwest::{Client, StatusCode};
-use shaul_core::{Config, Error, ProxySetting, RequestOptions, Result};
+use shaul_core::{CoreConfig, Error, ProxySetting, RequestOptions, Result};
 use shaul_http::client::{build_headers, proxy_from_config, same_origin};
+use shaul_http::segment::request_for_origin;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -27,7 +30,7 @@ pub struct DashClient {
 impl DashClient {
     /// Build a client from the proxy, timeout and user-agent settings in
     /// `config`.
-    pub fn new(config: &Config) -> Result<Self> {
+    pub fn new(config: &CoreConfig) -> Result<Self> {
         let mut builder = Client::builder()
             .redirect(Policy::none())
             .connect_timeout(Duration::from_secs(
@@ -63,6 +66,45 @@ impl DashClient {
         let text = String::from_utf8(bytes)
             .map_err(|_| Error::Backend("DASH manifest is not valid UTF-8".to_string()))?;
         Ok((text, final_url))
+    }
+
+    /// Fetches a manifest from `primary`, falling back to HTTP(S) mirrors in
+    /// order. A mirror on another origin does not receive the primary
+    /// manifest's credentials unless cross-origin auth is enabled.
+    pub(crate) async fn fetch_text_with_mirrors<F>(
+        &self,
+        primary: &Url,
+        mirrors: &[Url],
+        request: &RequestOptions,
+        trust_origin: &Url,
+        cancel: &CancellationToken,
+        mut warn: F,
+    ) -> Result<(String, Url)>
+    where
+        F: FnMut(String),
+    {
+        let sources = manifest_sources(primary, mirrors);
+        let mut last_error = None;
+        for (index, source) in sources.iter().enumerate() {
+            let options = request_for_origin(request, trust_origin, source);
+            match self.fetch_text(source, &options, cancel).await {
+                Ok((text, final_url)) => {
+                    if index > 0 {
+                        warn("falling back to a DASH manifest mirror".to_string());
+                    }
+                    return Ok((text, final_url));
+                }
+                Err(error) if error.is_cancelled() => return Err(error),
+                Err(error) => {
+                    warn(format!(
+                        "DASH manifest source {} failed: {error}",
+                        index + 1
+                    ));
+                    last_error = Some(error);
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| Error::Backend("no DASH manifest sources".to_string())))
     }
 
     async fn fetch_body(
@@ -151,11 +193,7 @@ impl DashClient {
                     )))
                 })?;
                 if !same_origin(&current, &next) && !request.allow_cross_origin_auth {
-                    for name in request.sensitive_header_names() {
-                        headers.remove(name.as_str());
-                    }
-                    headers.remove(AUTHORIZATION);
-                    headers.remove(COOKIE);
+                    shaul_core::strip_cross_origin_headers(&mut headers);
                 }
                 current = next;
                 continue;
@@ -186,6 +224,20 @@ impl DashClient {
             "too many DASH redirects".to_string(),
         )))
     }
+}
+
+/// Manifest sources: the primary URL followed by unique HTTP(S) mirrors.
+pub(crate) fn manifest_sources(primary: &Url, mirrors: &[Url]) -> Vec<Url> {
+    let mut sources = vec![primary.clone()];
+    for mirror in mirrors {
+        if !matches!(mirror.scheme(), "http" | "https") {
+            continue;
+        }
+        if !sources.contains(mirror) {
+            sources.push(mirror.clone());
+        }
+    }
+    sources
 }
 
 async fn read_limited_body(
@@ -266,6 +318,27 @@ mod tests {
     }
 
     #[test]
+    fn selects_http_manifest_sources_in_order() {
+        let primary = Url::parse("https://example.com/a.mpd").unwrap();
+        let mirrors = vec![
+            primary.clone(),
+            Url::parse("http://mirror.example/b.mpd").unwrap(),
+            Url::parse("ftp://mirror.example/c.mpd").unwrap(),
+            Url::parse("https://mirror.example/b.mpd").unwrap(),
+            Url::parse("http://mirror.example/b.mpd").unwrap(),
+        ];
+        let sources = manifest_sources(&primary, &mirrors);
+        assert_eq!(
+            sources,
+            vec![
+                primary,
+                Url::parse("http://mirror.example/b.mpd").unwrap(),
+                Url::parse("https://mirror.example/b.mpd").unwrap(),
+            ]
+        );
+    }
+
+    #[test]
     fn compares_origins_including_the_default_port() {
         let left = Url::parse("https://example.com/a").unwrap();
         let right = Url::parse("https://example.com:443/b").unwrap();
@@ -305,7 +378,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_oversized_metadata_before_buffering_it() {
         let url = spawn_oversized_server().await;
-        let mut config = Config::default();
+        let mut config = CoreConfig::default();
         config.network.timeout_secs = 1;
         config.network.retries = 0;
         let client = DashClient::new(&config).unwrap();

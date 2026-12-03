@@ -42,67 +42,17 @@ pub struct Resource {
 pub enum ResourceKind {
     /// A direct HTTP(S) download.
     Http,
-    /// A repository snapshot from a model hub.
-    Hub {
-        /// Hub service hosting the repository.
-        provider: HubProvider,
-        /// Repository identifier such as `org/name`.
-        repo: String,
-        /// Whether the repository is a model or a dataset.
-        repo_type: HubRepoType,
-        /// Branch, tag, or commit to resolve.
-        revision: String,
-    },
-    /// A torrent, given as a magnet link or a `.torrent` file.
-    BitTorrent {
-        /// Where the torrent metadata comes from.
-        source: BitTorrentSource,
-        /// Display name taken from the torrent metadata, when available.
-        name: Option<String>,
-    },
-    /// A third-party protocol selected by a custom parser and consumed by a
-    /// custom [`DownloadBackend`](crate::backend::DownloadBackend).
+    /// A non-HTTP protocol selected by a parser and consumed by a
+    /// [`DownloadBackend`](crate::backend::DownloadBackend).
     ///
     /// `protocol` is matched by the backend's `supports` method; protocol
     /// data belongs in [`Resource::metadata`] and
-    /// [`ResourceFile::metadata`].
+    /// [`ResourceFile::metadata`]. Built-in non-HTTP backends use this variant
+    /// with their own protocol identifier.
     Custom {
         /// Parser-defined protocol identifier, for example `demo`.
         protocol: String,
     },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-/// Where the metadata for a BitTorrent resource comes from.
-pub enum BitTorrentSource {
-    /// A magnet link, or a bare v1 info hash.
-    Magnet,
-    /// A local `.torrent` file.
-    TorrentFile,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-/// Hub service hosting a repository snapshot.
-pub enum HubProvider {
-    /// Hugging Face, including compatible mirrors.
-    HuggingFace,
-    /// ModelScope.
-    ModelScope,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-/// Kind of repository hosted on a hub.
-pub enum HubRepoType {
-    /// A model repository.
-    Model,
-    /// A dataset repository.
-    Dataset,
 }
 
 /// One file belonging to a [`Resource`].

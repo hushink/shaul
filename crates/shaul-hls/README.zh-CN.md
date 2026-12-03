@@ -54,6 +54,11 @@ $ shaul download https://example.com/live/index.m3u8 --live-segments 300
 - 有界直播录制：`live_duration_secs`（`--live-duration`）或
   `live_segments`（`--live-segments`）；后端按 target duration 轮询，只录制
   新的 media sequence，达到上限或出现 `#EXT-X-ENDLIST` 时停止
+- 点播与有界直播的交替音轨（`#EXT-X-MEDIA`）配合 `--mux-audio`（或
+  `TaskOptions::mux_audio`）：按 `DEFAULT`、`AUTOSELECT`、声明顺序选择音轨，
+  并通过外部 `ffmpeg` 与视频混流（`SHAUL_FFMPEG` 可覆盖可执行文件路径）；
+  `--audio-include` / `--audio-exclude` 可按 URI、名称、语言、组或声道选择音轨。
+  直播会同时录制音视频窗口，停止后用 ffmpeg 混流
 
 暂不支持：
 
@@ -61,8 +66,6 @@ $ shaul download https://example.com/live/index.m3u8 --live-segments 300
 - 无限直播录制（必须提供时长或分片上限）
 - 直播续传（每次运行从当前窗口重新开始）
 - DASH（请使用独立的 `shaul-dash` crate）
-- 交替音轨和多音轨选择
-- ffmpeg 转封装
 - 最终输出的内容寻址缓存
 - `--mirror`（HLS 任务会忽略）
 
@@ -74,8 +77,8 @@ $ shaul download https://example.com/live/index.m3u8 --live-segments 300
 - 已完成分片存放在 `<output>.shaul.hls.parts/`，通过
   `<output>.shaul.part` 拼接；成功后删除临时目录。已完成或已取消任务遗留的
   目录及拼接 `.part` 可由 `shaul clean --orphans` 清理。
-- 跨源 playlist/密钥/分片 URL 默认剥离敏感请求头；开启
-  `allow_cross_origin_auth` 后保留。
+- 跨源 playlist/密钥/分片 URL 只保留安全允许列表中的请求头；自定义头和凭据
+  默认剥离，开启 `allow_cross_origin_auth` 后保留。
 - 直播录制每次都从新的临时目录开始。取消或失败会保留已录分片供检查；
   `clean --orphans` 也会清理失败直播任务的临时文件。输出只在录制停止后
   一次性收尾。

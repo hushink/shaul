@@ -4,6 +4,7 @@
 #![warn(missing_docs)]
 
 mod args;
+mod config;
 mod config_edit;
 mod maintenance;
 mod render;
@@ -15,14 +16,14 @@ use std::time::{Duration, Instant};
 
 use clap::{CommandFactory, Parser};
 use shaul::{
-    Config, DownloadEngine, Error, Link, Result, TaskId, TaskState, is_sensitive_header_name,
+    Config, DownloadEngine, Error, Link, Result, TaskId, TaskState, is_cross_origin_safe_header,
 };
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
 use args::{
-    Cli, Commands, ConfigArgs, ConfigCmd, DownloadArgs, IdArgs, IdsArgs, InfoArgs, ListArgs,
-    RunArgs,
+    AddServerArgs, Cli, Commands, ConfigArgs, ConfigCmd, DownloadArgs, Ed2kArgs, Ed2kCmd, IdArgs,
+    IdsArgs, InfoArgs, ListArgs, RunArgs,
 };
 use support::{
     acquire_run_lock, collect_links, display_link, human_bytes, parse_task_state, redact_message,
@@ -58,9 +59,10 @@ async fn run(cli: Cli) -> Result<()> {
         connect_timeout,
         user_agent,
         cacert,
+        no_xet,
         command,
     } = cli;
-    let (mut config, config_path) = Config::load(config_arg.as_deref())?;
+    let (mut config, config_path) = config::load(config_arg.as_deref())?;
     if let Some(proxy) = proxy {
         config.network.proxy = Some(proxy);
     }
@@ -74,7 +76,7 @@ async fn run(cli: Cli) -> Result<()> {
         config.download.per_host_active = per_host.max(1);
     }
     if let Some(limit) = per_host_limit {
-        let rate = shaul::config::parse_bytes(&limit)?;
+        let rate = shaul::parse_bytes(&limit)?;
         config.download.per_host_rate_limit = (rate > 0).then_some(rate);
     }
     if let Some(retries) = retries {
@@ -92,6 +94,9 @@ async fn run(cli: Cli) -> Result<()> {
     if let Some(cacert) = cacert {
         config.network.ca_certificate = Some(cacert);
     }
+    if no_xet {
+        config.hub.xet = Some(false);
+    }
 
     match command {
         Commands::Download(args) => command_download(&mut config, args, json, quiet).await,
@@ -104,6 +109,7 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Cancel(args) => command_batch(&config, args, BatchOp::Cancel).await,
         Commands::Info(args) => command_info(&config, args, json).await,
         Commands::Config(args) => command_config(&config, &config_path, args, json),
+        Commands::Ed2k(args) => command_ed2k(&config, &config_path, args).await,
         Commands::Doctor => maintenance::command_doctor(&config, &config_path, json).await,
         Commands::Stats => maintenance::command_stats(&config, json).await,
         Commands::Clean(args) => maintenance::command_clean(&config, args, json).await,
@@ -259,7 +265,7 @@ async fn command_add(config: &mut Config, args: DownloadArgs, json: bool) -> Res
 
 async fn command_run(config: &mut Config, args: RunArgs, json: bool, quiet: bool) -> Result<()> {
     if let Some(limit) = &args.limit {
-        let rate = shaul::config::parse_bytes(limit)?;
+        let rate = shaul::parse_bytes(limit)?;
         config.download.rate_limit = (rate > 0).then_some(rate);
     }
     if let Some(file_jobs) = args.file_jobs {
@@ -522,39 +528,27 @@ fn command_config(config: &Config, path: &Path, args: ConfigArgs, json: bool) ->
         ConfigCmd::Show => {
             let display = redacted_config(config);
             if json {
-                println!("{}", serde_json::to_string_pretty(&display)?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&config::config_view(&display))?
+                );
             } else {
-                println!("{}", toml::to_string_pretty(&display)?);
+                println!("{}", config::to_toml(&display)?);
             }
         }
         ConfigCmd::Get { key } => {
             if let Some(name) = key.strip_prefix("headers.")
-                && is_sensitive_header_name(name)
+                && !is_cross_origin_safe_header(name)
             {
                 println!("<redacted>");
                 return Ok(());
             }
-            let value = config.get_value(&key)?;
-            if key == "network.proxy" {
-                println!("{}", redact_proxy(&value));
-            } else {
-                println!("{value}");
-            }
+            let value = config::get_value(config, &key)?;
+            println!("{}", redact_config_value(&key, &value));
         }
         ConfigCmd::Set { key, value } => {
             config_edit::set_value(path, &key, &value)?;
-            let shown = if let Some(name) = key.strip_prefix("headers.") {
-                if is_sensitive_header_name(name) {
-                    "<redacted>".to_string()
-                } else {
-                    value.clone()
-                }
-            } else if key == "network.proxy" {
-                redact_proxy(&value)
-            } else {
-                value.clone()
-            };
-            println!("{key} = {shown}");
+            println!("{key} = {}", redact_config_value(&key, &value));
         }
         ConfigCmd::Init { force } => {
             if path.exists() && !force {
@@ -563,12 +557,12 @@ fn command_config(config: &Config, path: &Path, args: ConfigArgs, json: bool) ->
                     path.display()
                 )));
             }
-            Config::default().save(path)?;
+            config::save(&Config::default(), path)?;
             println!("{}", path.display());
         }
         ConfigCmd::Edit => {
             if !path.exists() {
-                Config::default().save(path)?;
+                config::save(&Config::default(), path)?;
             }
             open_editor(path)?;
         }
@@ -576,15 +570,112 @@ fn command_config(config: &Config, path: &Path, args: ConfigArgs, json: bool) ->
     Ok(())
 }
 
+async fn command_ed2k(config: &Config, path: &Path, args: Ed2kArgs) -> Result<()> {
+    match args.command {
+        Ed2kCmd::AddServer(args) => command_ed2k_add_server(config, path, args),
+        Ed2kCmd::UpdateServerlist => command_ed2k_update_serverlist(config).await,
+    }
+}
+
+fn command_ed2k_add_server(config: &Config, path: &Path, args: AddServerArgs) -> Result<()> {
+    let parsed = shaul_ed2k::link::parse(&args.link)
+        .map_err(|error| Error::InvalidLink(error.to_string()))?;
+    let shaul_ed2k::link::Ed2kLink::Server(server) = parsed else {
+        return Err(Error::InvalidLink(
+            "expected an ed2k://|server|IP|PORT|/ link".to_string(),
+        ));
+    };
+    let address = server.address.to_string();
+    let mut servers = config.ed2k.servers.clone();
+    if !servers.iter().any(|existing| existing == &address) {
+        servers.push(address.clone());
+    }
+    config_edit::set_value(path, "ed2k.servers", &servers.join(","))?;
+    println!("ED2K server {address} saved to {}", path.display());
+    Ok(())
+}
+
+async fn command_ed2k_update_serverlist(config: &Config) -> Result<()> {
+    let url = config
+        .ed2k
+        .server_list_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| Error::Config("set ed2k.server_list_url first".to_string()))?
+        .to_string();
+    let target = config
+        .ed2k
+        .server_list
+        .clone()
+        .ok_or_else(|| Error::Config("set ed2k.server_list first".to_string()))?;
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|error| Error::Other(format!("http client: {error}")))?;
+    let response = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|error| Error::Other(format!("fetching {url}: {error}")))?;
+    if !response.status().is_success() {
+        return Err(Error::Other(format!(
+            "fetching {url}: HTTP {}",
+            response.status()
+        )));
+    }
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|error| Error::Other(format!("reading {url}: {error}")))?;
+    if bytes.len() > 10 * 1024 * 1024 {
+        return Err(Error::Config(format!(
+            "server list from {url} is too large ({} bytes)",
+            bytes.len()
+        )));
+    }
+    let entries = shaul_ed2k::server_met::parse_server_met(&bytes)
+        .map_err(|error| Error::Config(format!("invalid server list from {url}: {error}")))?;
+
+    if let Some(parent) = target.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let temp = target.with_extension("met.tmp");
+    tokio::fs::write(&temp, &bytes).await?;
+    if tokio::fs::try_exists(&target).await.unwrap_or(false) {
+        tokio::fs::remove_file(&target).await?;
+    }
+    tokio::fs::rename(&temp, &target).await?;
+    println!(
+        "wrote {} ED2K servers from {url} to {}",
+        entries.len(),
+        target.display()
+    );
+    Ok(())
+}
+
 fn redact_proxy(proxy: &str) -> String {
     if proxy.trim().is_empty() {
         return proxy.to_string();
     }
-    let Ok(mut url) = url::Url::parse(proxy) else {
+    let Ok(url) = url::Url::parse(proxy) else {
         return "<redacted>".to_string();
     };
-    if url.username().is_empty() && url.password().is_none() {
-        return proxy.to_string();
+    redact_url(url, proxy)
+}
+
+fn redact_endpoint(endpoint: &str) -> String {
+    let Ok(url) = url::Url::parse(endpoint.trim()) else {
+        return endpoint.to_string();
+    };
+    redact_url(url, endpoint)
+}
+
+fn redact_url(mut url: url::Url, original: &str) -> String {
+    let has_userinfo = !url.username().is_empty() || url.password().is_some();
+    if !has_userinfo && url.query().is_none() {
+        return original.to_string();
     }
     if !url.username().is_empty() {
         let _ = url.set_username("redacted");
@@ -592,16 +683,42 @@ fn redact_proxy(proxy: &str) -> String {
     if url.password().is_some() {
         let _ = url.set_password(Some("redacted"));
     }
+    if url.query().is_some() {
+        url.set_query(Some("redacted=1"));
+    }
     url.to_string()
+}
+
+fn redact_config_value(key: &str, value: &str) -> String {
+    match key {
+        "network.proxy" | "bt.proxy" => redact_proxy(value),
+        "hub.hf_endpoint" | "hub.modelscope_endpoint" | "ed2k.server_list_url" => {
+            redact_endpoint(value)
+        }
+        _ if key.starts_with("headers.") => {
+            if is_cross_origin_safe_header(key.trim_start_matches("headers.")) {
+                value.to_string()
+            } else {
+                "<redacted>".to_string()
+            }
+        }
+        _ => value.to_string(),
+    }
 }
 
 fn redacted_config(config: &Config) -> Config {
     let mut config = config.clone();
-    if let Some(proxy) = &config.network.proxy {
-        config.network.proxy = Some(redact_proxy(proxy));
-    }
+    config.network.proxy = config.network.proxy.as_deref().map(redact_proxy);
+    config.bt.proxy = config.bt.proxy.as_deref().map(redact_proxy);
+    config.hub.hf_endpoint = config.hub.hf_endpoint.as_deref().map(redact_endpoint);
+    config.hub.modelscope_endpoint = config
+        .hub
+        .modelscope_endpoint
+        .as_deref()
+        .map(redact_endpoint);
+    config.ed2k.server_list_url = config.ed2k.server_list_url.as_deref().map(redact_endpoint);
     for (name, value) in &mut config.headers {
-        if is_sensitive_header_name(name) {
+        if !is_cross_origin_safe_header(name) {
             *value = "<redacted>".to_string();
         }
     }

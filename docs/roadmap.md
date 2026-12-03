@@ -26,7 +26,7 @@
 | **1.3** | Hub 差异化 | 可选 Xet 后端、缓存维护、CAS 增量维护 | Xet 已实现，fixture 待补 |
 | **1.3+** | HTTP 方法与队列 | 非 GET 请求、单请求语义、CLI 批量 pause/resume/cancel/list 过滤 | 已实现，待发布 |
 | **1.4** | 运维与观测 | OpenTelemetry / Prometheus 适配、残留 `.part` 扫描、磁盘预检 | 已实现（适配文档为主） |
-| **1.5** | 流媒体 | 可选 HLS 与 DASH 后端（点播、AES-128、BYTERANGE、分片续传、HLS/DASH 有界直播、静态多 Period） | 已实现；交替音轨/转封装待后续 |
+| **1.5** | 流媒体 | 可选 HLS 与 DASH 后端（点播、AES-128、BYTERANGE、分片续传、HLS/DASH 有界直播、静态/动态多 Period） | 已实现；交替音轨/转封装已补齐 |
 
 ---
 
@@ -38,7 +38,11 @@
 - CLI 增加 `--proxy`、`--no-proxy`。
 - 支持 `http://`、`https://`、`socks5://`；代理认证放在 URL 中。
 - 读取 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`，显式配置优先。
-- 首期覆盖 HTTP 与 Hub；BitTorrent DHT/UDP 代理语义不同，不在本期承诺。
+- HTTP/Hub 使用共享 reqwest 代理；ED2K server/peer TCP 使用
+  `network.proxy`（HTTP CONNECT 或 SOCKS5）；BitTorrent 通过
+  `BtConfig::proxy` 提供 SOCKS5 peer TCP 代理。FTP 的控制连接与被动模式
+  数据连接也使用同一代理。BitTorrent DHT/UDP 的代理语义不同，仍不在承诺
+  范围。
 - 本地代理 e2e 测试：绝对 URI、CONNECT、认证、重定向、Hub 下载经代理。
 
 ### 限速
@@ -47,7 +51,9 @@
 - `TaskOptions.rate_limit`：额外的单任务上限；与全局上限同时生效，取较低值。
 - CLI `--limit`，复用现有字节单位解析。
 - token bucket 覆盖所有 HTTP Range 流；暂停/取消必须立即释放等待。
-- 默认不限速；先覆盖 HTTP/Hub，BitTorrent 限速后续通过 librqbit 能力补齐。
+- 默认不限速；HTTP/Hub 与 ED2K 使用共享 token bucket（ED2K 对同一任务的所有
+  peer 聚合限速），BitTorrent 通过 librqbit `LimitsConfig` 提供独立的下载/
+  上传限速；FTP 数据流同样使用共享 token bucket。
 - 测试：吞吐不超过上限 + 容差、单任务覆盖生效、取消不挂死。
 
 ### 可替换解压器
@@ -121,7 +127,10 @@ pub struct ExtractorFinalizer { /* registry */ }
 - `FtpBackend` 单流下载，`BackendCapabilities::new(false, true, false)`；使用 `SIZE`/`MDTM`/`REST` 保守续传，服务器不支持时明确报错。
 - 认证使用 `Auth::Basic`；URL userinfo 会转成 Basic auth，并从 Resource URL 中剥离。
 - 本地 mock FTP server e2e：完整下载、Basic 认证、REST 续传。
-- 第一版只支持 plain FTP；FTPS、代理和目录递归下载后续评估。
+- 已支持显式 FTPS（`ftps://`，`AUTH TLS`）与隐式 FTPS（`ftpsi://`，默认
+  990 端口，`PBSZ 0`/`PROT P`），控制与数据连接均加密，均可经代理。
+- 已支持目录递归下载：`MLSD` 优先、`LIST` 回退，跳过符号链接，深度上限
+  8 层、文件数上限 10,000。
 
 ### 多文件并发
 
@@ -210,8 +219,8 @@ pub struct ExtractorFinalizer { /* registry */ }
 - [x] Hub 后端通过 `xet-read-token` 获取短期 token，使用 `hf-xet` 下载；
   token/协议/CAS 失败自动回退普通 HTTP resolve。
 - [x] `hf-xet` 类型不进入 `shaul-core`，默认 feature 不引入依赖。
-- [ ] 本地 CAS fixture 与成功路径 e2e 仍是后续加固项；当前默认测试覆盖
-  metadata/header 构造和 HTTP 回退。
+- [x] 本地 CAS fixture 与成功路径 e2e：测试把内容上传到临时 `local://`
+  CAS，通过 mock token 端点驱动 `HubBackend` 完成真实 Xet 下载。
 - 详见 [xet-spike.md](xet-spike.md)。
 
 ### 非 GET HTTP 下载（已实现，待随 1.3 发布）
@@ -284,8 +293,18 @@ pub struct ExtractorFinalizer { /* registry */ }
       `publishTime` 计算可用窗口，从 live edge 开始，过期分片报错。
 - [x] 静态多 Period DASH 的安全子集：逐 Period 选择、优先复用首个
       Representation id，要求 MIME/codecs 一致且 init 相同或都缺失。
-- [ ] 交替音轨混流、ffmpeg 转封装。
-- DASH 专属后续项（动态/不同 init 的多 Period、DRM、低延迟等）见
+- [x] 动态多 Period DASH：每次轮询记录上一 Period 的尾部与新 Period 的窗口，
+      逐 Period 维护 SegmentTimeline 状态，支持直播中的 Period 切换。
+- [x] HLS VOD 交替音轨：自动选择 `DEFAULT`/`AUTOSELECT` 音轨，通过外部
+  `ffmpeg` 与视频混流（`SHAUL_FFMPEG` 可覆盖路径）。
+- [x] DASH VOD 交替音轨：`--mux-audio` 选择最佳音频 AdaptationSet，
+  通过外部 `ffmpeg` 与视频混流。
+- [x] 手动音轨选择：`--audio-include` / `--audio-exclude` 配合
+  `--mux-audio`，HLS 按 URI/名称/语言/组/声道，DASH 按 Representation/
+  Adaptation/MIME/codecs/语言等匹配。
+- [x] HLS/DASH 直播交替音轨：直播录制时并行记录音频窗口，停止后通过外部
+  `ffmpeg` 混流。
+- DASH 专属后续项（不同 init 的多 Period、DRM、低延迟等）见
   [shaul-dash README](../crates/shaul-dash/README.zh-CN.md#todo--future-work)。
 - 设计记录见 [ADR 0013](adr/0013-hls-backend.md)、
   [ADR 0014](adr/0014-hls-aes128.md)、
@@ -310,7 +329,7 @@ pub struct ExtractorFinalizer { /* registry */ }
 - BitTorrent seeding（保持 leech-only）
 - aria2 control-file 兼容
 - 内置 7z / rar / xz 解压（仅提供扩展点）
-- FTPS / SFTP / WebDAV / S3 SigV4 签名
+- SFTP / WebDAV / S3 SigV4 签名
 - 动态插件 ABI
 - WASM
 

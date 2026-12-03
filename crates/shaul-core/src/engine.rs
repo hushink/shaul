@@ -1,17 +1,18 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::backend::{
     DownloadBackend, DownloadOutcome, DownloadRequest, FileOutcome, ResumeCheckpoint,
 };
-use crate::config::{Config, ResolvedOptions};
+use crate::config::{CoreConfig, ResolvedOptions};
 use crate::disk::ensure_free_space;
 use crate::error::{Error, Result};
 use crate::event::{EventKind, EventSink};
@@ -32,7 +33,7 @@ use crate::telemetry::{NoopTelemetry, Telemetry, metrics};
 pub struct DownloadEngine {
     router: Arc<Router>,
     store: Arc<dyn TaskStore>,
-    config: Config,
+    config: CoreConfig,
     events: EventSink,
     running: Arc<Mutex<HashMap<TaskId, CancellationToken>>>,
     finalizers: FinalizerPipeline,
@@ -43,7 +44,7 @@ impl DownloadEngine {
     /// Creates an engine over the given router, task store and configuration.
     /// Subscribe with [`DownloadEngine::subscribe`] before adding tasks to
     /// observe their events.
-    pub fn new(router: Arc<Router>, store: Arc<dyn TaskStore>, config: Config) -> Self {
+    pub fn new(router: Arc<Router>, store: Arc<dyn TaskStore>, config: CoreConfig) -> Self {
         let (events, _) = EventSink::channel(4096);
         Self {
             router,
@@ -94,7 +95,7 @@ impl DownloadEngine {
     }
 
     /// Returns the configuration used to resolve task options.
-    pub fn config(&self) -> &Config {
+    pub fn config(&self) -> &CoreConfig {
         &self.config
     }
 
@@ -145,6 +146,11 @@ impl DownloadEngine {
             revision: options.revision.clone(),
             include: options.include.clone(),
             exclude: options.exclude.clone(),
+            period: options.period.clone(),
+            remux_periods: options.remux_periods.unwrap_or(false),
+            mirrors: options.mirrors.clone(),
+            audio_include: options.audio_include.clone(),
+            audio_exclude: options.audio_exclude.clone(),
         };
         let routed = self.router.resolve(&link, &parse_options).await?;
         let mut task = Task::new(link, destination, options);
@@ -238,7 +244,13 @@ impl DownloadEngine {
         } else {
             None
         };
-        let cancel = external_cancel.unwrap_or_default();
+        // Derive a per-run child token. A batch caller (for example
+        // `run_pending`) shares one external token between tasks; pausing or
+        // cancelling one task must cancel only that task, while cancelling
+        // the external token still stops the whole batch.
+        let cancel = external_cancel
+            .map(|token| token.child_token())
+            .unwrap_or_default();
 
         self.running.lock().await.insert(id, cancel.clone());
         let claimed = self
@@ -619,10 +631,12 @@ impl DownloadEngine {
         }
     }
 
-    /// Runs every task currently in `Pending` state, at most `jobs` at a time
-    /// (`jobs` is clamped to at least one). Higher-priority tasks are selected
-    /// first, then older tasks. All tasks share `cancel`; tasks whose run fails
-    /// are omitted from the returned list.
+    /// Runs tasks in `Pending` state, at most `jobs` at a time (`jobs` is
+    /// clamped to at least one). Higher-priority tasks are selected first,
+    /// then older tasks. Tasks added while an earlier batch is still running
+    /// are picked up as soon as a slot frees up, so a long download does not
+    /// hold back newly queued work. Returns when no pending tasks remain, or
+    /// when `cancel` fires; tasks whose run fails are omitted from the result.
     pub async fn run_pending(&self, jobs: usize, cancel: CancellationToken) -> Result<Vec<Task>> {
         let tasks = self.store.list().await?;
         let pending = tasks
@@ -630,17 +644,47 @@ impl DownloadEngine {
             .filter(|task| task.state == TaskState::Pending)
             .count() as f64;
         self.telemetry.gauge(metrics::QUEUE_DEPTH, pending, &[]);
-        let ids = pending_task_ids(tasks);
         let jobs = jobs.max(1);
-        let results = futures_util::stream::iter(ids.into_iter().map(|id| {
-            let cancel = cancel.clone();
-            async move { self.run_task_with_cancel(id, Some(cancel)).await }
-        }))
-        .buffer_unordered(jobs)
-        .collect::<Vec<_>>()
-        .await;
-
-        Ok(results.into_iter().filter_map(Result::ok).collect())
+        let mut scheduled: HashSet<TaskId> = HashSet::new();
+        let mut running = FuturesUnordered::new();
+        let mut results = Vec::new();
+        let mut accepting = true;
+        loop {
+            // On batch cancellation, stop taking new work but keep draining the
+            // active futures so each task can flush its checkpoint.
+            accepting = accepting && !cancel.is_cancelled();
+            while accepting && running.len() < jobs {
+                let pending = self.store.list().await?;
+                let mut added = false;
+                for id in pending_task_ids(pending) {
+                    if !scheduled.insert(id) {
+                        continue;
+                    }
+                    running.push(self.run_task_with_cancel(id, Some(cancel.clone())));
+                    added = true;
+                    if running.len() >= jobs {
+                        break;
+                    }
+                }
+                if !added {
+                    break;
+                }
+            }
+            if running.is_empty() {
+                break;
+            }
+            // Poll the store periodically so tasks added while a long download
+            // occupies every slot start as soon as a slot frees up.
+            tokio::select! {
+                result = running.next() => {
+                    if let Some(Ok(task)) = result {
+                        results.push(task);
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+            }
+        }
+        Ok(results)
     }
 
     /// A previous process may have left tasks in `Running`. A task is
@@ -912,7 +956,7 @@ mod tests {
     fn engine_with_store(dir: &std::path::Path) -> (DownloadEngine, Arc<SidecarStore>) {
         let store = Arc::new(SidecarStore::new(dir).unwrap());
         let router = Router::new(ParserRegistry::new(), Vec::new());
-        let engine = DownloadEngine::new(Arc::new(router), store.clone(), Config::default());
+        let engine = DownloadEngine::new(Arc::new(router), store.clone(), CoreConfig::default());
         (engine, store)
     }
 
@@ -1205,7 +1249,7 @@ mod tests {
         store.save(&task).await.unwrap();
 
         let router = Router::new(ParserRegistry::new(), Vec::new());
-        let engine = DownloadEngine::new(Arc::new(router), store.clone(), Config::default());
+        let engine = DownloadEngine::new(Arc::new(router), store.clone(), CoreConfig::default());
         let requeued = engine.requeue_stale().await.unwrap();
         assert!(requeued.is_empty());
         assert_eq!(store.load(task.id).await.unwrap().state, TaskState::Running);
@@ -1272,7 +1316,8 @@ mod tests {
                 ParserRegistry::new().with(Arc::new(SingleFileParser)),
                 vec![backend],
             );
-            let engine = DownloadEngine::new(Arc::new(router), store.clone(), Config::default());
+            let engine =
+                DownloadEngine::new(Arc::new(router), store.clone(), CoreConfig::default());
             (engine, store)
         };
         let task = engine
@@ -1308,7 +1353,7 @@ mod tests {
             ParserRegistry::new().with(Arc::new(SingleFileParser)),
             vec![backend],
         );
-        let engine = DownloadEngine::new(Arc::new(router), store.clone(), Config::default());
+        let engine = DownloadEngine::new(Arc::new(router), store.clone(), CoreConfig::default());
         let task = engine
             .add(
                 Link::new("https://example.com/file.bin").unwrap(),
@@ -1345,6 +1390,183 @@ mod tests {
             .unwrap();
         let cancelled = engine.cancel(task.id).await.unwrap();
         assert_eq!(cancelled.files[0].state, FileState::Pending);
+    }
+
+    struct CancellationIsolationBackend {
+        slow_started: Arc<tokio::sync::Notify>,
+        fast_started: Arc<tokio::sync::Notify>,
+        release_fast: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl DownloadBackend for CancellationIsolationBackend {
+        fn name(&self) -> &'static str {
+            "cancellation-isolation"
+        }
+
+        fn capabilities(&self) -> crate::backend::BackendCapabilities {
+            crate::backend::BackendCapabilities::default()
+        }
+
+        fn supports(&self, _resource: &Resource) -> bool {
+            true
+        }
+
+        async fn download(&self, request: DownloadRequest) -> Result<DownloadOutcome> {
+            if request.resource.name.starts_with("slow") {
+                self.slow_started.notify_one();
+                request.cancel.cancelled().await;
+                return Err(Error::Cancelled);
+            }
+
+            self.fast_started.notify_one();
+            tokio::select! {
+                _ = request.cancel.cancelled() => return Err(Error::Cancelled),
+                _ = self.release_fast.notified() => {}
+            }
+            let path = request.destination.join("fast.bin");
+            let body = b"fast";
+            tokio::fs::write(&path, body).await?;
+            Ok(DownloadOutcome::Completed(vec![FileOutcome::new(
+                path,
+                "fast.bin".to_string(),
+                body.len() as u64,
+                None,
+                false,
+            )]))
+        }
+    }
+
+    #[tokio::test]
+    async fn pausing_one_task_does_not_cancel_another_task_sharing_the_run_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SidecarStore::new(dir.path()).unwrap());
+        let slow_started = Arc::new(tokio::sync::Notify::new());
+        let fast_started = Arc::new(tokio::sync::Notify::new());
+        let release_fast = Arc::new(tokio::sync::Notify::new());
+        let backend = Arc::new(CancellationIsolationBackend {
+            slow_started: slow_started.clone(),
+            fast_started: fast_started.clone(),
+            release_fast: release_fast.clone(),
+        });
+        let router = Router::new(
+            ParserRegistry::new().with(Arc::new(SingleFileParser)),
+            vec![backend],
+        );
+        let engine = Arc::new(DownloadEngine::new(
+            Arc::new(router),
+            store.clone(),
+            CoreConfig::default(),
+        ));
+        let slow = engine
+            .add(
+                Link::new("https://example.com/slow.bin").unwrap(),
+                dir.path().to_path_buf(),
+                TaskOptions::default(),
+            )
+            .await
+            .unwrap();
+        let fast = engine
+            .add(
+                Link::new("https://example.com/fast.bin").unwrap(),
+                dir.path().to_path_buf(),
+                TaskOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        let runner = {
+            let engine = Arc::clone(&engine);
+            let cancel = CancellationToken::new();
+            tokio::spawn(async move { engine.run_pending(2, cancel).await })
+        };
+        slow_started.notified().await;
+        fast_started.notified().await;
+
+        engine.pause(slow.id).await.unwrap();
+        // Give the shared-token regression time to propagate to the other
+        // task before releasing it.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        release_fast.notify_one();
+
+        let ran = tokio::time::timeout(Duration::from_secs(10), runner)
+            .await
+            .expect("run_pending did not finish")
+            .unwrap()
+            .unwrap();
+        assert_eq!(ran.len(), 2, "both tasks should finish their run");
+
+        let fast = store.load(fast.id).await.unwrap();
+        assert_eq!(
+            fast.state,
+            TaskState::Completed,
+            "pausing another task must not cancel this task"
+        );
+        let slow = store.load(slow.id).await.unwrap();
+        assert_eq!(slow.state, TaskState::Paused);
+    }
+
+    #[tokio::test]
+    async fn run_pending_picks_up_tasks_added_after_the_first_wave() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SidecarStore::new(dir.path()).unwrap());
+        let slow_started = Arc::new(tokio::sync::Notify::new());
+        let fast_started = Arc::new(tokio::sync::Notify::new());
+        let release_fast = Arc::new(tokio::sync::Notify::new());
+        let backend = Arc::new(CancellationIsolationBackend {
+            slow_started: slow_started.clone(),
+            fast_started: fast_started.clone(),
+            release_fast: release_fast.clone(),
+        });
+        let router = Router::new(
+            ParserRegistry::new().with(Arc::new(SingleFileParser)),
+            vec![backend],
+        );
+        let engine = Arc::new(DownloadEngine::new(
+            Arc::new(router),
+            store.clone(),
+            CoreConfig::default(),
+        ));
+        let slow = engine
+            .add(
+                Link::new("https://example.com/slow.bin").unwrap(),
+                dir.path().to_path_buf(),
+                TaskOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        let runner = {
+            let engine = Arc::clone(&engine);
+            let cancel = CancellationToken::new();
+            tokio::spawn(async move { engine.run_pending(2, cancel).await })
+        };
+        slow_started.notified().await;
+
+        let fast = engine
+            .add(
+                Link::new("https://example.com/fast.bin").unwrap(),
+                dir.path().to_path_buf(),
+                TaskOptions::default(),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), fast_started.notified())
+            .await
+            .expect("a task added after the first wave never started");
+
+        engine.pause(slow.id).await.unwrap();
+        release_fast.notify_one();
+        let ran = tokio::time::timeout(Duration::from_secs(10), runner)
+            .await
+            .expect("run_pending did not finish")
+            .unwrap()
+            .unwrap();
+        assert_eq!(ran.len(), 2);
+        assert_eq!(
+            store.load(fast.id).await.unwrap().state,
+            TaskState::Completed
+        );
     }
 
     struct PausingBackend {
@@ -1386,7 +1608,7 @@ mod tests {
         task.state = TaskState::Running;
         store.save(&task).await.unwrap();
 
-        let options = Config::default()
+        let options = CoreConfig::default()
             .resolve(&task.destination, &task.options)
             .unwrap();
         let resource = Resource::http_file(
@@ -1471,7 +1693,7 @@ mod tests {
         task.state = TaskState::Running;
         store.save(&task).await.unwrap();
 
-        let mut options = Config::default()
+        let mut options = CoreConfig::default()
             .resolve(&task.destination, &task.options)
             .unwrap();
         options.verify = VerifyMode::Require;

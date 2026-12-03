@@ -133,6 +133,35 @@ impl SidecarStore {
         self.root.join("locks").join(format!("{id}.resume.lock"))
     }
 
+    /// Moves an unreadable sidecar (for example an old pre-2.x `kind`) into
+    /// `legacy/` so it stops producing warnings on every command. The file is
+    /// preserved for inspection; it is not migrated.
+    fn quarantine_legacy_sidecar(&self, path: &Path) -> Result<PathBuf> {
+        let legacy = self.root.join("legacy");
+        std::fs::create_dir_all(&legacy)?;
+        let name = path
+            .file_name()
+            .ok_or_else(|| Error::Other("task sidecar has no file name".to_string()))?;
+        let mut target = legacy.join(name);
+        if target.exists() {
+            let stem = path
+                .file_stem()
+                .and_then(|value| value.to_str())
+                .unwrap_or("task");
+            target = legacy.join(format!("{stem}.{}.json", now_ms()));
+        }
+        std::fs::rename(path, &target)?;
+        if let Some(stem) = path.file_stem().and_then(|value| value.to_str()) {
+            let resume = self.root.join(format!("{stem}.resume.json"));
+            if resume.exists()
+                && let Some(name) = resume.file_name()
+            {
+                let _ = std::fs::rename(&resume, legacy.join(name));
+            }
+        }
+        Ok(target)
+    }
+
     fn with_lock<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         let lock = OpenOptions::new()
             .create(true)
@@ -263,6 +292,18 @@ impl SidecarStore {
                     task.refresh_from_resume();
                     tasks.push(task);
                 }
+                Err(Error::Json(_)) => match self.quarantine_legacy_sidecar(&path) {
+                    Ok(target) => tracing::warn!(
+                        path = %path.display(),
+                        moved_to = %target.display(),
+                        "moved unreadable legacy task sidecar; re-add the task if needed"
+                    ),
+                    Err(move_error) => tracing::warn!(
+                        path = %path.display(),
+                        error = %move_error,
+                        "skipping unreadable task sidecar"
+                    ),
+                },
                 Err(error) => {
                     tracing::warn!(path = %path.display(), %error, "skipping unreadable task sidecar");
                 }
@@ -421,8 +462,12 @@ fn _assert_json_error(_: JsonError) {}
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
+    use crate::header::RequestOptions;
     use crate::link::Link;
+    use crate::resource::{Resource, ResourceKind};
     use crate::task::{Task, TaskOptions, TaskState};
 
     #[test]
@@ -468,6 +513,46 @@ mod tests {
             "task metadata must not inline the resume manifest"
         );
         assert!(store.load(task.id).await.unwrap().resume.is_some());
+    }
+
+    #[tokio::test]
+    async fn quarantines_unreadable_legacy_task_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SidecarStore::new(dir.path()).unwrap();
+        let mut task = Task::new(
+            Link::new("hf://org/repo").unwrap(),
+            dir.path().to_path_buf(),
+            TaskOptions::default(),
+        );
+        task.set_resource(Resource {
+            kind: ResourceKind::Custom {
+                protocol: "hub".to_string(),
+            },
+            name: "repo".to_string(),
+            files: Vec::new(),
+            request: RequestOptions::default(),
+            checksum: None,
+            revision: None,
+            metadata: BTreeMap::new(),
+        });
+        store.save(&task).await.unwrap();
+
+        // Simulate a sidecar written before ResourceKind was unified.
+        let path = dir.path().join(format!("{}.json", task.id));
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        value["resource"]["kind"] = serde_json::json!({"type": "hub"});
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+
+        let tasks = store.list().await.unwrap();
+        assert!(tasks.is_empty());
+        assert!(!path.exists());
+        assert!(
+            dir.path()
+                .join("legacy")
+                .join(format!("{}.json", task.id))
+                .exists()
+        );
     }
 
     #[tokio::test]

@@ -240,6 +240,7 @@ enum MethodMode {
 struct RecordedRequest {
     method: String,
     path: String,
+    headers: HashMap<String, String>,
     body: Vec<u8>,
 }
 
@@ -361,6 +362,7 @@ async fn handle_method(
     requests.lock().unwrap().push(RecordedRequest {
         method,
         path: path.clone(),
+        headers,
         body,
     });
 
@@ -1456,6 +1458,60 @@ async fn sends_custom_headers() {
 }
 
 #[tokio::test]
+async fn cross_origin_redirects_drop_unknown_headers() {
+    let data = test_data(64 * 1024);
+    let target = MethodServer::spawn(data.clone(), MethodMode::Ok, "cross.bin").await;
+    let source = MethodServer::spawn_with_redirect(
+        data,
+        MethodMode::Redirect303,
+        "cross.bin",
+        Some(target.file_url()),
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let (engine, _) = shaul::default_engine(config.clone()).unwrap();
+    let options = TaskOptions {
+        request: RequestOptions {
+            headers: vec![
+                Header::new("X-Company-Secret", "secret").unwrap(),
+                Header::new("Accept-Language", "en").unwrap(),
+            ],
+            ..RequestOptions::default()
+        },
+        ..TaskOptions::default()
+    };
+    let task = engine
+        .add(
+            Link::new(source.redirect_url()).unwrap(),
+            config.download.dir.clone(),
+            options,
+        )
+        .await
+        .unwrap();
+    let task = engine.run_task(task.id).await.unwrap();
+    assert_eq!(task.state, TaskState::Completed);
+
+    let requests = target.requests();
+    assert!(
+        !requests.is_empty(),
+        "the target server was never contacted"
+    );
+    for request in requests {
+        assert!(
+            !request.headers.contains_key("x-company-secret"),
+            "a custom header leaked across origins: {:?}",
+            request.headers
+        );
+        assert_eq!(
+            request.headers.get("accept-language").map(String::as_str),
+            Some("en"),
+            "a safe header should survive the redirect"
+        );
+    }
+}
+
+#[tokio::test]
 async fn follows_redirects() {
     let data = test_data(256 * 1024);
     let server = TestServer::spawn(data.clone(), RangeMode::Supported, None, "mock.bin").await;
@@ -1945,7 +2001,7 @@ async fn backends_without_resume_start_from_scratch() {
     let config = Config::default();
     let store: Arc<dyn shaul::TaskStore> =
         Arc::new(shaul::SidecarStore::new(dir.path().join("state")).unwrap());
-    let engine = shaul::DownloadEngine::new(Arc::new(router), store, config);
+    let engine = shaul::DownloadEngine::new(Arc::new(router), store, config.core);
     let task = engine
         .add(
             Link::new("demo://file.bin").unwrap(),

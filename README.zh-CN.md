@@ -9,15 +9,15 @@
 [English](README.md) | **简体中文**
 
 可续传、可插拔的 Rust 下载引擎 —— 用一套 API 处理 HTTP(S)、HLS、DASH、
-Hugging Face、ModelScope、BitTorrent、FTP 与可选 Xet。
+Hugging Face、ModelScope、BitTorrent、FTP、ED2K 与可选 Xet。
 
 shaul 把分片传输、安全续传、校验、解压、持久队列和可选内容寻址缓存组合在
 一组可替换组件之后。你可以把它作为库嵌入应用，也可以直接使用 `shaul` 命令。
 
 > [!NOTE]
-> CLI 默认启用 BitTorrent、FTP、HLS、DASH 与 Xet。库用户从默认 feature 开始，
-> 按需启用 `features = ["bt"]`、`["ftp"]`、`["hls"]`、`["dash"]` 和/或
-> `["xet"]`。
+> CLI 默认启用 BitTorrent、ED2K、FTP、HLS、DASH 与 Xet。库用户从默认 feature
+> 开始，按需启用 `features = ["bt"]`、`["ed2k"]`、`["ftp"]`、`["hls"]`、
+> `["dash"]` 和/或 `["xet"]`。
 
 ## 为什么选择 shaul
 
@@ -72,7 +72,7 @@ shaul = "1.4"
 
 ```toml
 [dependencies]
-shaul = { version = "1.4", features = ["bt", "dash", "ftp", "hls", "xet"] }
+shaul = { version = "1.4", features = ["bt", "dash", "ed2k", "ftp", "hls", "xet"] }
 ```
 
 `shaul` 默认不启用任何可选协议；所有协议 feature 都需显式开启。
@@ -120,8 +120,13 @@ $ shaul download https://modelscope.cn/models/org/repo
 $ shaul download 'magnet:?xt=urn:btih:<info-hash>&dn=example'
 $ shaul download ./example.torrent --include '*.mkv' --dir ./media
 
-# FTP
+# FTP；以 / 结尾的 URL 会递归下载目录
 $ shaul download ftp://user:password@example.com/pub/file.bin --dir ./downloads
+$ shaul download ftp://user:password@example.com/pub/ --dir ./downloads
+
+# ED2K：先登记服务器，再下载 ed2k:// 文件链接
+$ shaul ed2k add-server 'ed2k://|server|1.2.3.4|4661|/'
+$ shaul download 'ed2k://|file|example.bin|123456789|<ed2k-hash>|/'
 
 # 代理、全局/单主机限速
 $ shaul download https://example.com/file.bin \
@@ -175,8 +180,9 @@ async fn main() -> shaul::Result<()> {
 ```
 
 `default_engine` 注册 Hub 与直链 HTTP 的 parser/backend。启用
-`bt`、`ftp` 和/或 `xet` 可加入对应后端。通过 `engine.subscribe()` 订阅类型化
-进度事件；不想自己持有 Tokio runtime 时使用 `default_blocking_engine`。
+`bt`、`ed2k`、`ftp` 和/或 `xet` 可加入对应后端。通过 `engine.subscribe()`
+订阅类型化进度事件；不想自己持有 Tokio runtime 时使用
+`default_blocking_engine`。
 
 ## 支持的输入
 
@@ -188,7 +194,8 @@ async fn main() -> shaul::Result<()> {
 | Hugging Face | `hf://org/repo`、`hf://datasets/org/repo`、仓库 URL |
 | ModelScope | `ms://org/repo`、`ms://datasets/org/repo`、仓库 URL |
 | BitTorrent | 磁力链、40 位 v1 info hash、本地 `.torrent` |
-| FTP | `ftp://user:password@example.com/path/file.bin` |
+| ED2K | 带大小与 ED2K 哈希的 `ed2k://` 文件链接 |
+| FTP | `ftp://user:password@example.com/path/file.bin`、`ftps://…`（显式 TLS）或 `ftpsi://…`（隐式 TLS） |
 | 自定义协议 | `ResourceKind::Custom { protocol }` + 自定义 parser/backend |
 
 Hugging Face / ModelScope 链接支持 `--revision`、`--include` 与
@@ -223,34 +230,74 @@ DASH 链接用 `--include`/`--exclude` 选择变体或 Representation。
   的分片。
 - 直播 media playlist 可用 `--live-duration` 或 `--live-segments` 录制。后端
   按 `#EXT-X-TARGETDURATION` 轮询，只记录新的 media sequence，达到上限或出现
-  `#EXT-X-ENDLIST` 时停止。直播录制不支持续传。
+  `#EXT-X-ENDLIST` 时停止。新分片按 `--connections` 并发下载。直播录制不支持
+  续传。
 - 支持 TS，以及带单个 `#EXT-X-MAP` 的 fMP4。暂不支持 SAMPLE-AES。
 
 ### DASH
 
-- HTTP(S) `.mpd`：静态（`type="static"`）清单支持一个或多个 Period，动态
-  （`type="dynamic"`）清单只支持单 Period。默认选择最高码率的视频
-  Representation；可用 `--include`/`--exclude` glob 匹配 `id`、`mimeType`、
-  `codecs`、`lang`、分辨率和 `bandwidth`。
+- HTTP(S) `.mpd`：静态（`type="static"`）与动态（`type="dynamic"`）清单均
+  支持一个或多个 Period。默认选择最高码率的视频 Representation；可用
+  `--include`/`--exclude` glob 匹配 `id`、`mimeType`、`codecs`、`lang`、
+  分辨率和 `bandwidth`。
 - 支持 `SegmentTemplate`（`$Number$`、`$Time$`、`$RepresentationID$`、
   `$Bandwidth$`、constant duration、`endNumber` 或 `SegmentTimeline`）、
-  `SegmentList`，以及 `SegmentBase`/BaseURL 单对象 Representation。
+  `SegmentList`，以及 `SegmentBase`/BaseURL 单对象 Representation。存在
+  `SegmentBase@indexRange` 时，会用 Range 请求抓取 `sidx` 并展开为字节范围
+  子分片，包括 `Initialization` 范围。
 - BaseURL 沿 MPD → Period → AdaptationSet → Representation 继承；字节范围复用
   精确 `Range` HTTP 路径。
 - init 与媒体分片通过共享 HTTP 栈并发下载，拼接为一个 `.mp4` 或 `.webm`
   文件。点播续传由 MPD SHA-256、Representation id 和分片数量共同保护。
 - 静态多 Period 清单在 MIME/codecs 一致、且所有 Period 都没有 init 或使用
-  同一 init 时按顺序拼接；公共 init 只写一次。不同 init 需要转封装，会明确
-  报错。
+  同一 init 时按顺序拼接；公共 init 只写一次。Period 互不兼容时，可用
+  `--period <id|1 起始索引>` 只下载其中一个 Period（视频和，在启用
+  `--mux-audio` 时的同一 Period 音轨），或用 `--remux-periods` 分别下载
+  每个 Period，再通过外部 `ffmpeg` 流拷贝拼接。
+- 独立音频 AdaptationSet 可通过外部 `ffmpeg` 以 `--mux-audio` 混流；
+  `--audio-include`/`--audio-exclude` 用于选择音轨。
+- `--subtitles` 把静态文本 AdaptationSet 下载为
+  `<output>.<lang>.<ext>`（`vtt`、`ttml`、`srt` 等）sidecar 文件，跨 Period
+  按 AdaptationSet id 或语言匹配；指定 `--period` 时只选择该 Period 的字幕轨。
+- `--thumbnails` 把静态图片 AdaptationSet 下载到 `<output>.thumbnails/`，
+  每个分片保存为独立的 `NNNNN.jpg`/`.png`/`.webp` 文件；多个图片轨使用
+  `<output>.thumbnails.<label>/`。sidecar 输出遵循 `--overwrite`/`--rename`，
+  其分片计入全局分片预算。
+- `--mirror` URL 作为 DASH 备用清单源：先尝试主清单，分片相对于成功的清单
+  解析；跨源镜像默认不会收到主清单的自定义头或凭据。
+- Period、AdaptationSet、Representation 上的 `xlink:href` 会在加载清单时
+  解析；相对 URL 以引用它的文档为基准。
 - 动态（直播）清单在 `SegmentTemplate` + `SegmentTimeline`，或
   constant-duration `SegmentTemplate` + `availabilityStartTime` 下可用
   `--live-duration` 或 `--live-segments` 录制。后端按 `minimumUpdatePeriod`
   轮询、按 presentation time 去重，达到上限、清单变为静态或 Period 结束时
   停止。constant-duration 录制从 live edge 开始，用 `publishTime`（缺失时用
-  本机时钟）计算可用窗口。动态录制不支持续传。
-- 暂不支持 DRM（`ContentProtection`）、动态多 Period、init/MIME/codecs 不一致
-  的多 Period、`availabilityTimeOffset` 与低延迟分块、字幕、交替音轨混流和
-  转封装。
+  本机时钟）计算可用窗口。新分片按 `--connections` 并发下载。动态录制不支持
+  续传。
+- 暂不支持 DRM（`ContentProtection`）、无法用 ffmpeg 流拷贝拼接而必须转码的
+  Period codecs、`availabilityTimeOffset` 与低延迟分块。
+
+### ED2K
+
+- `ed2k://|file|...` 文件链接：eD2K 服务器 TCP 登录、文件源查询、peer 直连
+  下载，以及只收不发的 SX2 源交换。
+- 使用 eMule Red 变体 ED2K 哈希与 part 哈希校验数据。链接带 AICH 根时按 AICH
+  树校验；损坏数据定位到 184,320 字节块，通过 `OP_AICHREQUEST` 块级修复。
+- 续传逐 part 复核 MD4/AICH 哈希；完整临时文件可完全不联网直接完成。
+- 严格仅下载：拒绝一切上传请求，不向服务器或 peer 发布文件，也从不发送源交换
+  应答。
+- 服务器来自 `[ed2k]` 配置（`servers` / `server_list`），不内置任何服务器。
+  `shaul ed2k add-server` 与 `shaul ed2k update-serverlist` 显式管理列表。
+- 支持 IPv4 与 IPv6 peer 以及配置的 IPv6 服务器直连。链接源可写
+  `[2001:db8::1]:4662`，服务器链接和 `servers` 配置也接受 IPv6。LowID
+  回调、SX2 源交换、`server.met` 条目与 Kad 仍仅支持 IPv4。配置可达监听
+  端口时通过服务器回调连接 LowID peer；SX2 提供 peer user hash 时支持
+  eMule CryptLayer 混淆；server.met 声明 `ST_TCPPORTOBFUSCATION` 的服务器
+  使用 768 位 Diffie-Hellman 握手上线；配置的服务器也会通过 UDP 查询源。
+- 只读 Kad（Kademlia DHT）：加载 eMule `nodes.dat`（v1/v2/v3）和/或
+  bootstrap 种子，沿文件哈希向 DHT 靠近，并向最近的节点查询源。发出的请求
+  使用 Kad2 UDP 混淆，也接受 zlib 压缩的 Kad 响应。从不写入 Kad：不发布源、
+  关键词、注释，也不应答任何 Kad 请求。暂不支持文件数据传输压缩。
 
 ### 校验与后处理
 
@@ -266,7 +313,13 @@ DASH 链接用 `--include`/`--exclude` 选择变体或 Representation。
 - Hugging Face / ModelScope 快照下载，token 来自环境变量或官方凭据文件。
 - 可选 HF 兼容 / ModelScope 缓存，优先硬链接，失败时复制。
 - 可选 Xet：带 `xetHash` 的 Hugging Face 文件走 Xet CAS；token 或协议失败
-  自动回退普通 HTTP。
+  自动回退普通 HTTP。可用 `--no-xet`、`hub.xet = false`、
+  `SHAUL_HUB_XET=0` 或 `HF_HUB_DISABLE_XET=1` 关闭 Xet。Xet 在重建块完成
+  前按网络已传输字节数估算进度。文件传输使用 HTTP/1.1，避免部分 CDN 对
+  HTTP/2 多路复用 Range 请求限速；慢镜像上可组合 `--no-xet -n 16`。Xet 使用
+  独立的 HTTP 栈，配置了代理、no-proxy 列表、自定义 CA 或限速时会回退到
+  HTTP 后端；配置的连接/读取超时对 Xet 生效。下载 URL 会在运行时按当前
+  endpoint 重建，因此修改 `HF_ENDPOINT` 也会作用于已创建的任务。
 
 ### 队列与自动化
 
@@ -292,6 +345,9 @@ size 的文件可以从内容寻址缓存复用。命中会再次校验；只有
 CLI 参数 > 配置文件 > 环境变量 > 默认值
 ```
 
+配置文件与目录归 CLI 所有。库用户通过 `Config::builder()` 构造
+`shaul::Config`，或自行反序列化；门面不读取文件或环境变量。
+
 `shaul config path` 打印实际路径；`--config PATH` 或 `SHAUL_CONFIG` 可覆盖。
 默认路径为 `~/.shaul/config.toml`，任务状态默认保存在 `~/.shaul/tasks`，
 缓存默认位于 `~/.shaul/cache`。`shaul config init|show|get|set|edit` 管理配置。
@@ -301,14 +357,14 @@ CLI 参数 > 配置文件 > 环境变量 > 默认值
 ```toml
 [download]
 dir = "."
-connections = 8
+connections = 16
 per_host = 16
 per_host_active = 16
 global = 64
 segment_size = 8388608
 rate_limit = 0
 per_host_rate_limit = 0
-file_jobs = 1
+file_jobs = 4
 content_cache = false
 # content_cache_dir = "/var/cache/shaul/content"
 disk_space_check = true
@@ -340,6 +396,7 @@ dht = true
 trackers = true
 listen = true
 persistence = true
+upload = false
 # peer_limit = 50
 # initial_peers = ["1.2.3.4:6881"]
 
@@ -376,9 +433,10 @@ provider token 在运行时解析，不会写入任务 sidecar。Unix 上 sideca
 - HLS 和 DASH 任务只产生一个输出文件。分片写入 `<output>.shaul.hls.parts/`
   或 `<output>.shaul.dash.parts/`，通过 `<output>.shaul.part` 拼接，成功后
   删除临时目录。续传是分片级的；playlist 或清单指纹变化会从零开始。
-  `--mirror` 和最终输出的内容寻址缓存不适用于 HLS/DASH。
-  跨源 playlist/密钥/分片 URL 默认剥离敏感请求头，除非开启
-  `allow_cross_origin_auth`。直播 HLS 和动态 DASH 每次都从新窗口开始，不支持
+  `--mirror` 适用于 DASH 清单但不适用于 HLS playlist；最终输出的内容寻址缓存
+  不适用。
+  跨源 playlist/密钥/分片 URL 只保留安全允许列表中的请求头；自定义头和凭据
+  默认剥离，除非开启 `allow_cross_origin_auth`。直播 HLS 和动态 DASH 每次都从新窗口开始，不支持
   续传；取消或失败会保留已录分片供检查，`clean --orphans` 也会清理失败直播
   任务的临时文件。AES-128 密钥在运行时获取且不落盘；加密分片
   先保存为 `.enc`，解密后的 `.bin` 用于续传和拼接。BYTERANGE 分片使用精确
@@ -388,11 +446,18 @@ provider token 在运行时解析，不会写入任务 sidecar。Unix 上 sideca
 - 解压默认关闭。先校验压缩包，再解压到临时目录，最后原子 rename。
   `--rename` 会为已存在的解压目标加后缀；`--no-delete-archive` 可覆盖配置中的
   删除行为。
-- `--output` 用于单文件 HTTP/FTP/HLS/DASH 直链；Hub 仓库和 BitTorrent 请用
-  `--dir`，这两个后端会拒绝 `--output`。
-- BitTorrent 只做 leech：下载期间响应上传，完成后暂停，不常驻做种。目标位置
+- `--output` 用于单文件 HTTP/FTP/HLS/DASH/ED2K 直链；Hub 仓库和 BitTorrent
+  请用 `--dir`，这两个后端会拒绝 `--output`。
+- BitTorrent 默认严格只做 leech：禁止分片上传，完成后暂停，不常驻做种；需要
+  下载期间响应对端时设置 `bt.upload = true`。目标位置
   已有文件时默认拒绝覆盖，需显式 `--force`；正常情况下续传由 librqbit 的
   持久化状态负责。
+- 从 2.x 升级：Hub 与 BitTorrent 资源不再使用专属 `ResourceKind` 变体，旧
+  sidecar 中 `kind` 为 `hub` 或 `bit_torrent` 的任务无法读取。无法读取的
+  sidecar 会自动移动到 `<state_dir>/tasks/legacy/`，之后需要重新添加任务。
+- ED2K 严格只下载，且只使用配置中的服务器列表：拒绝 peer 上传请求、从不发布
+  文件，临时 part 写入 `<output>.shaul.ed2k.parts/`，完成后校验 Red ED2K
+  哈希，链接带 AICH 根时同时校验 AICH。`--mirror` 与内容缓存不适用。
 
 ## 库文档
 

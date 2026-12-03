@@ -13,15 +13,18 @@ readme = "README.md"
 shaul-bt = { workspace = true, optional = true }
 shaul-core.workspace = true
 shaul-dash = { workspace = true, optional = true }
+shaul-ed2k = { workspace = true, optional = true }
 shaul-ftp = { workspace = true, optional = true }
 shaul-hls = { workspace = true, optional = true }
 shaul-hub.workspace = true
 shaul-http.workspace = true
+serde.workspace = true
 
 [features]
 default = []
 bt = ["dep:shaul-bt"]
 dash = ["dep:shaul-dash"]
+ed2k = ["dep:shaul-ed2k"]
 ftp = ["dep:shaul-ftp"]
 hls = ["dep:shaul-hls"]
 xet = ["shaul-hub/xet"]
@@ -39,6 +42,7 @@ sha2.workspace = true
 tar.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
+toml.workspace = true
 url.workspace = true
 
 [[bench]]

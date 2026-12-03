@@ -59,6 +59,13 @@ backend is protocol-isolated: `shaul-core` does not depend on HLS.
   `live_segments` (`--live-segments`); the backend polls at the target
   duration, records new media sequence numbers, and stops at the limit or
   `#EXT-X-ENDLIST`
+- Alternate audio renditions (`#EXT-X-MEDIA`) for VOD and bounded live captures
+  with `--mux-audio` (or `TaskOptions::mux_audio`): the `DEFAULT`, then
+  `AUTOSELECT`, then first rendition is downloaded and muxed with the video by
+  an external `ffmpeg` (`SHAUL_FFMPEG` overrides the executable path).
+  `--audio-include` / `--audio-exclude` globs select a rendition by URI, name,
+  language, group or channels. Live captures record audio and video windows
+  together and remux them when the capture stops.
 
 Not supported yet:
 
@@ -66,8 +73,6 @@ Not supported yet:
 - Unbounded live capture (a duration or segment limit is required)
 - Live resume (a new run starts from the current window)
 - DASH (use the separate `shaul-dash` crate)
-- Alternate audio renditions and multi-track selection
-- ffmpeg remuxing
 - Content-addressed cache for the final output
 - `--mirror` (ignored for HLS tasks)
 
@@ -82,8 +87,9 @@ The output extension is `.mp4` when the playlist has an init map, otherwise
   through `<output>.shaul.part`; the temporary directory is removed on success.
   `shaul clean --orphans` removes the directory (and the concatenation
   `.part`) left by completed or cancelled tasks.
-- Cross-origin playlist, key and segment URLs have sensitive headers stripped
-  unless `allow_cross_origin_auth` is enabled.
+- Cross-origin playlist, key and segment URLs keep only a safe allowlist of
+  request headers; custom headers and credentials are stripped unless
+  `allow_cross_origin_auth` is enabled.
 - AES-128 keys are fetched at run time, kept in memory only and never written
   to the task sidecar. Encrypted segments are staged as `.enc` files and
   decrypted to the `.bin` files used for resume and concatenation.

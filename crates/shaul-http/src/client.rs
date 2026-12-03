@@ -2,7 +2,7 @@
 
 use base64::Engine;
 use http::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
-use shaul_core::{Auth, Config, Error, ProxySetting, RequestOptions, Result, expand_env};
+use shaul_core::{Auth, CoreConfig, Error, ProxySetting, RequestOptions, Result, expand_env};
 use url::Url;
 
 /// Builds request headers from configured headers and authentication. Caller
@@ -71,7 +71,7 @@ pub fn same_origin(left: &Url, right: &Url) -> bool {
 
 /// Builds a reqwest proxy from the explicit proxy configuration, honoring the
 /// configured `no_proxy` list.
-pub fn proxy_from_config(config: &Config) -> Result<Option<reqwest::Proxy>> {
+pub fn proxy_from_config(config: &CoreConfig) -> Result<Option<reqwest::Proxy>> {
     let ProxySetting::Url(url) = config.proxy_setting() else {
         return Ok(None);
     };

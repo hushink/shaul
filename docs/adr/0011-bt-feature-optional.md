@@ -11,5 +11,5 @@ CLI 作为"开箱即用"的入口默认包含全部后端。
   使用 BT 后端。
 - 默认构建的 `default_router` 不注册 `TorrentParser`/`BtBackend`；CLI 构建的
   会注册。
-- BT 任务只做 leech：下载期间按协议响应上传，完成后立即暂停；不提供做种或
-  分享率参数。
+- BT 任务只做 leech：默认禁止分片上传（`bt.upload = false`），完成后立即
+  暂停；`bt.upload = true` 可选择在下载期间响应上传。不提供做种或分享率参数。

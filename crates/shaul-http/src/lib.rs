@@ -18,13 +18,13 @@ pub mod segment;
 pub use backend::HttpBackend;
 pub use parser::DirectLinkParser;
 
-use shaul_core::{Config, Error, ParserRegistry, Result, Router, backend_arc, parser_arc};
+use shaul_core::{CoreConfig, Error, ParserRegistry, Result, Router, backend_arc, parser_arc};
 
 /// Applies `network.ca_certificate` to a reqwest client builder. The file may
 /// contain one or more PEM-encoded root certificates.
 pub fn configure_tls(
     builder: reqwest::ClientBuilder,
-    config: &Config,
+    config: &CoreConfig,
 ) -> Result<reqwest::ClientBuilder> {
     let Some(path) = &config.network.ca_certificate else {
         return Ok(builder);
@@ -47,7 +47,7 @@ pub fn configure_tls(
 }
 
 /// Build a router containing only the default direct-link HTTP stack.
-pub fn default_router(config: &Config) -> Result<Router> {
+pub fn default_router(config: &CoreConfig) -> Result<Router> {
     let parser = ParserRegistry::new().with(parser_arc(DirectLinkParser));
     let backend = backend_arc(HttpBackend::new(config)?);
     Ok(Router::new(parser, vec![backend]))

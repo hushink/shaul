@@ -51,7 +51,7 @@ async fn main() -> Result<()> {
     parsers.register(parser_arc(DirectLinkParser));
     let router = Router::new(parsers, vec![backend_arc(HttpBackend::new(&config)?)]);
     let store: Arc<dyn TaskStore> = Arc::new(SidecarStore::new(config.state_dir()?)?);
-    let engine = DownloadEngine::new(Arc::new(router), store, config);
+    let engine = DownloadEngine::new(Arc::new(router), store, config.core);
 
     let link = Link::new(
         std::env::args()

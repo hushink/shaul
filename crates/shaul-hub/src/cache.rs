@@ -127,7 +127,7 @@ pub async fn unique_path(path: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shaul_core::{ChecksumAlgorithm, Config, TaskOptions};
+    use shaul_core::{ChecksumAlgorithm, CoreConfig, TaskOptions};
 
     #[tokio::test]
     async fn reuse_verifies_a_known_checksum() {
@@ -137,7 +137,7 @@ mod tests {
         let good = compute_file_checksum(path.clone(), ChecksumAlgorithm::Sha256)
             .await
             .unwrap();
-        let options = Config::default()
+        let options = CoreConfig::default()
             .resolve(dir.path(), &TaskOptions::default())
             .unwrap();
 

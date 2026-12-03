@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use shaul_core::{Config, DownloadEngine, Link, SidecarStore, TaskOptions, TaskState};
+use shaul_core::{CoreConfig, DownloadEngine, Link, SidecarStore, TaskOptions, TaskState};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -130,6 +130,19 @@ const MULTI_DIFFERENT_INIT_MPD: &str = r#"<MPD type="static"><Period id="p1">
   </Representation></AdaptationSet>
 </Period></MPD>"#;
 
+const XLINK_MPD: &str = r#"<MPD type="static">
+  <Period href="xlink-period.xml" actuate="onLoad"/>
+</MPD>"#;
+
+const XLINK_PERIOD_XML: &str = r#"<Period>
+  <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+    <SegmentTemplate media="xlink-seg-$Number$.m4s" initialization="xlink-init.mp4"
+        timescale="1000" startNumber="1">
+      <SegmentTimeline><S t="0" d="2000" r="1"/></SegmentTimeline>
+    </SegmentTemplate>
+  </Representation></AdaptationSet>
+</Period>"#;
+
 const RANGE_DATA: &[u8] = b"IIIIAAABBB";
 
 struct DashServer {
@@ -212,6 +225,10 @@ async fn handle(
         respond(&mut socket, "500 Internal Server Error", b"failed").await;
         return;
     }
+    if path == "/broken.mpd" {
+        respond(&mut socket, "500 Internal Server Error", b"broken").await;
+        return;
+    }
 
     let mut headers = HashMap::new();
     for line in request.lines().skip(1) {
@@ -244,6 +261,11 @@ async fn handle(
         "/multi-shared.mpd" => MULTI_SHARED_INIT_MPD.as_bytes().to_vec(),
         "/multi-no-init.mpd" => MULTI_NO_INIT_MPD.as_bytes().to_vec(),
         "/multi-different-init.mpd" => MULTI_DIFFERENT_INIT_MPD.as_bytes().to_vec(),
+        "/xlink.mpd" => XLINK_MPD.as_bytes().to_vec(),
+        "/xlink-period.xml" => XLINK_PERIOD_XML.as_bytes().to_vec(),
+        "/xlink-init.mp4" => b"XI".to_vec(),
+        "/xlink-seg-1.m4s" => b"X1".to_vec(),
+        "/xlink-seg-2.m4s" => b"X2".to_vec(),
         "/multi-init-a.mp4" => b"INIT-A".to_vec(),
         "/multi-init-b.mp4" => b"INIT-B".to_vec(),
         "/p1-1.m4s" => b"A1".to_vec(),
@@ -309,8 +331,8 @@ async fn respond(socket: &mut TcpStream, status: &str, body: &[u8]) {
     let _ = socket.shutdown().await;
 }
 
-fn test_config(dir: &Path) -> Config {
-    let mut config = Config::default();
+fn test_config(dir: &Path) -> CoreConfig {
+    let mut config = CoreConfig::default();
     config.state_dir = Some(dir.join("state"));
     config.download.dir = dir.join("downloads");
     config.download.connections = 2;
@@ -321,7 +343,7 @@ fn test_config(dir: &Path) -> Config {
     config
 }
 
-fn engine(config: &Config) -> DownloadEngine {
+fn engine(config: &CoreConfig) -> DownloadEngine {
     let router = shaul_dash::default_router(config).unwrap();
     let store = Arc::new(SidecarStore::new(config.state_dir().unwrap()).unwrap());
     DownloadEngine::new(Arc::new(router), store, config.clone())
@@ -329,7 +351,7 @@ fn engine(config: &Config) -> DownloadEngine {
 
 async fn download(
     engine: &DownloadEngine,
-    config: &Config,
+    config: &CoreConfig,
     url: String,
     options: TaskOptions,
 ) -> shaul_core::Task {
@@ -625,6 +647,118 @@ async fn downloads_a_segment_template_vod() {
 }
 
 #[tokio::test]
+async fn falls_back_to_a_manifest_mirror() {
+    let server = DashServer::spawn(None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let engine = engine(&config);
+    let mirror = url::Url::parse(&server.url("/manifest.mpd")).unwrap();
+
+    let task = download(
+        &engine,
+        &config,
+        server.url("/broken.mpd"),
+        TaskOptions {
+            mirrors: vec![mirror],
+            ..TaskOptions::default()
+        },
+    )
+    .await;
+    assert_eq!(task.state, TaskState::Completed);
+    assert_eq!(
+        tokio::fs::read(config.download.dir.join("broken.mp4"))
+            .await
+            .unwrap(),
+        b"INIT-1080H1H2H3".to_vec()
+    );
+
+    let requests = server.take_requests();
+    // Parsing and the backend each retry the broken primary before falling
+    // back to the mirror manifest.
+    assert!(
+        requests
+            .iter()
+            .filter(|path| path.as_str() == "/broken.mpd")
+            .count()
+            >= 2
+    );
+    assert!(requests.iter().any(|path| path == "/manifest.mpd"));
+    assert!(requests.iter().any(|path| path == "/seg-1080p-00001.m4s"));
+}
+
+#[tokio::test]
+async fn uses_the_primary_manifest_without_fetching_mirrors() {
+    let server = DashServer::spawn(None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let engine = engine(&config);
+    let mirror = url::Url::parse(&server.url("/broken.mpd")).unwrap();
+
+    let task = download(
+        &engine,
+        &config,
+        server.url("/manifest.mpd"),
+        TaskOptions {
+            mirrors: vec![mirror],
+            ..TaskOptions::default()
+        },
+    )
+    .await;
+    assert_eq!(task.state, TaskState::Completed);
+
+    let requests = server.take_requests();
+    assert!(!requests.iter().any(|path| path == "/broken.mpd"));
+}
+
+#[tokio::test]
+async fn fails_when_every_manifest_source_fails() {
+    let server = DashServer::spawn(None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let engine = engine(&config);
+    let mirror = url::Url::parse(&server.url("/broken.mpd?mirror=1")).unwrap();
+
+    let result = engine
+        .add(
+            Link::new(server.url("/broken.mpd")).unwrap(),
+            config.download.dir.clone(),
+            TaskOptions {
+                mirrors: vec![mirror],
+                ..TaskOptions::default()
+            },
+        )
+        .await;
+    assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn resolves_xlink_periods() {
+    let server = DashServer::spawn(None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let engine = engine(&config);
+
+    let task = download(
+        &engine,
+        &config,
+        server.url("/xlink.mpd"),
+        TaskOptions::default(),
+    )
+    .await;
+    assert_eq!(task.state, TaskState::Completed);
+    assert_eq!(
+        tokio::fs::read(config.download.dir.join("xlink.mp4"))
+            .await
+            .unwrap(),
+        b"XIX1X2".to_vec()
+    );
+
+    let requests = server.take_requests();
+    assert!(requests.iter().any(|path| path == "/xlink-period.xml"));
+    assert!(requests.iter().any(|path| path == "/xlink-seg-1.m4s"));
+}
+
+#[tokio::test]
 async fn honors_include_selection() {
     let server = DashServer::spawn(None).await;
     let dir = tempfile::tempdir().unwrap();
@@ -723,6 +857,99 @@ async fn downloads_a_multi_period_manifest_without_initialization() {
 }
 
 #[tokio::test]
+async fn downloads_only_the_selected_period_of_a_multi_period_manifest() {
+    let server = DashServer::spawn(None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let engine = engine(&config);
+
+    let task = download(
+        &engine,
+        &config,
+        server.url("/multi-different-init.mpd"),
+        TaskOptions {
+            period: Some("p2".to_string()),
+            ..TaskOptions::default()
+        },
+    )
+    .await;
+    assert_eq!(task.state, TaskState::Completed);
+    assert_eq!(
+        tokio::fs::read(config.download.dir.join("multi-different-init.mp4"))
+            .await
+            .unwrap(),
+        b"INIT-BB1B2".to_vec()
+    );
+
+    let requests = server.take_requests();
+    assert!(!requests.iter().any(|path| path == "/multi-init-a.mp4"));
+    assert!(!requests.iter().any(|path| path == "/p1-1.m4s"));
+    assert!(requests.iter().any(|path| path == "/multi-init-b.mp4"));
+    assert!(requests.iter().any(|path| path == "/p2-1.m4s"));
+}
+
+#[tokio::test]
+async fn rejects_an_unknown_period_selector() {
+    let server = DashServer::spawn(None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let engine = engine(&config);
+
+    let result = engine
+        .add(
+            Link::new(server.url("/multi-different-init.mpd")).unwrap(),
+            config.download.dir.clone(),
+            TaskOptions {
+                period: Some("p9".to_string()),
+                ..TaskOptions::default()
+            },
+        )
+        .await;
+    assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn accepts_incompatible_periods_when_remuxing_is_enabled() {
+    let server = DashServer::spawn(None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let engine = engine(&config);
+
+    let task = engine
+        .add(
+            Link::new(server.url("/multi-different-init.mpd")).unwrap(),
+            config.download.dir.clone(),
+            TaskOptions {
+                remux_periods: Some(true),
+                ..TaskOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(task.state, TaskState::Pending);
+}
+
+#[tokio::test]
+async fn rejects_period_selection_for_live_manifests() {
+    let server = LiveDashServer::spawn().await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let engine = engine(&config);
+
+    let result = engine
+        .add(
+            Link::new(server.url("/live.mpd")).unwrap(),
+            config.download.dir.clone(),
+            TaskOptions {
+                period: Some("1".to_string()),
+                ..TaskOptions::default()
+            },
+        )
+        .await;
+    assert!(result.is_err());
+}
+
+#[tokio::test]
 async fn downloads_a_segment_list_with_byte_ranges() {
     let server = DashServer::spawn(None).await;
     let dir = tempfile::tempdir().unwrap();
@@ -766,6 +993,61 @@ async fn downloads_a_segment_base_object_and_uses_the_mime_extension() {
             .unwrap(),
         RANGE_DATA.to_vec()
     );
+}
+
+#[tokio::test]
+async fn resume_keeps_the_stored_output_path_when_rename_is_enabled() {
+    let server = DashServer::spawn(Some("/fseg-2.m4s")).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_config(dir.path());
+    config.download.connections = 1;
+    let engine = engine(&config);
+
+    let task = engine
+        .add(
+            Link::new(server.url("/fail.mpd")).unwrap(),
+            config.download.dir.clone(),
+            TaskOptions {
+                connections: Some(1),
+                rename_on_conflict: true,
+                ..TaskOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(engine.run_task(task.id).await.is_err());
+    let task = engine.status(task.id).await.unwrap();
+    assert_eq!(task.state, TaskState::Failed);
+
+    let temp_dir = config.download.dir.join("fail.mp4.shaul.dash.parts");
+    assert!(
+        tokio::fs::try_exists(temp_dir.join("segment-00000.bin"))
+            .await
+            .unwrap()
+    );
+    tokio::fs::write(config.download.dir.join("fail.mp4"), b"existing")
+        .await
+        .unwrap();
+
+    let _ = server.take_requests();
+    engine.resume(task.id).await.unwrap();
+    let task = engine.run_task(task.id).await.unwrap();
+    assert_eq!(task.state, TaskState::Completed);
+    assert!(
+        !config.download.dir.join("fail-1.mp4").exists(),
+        "resume must keep the stored output path instead of renaming"
+    );
+    assert_eq!(
+        tokio::fs::read(config.download.dir.join("fail.mp4"))
+            .await
+            .unwrap(),
+        b"FINITF1F2".to_vec()
+    );
+
+    let requests = server.take_requests();
+    assert!(!requests.iter().any(|path| path == "/fail-init.mp4"));
+    assert!(!requests.iter().any(|path| path == "/fseg-1.m4s"));
+    assert!(requests.iter().any(|path| path == "/fseg-2.m4s"));
 }
 
 #[tokio::test]

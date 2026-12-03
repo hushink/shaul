@@ -122,7 +122,8 @@ SegmentTemplate；动态录制使用同样的 `--live-duration` / `--live-segmen
 
 ## 配置
 
-优先级为 **命令行参数 > 配置文件 > 环境变量 > 默认值**。
+配置目录、`config.toml` 与环境变量分层完全归 CLI 所有；`shaul` 库门面只提供
+程序化配置。优先级为 **命令行参数 > 配置文件 > 环境变量 > 默认值**。
 
 `shaul config path` 打印解析后的配置路径。`--config PATH` 或 `SHAUL_CONFIG`
 可覆盖它；默认路径为 `~/.shaul/config.toml`。任务状态保存在

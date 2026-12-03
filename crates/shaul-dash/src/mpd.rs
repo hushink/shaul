@@ -8,7 +8,16 @@ use sha2::{Digest, Sha256};
 use shaul_core::{ByteRange, Error, Result};
 use url::Url;
 
-const MAX_SEGMENTS: u64 = 100_000;
+pub(crate) const MAX_SEGMENTS: u64 = 100_000;
+/// Maximum element nesting accepted from a manifest. Real manifests are only
+/// a handful of levels deep; the limit keeps recursive resolution and drop
+/// glue from exhausting the stack.
+pub(crate) const MAX_XML_DEPTH: usize = 64;
+/// Maximum number of XML elements accepted from one manifest. The segment
+/// expansion limit is 100k, so this leaves room for the surrounding structure.
+pub(crate) const MAX_XML_NODES: usize = 250_000;
+/// Maximum size of one expanded segment URL template.
+pub(crate) const MAX_TEMPLATE_OUTPUT_BYTES: usize = 64 * 1024;
 
 /// A parsed DASH manifest.
 #[derive(Clone, Debug)]
@@ -68,6 +77,8 @@ pub struct SelectedRepresentation {
     pub mime_type: Option<String>,
     /// Effective codecs string.
     pub codecs: Option<String>,
+    /// Effective `lang` attribute.
+    pub lang: Option<String>,
     /// Default output extension (`mp4` or `webm`).
     pub extension: &'static str,
     /// Whether the manifest was dynamic (`type="dynamic"`).
@@ -83,6 +94,63 @@ pub struct SelectedRepresentation {
     /// Per-Period initialization and media segments. Single-Period
     /// representations have one part.
     pub parts: Vec<RepresentationPart>,
+    /// SegmentBase addressing details when the selection is a single object
+    /// with a `sidx` index.
+    pub segment_base: Option<SegmentBaseInfo>,
+}
+
+/// SegmentBase byte ranges used to expand a single-file Representation.
+#[derive(Clone, Debug)]
+pub struct SegmentBaseInfo {
+    /// Byte range of the `sidx` box inside the object.
+    pub index_range: ByteRange,
+    /// Optional byte range of the initialization segment.
+    pub initialization_range: Option<ByteRange>,
+}
+
+/// A manifest selection and whether its static Periods can be concatenated
+/// directly.
+#[derive(Clone, Debug)]
+pub struct ManifestSelection {
+    /// Selected representation. For static multi-Period manifests,
+    /// `parts` carries each Period's initialization and media segments.
+    pub representation: SelectedRepresentation,
+    /// True when the static Periods use different initialization segments,
+    /// MIME types or codecs and must be materialized separately before an
+    /// external remux.
+    pub requires_remux: bool,
+}
+
+/// One text track selected for sidecar download.
+#[derive(Clone, Debug)]
+pub struct SubtitleTrack {
+    /// Stable output label, preferring `lang`, then the AdaptationSet id.
+    pub label: String,
+    /// Declared language, when present.
+    pub lang: Option<String>,
+    /// Effective MIME type.
+    pub mime_type: Option<String>,
+    /// Sidecar file extension (`vtt`, `ttml`, `srt`, `txt`, ...).
+    pub extension: &'static str,
+    /// Optional initialization segment, written once.
+    pub initialization: Option<SegmentRef>,
+    /// Media segments in Period order.
+    pub segments: Vec<SegmentRef>,
+}
+
+/// One image track selected for sidecar download.
+#[derive(Clone, Debug)]
+pub struct ThumbnailTrack {
+    /// Stable output label, preferring `lang`, then the AdaptationSet id.
+    pub label: String,
+    /// Declared language, when present.
+    pub lang: Option<String>,
+    /// Effective MIME type.
+    pub mime_type: Option<String>,
+    /// Image file extension (`jpg`, `png`, `webp`, ...).
+    pub extension: &'static str,
+    /// Image segments in Period order.
+    pub segments: Vec<SegmentRef>,
 }
 
 /// One Period's initialization and media segments within a selected
@@ -218,9 +286,19 @@ fn now_epoch_secs() -> f64 {
 
 #[derive(Clone, Debug)]
 struct Period {
+    id: Option<String>,
     start: Option<f64>,
     duration: Option<f64>,
     adaptation_sets: Vec<AdaptationSet>,
+}
+
+/// Stable identity of one Period during a live capture.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PeriodKey {
+    /// `Period@id`, when present.
+    pub id: Option<String>,
+    /// Computed presentation start in milliseconds, when known.
+    pub start_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug)]
@@ -250,6 +328,13 @@ struct Representation {
     has_base: bool,
     template: Option<Template>,
     list: Option<SegmentList>,
+    segment_base: Option<SegmentBase>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct SegmentBase {
+    index_range: Option<ByteRange>,
+    initialization_range: Option<ByteRange>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -273,17 +358,25 @@ struct SegmentList {
 }
 
 #[derive(Clone, Debug)]
-struct Node {
-    name: String,
-    attributes: BTreeMap<String, String>,
-    children: Vec<Node>,
-    text: String,
+pub(crate) struct Node {
+    pub(crate) name: String,
+    pub(crate) attributes: BTreeMap<String, String>,
+    pub(crate) children: Vec<Node>,
+    pub(crate) text: String,
 }
 
 impl DashManifest {
     /// Parse an MPD document fetched from `url`.
+    ///
+    /// This synchronous entry point rejects `xlink:href`. The parser and
+    /// backend resolve XLinks asynchronously before building the manifest.
     pub fn parse(url: &Url, text: &str) -> Result<Self> {
-        let root = parse_xml(text)?;
+        Self::from_node(url, &parse_xml(text)?)
+    }
+
+    /// Builds a manifest from an already parsed XML tree. Any remaining
+    /// `xlink:href` references are rejected.
+    pub(crate) fn from_node(url: &Url, root: &Node) -> Result<Self> {
         if root.name != "MPD" {
             return Err(Error::Backend("DASH manifest root is not MPD".to_string()));
         }
@@ -326,18 +419,13 @@ impl DashManifest {
             .attr("timeShiftBufferDepth")
             .map(parse_iso_duration)
             .transpose()?;
-        let base_url = resolve_base(url, &root)?;
+        let base_url = resolve_base(url, root)?;
         let has_base = root.child("BaseURL").is_some();
 
         let period_nodes: Vec<&Node> = root.children("Period").collect();
         if period_nodes.is_empty() {
             return Err(Error::Backend(
                 "DASH manifest contains no Period".to_string(),
-            ));
-        }
-        if dynamic && period_nodes.len() > 1 {
-            return Err(Error::Backend(
-                "dynamic multi-period DASH is not supported".to_string(),
             ));
         }
         let mut periods = Vec::new();
@@ -367,6 +455,7 @@ impl DashManifest {
                 ));
             }
             periods.push(Period {
+                id: period_node.attr("id").map(str::to_string),
                 start: period_start,
                 duration: period_duration,
                 adaptation_sets,
@@ -393,18 +482,287 @@ impl DashManifest {
     /// prefer the first Period's representation id when it is available, and
     /// require compatible MIME/codecs and identical initialization segments.
     pub fn select(&self, include: &[String], exclude: &[String]) -> Result<SelectedRepresentation> {
+        self.select_with_remux(include, exclude, false)
+            .map(|selection| selection.representation)
+    }
+
+    /// Selects the best representation. When `allow_remux` is true, static
+    /// Periods with different initialization segments, MIME types or codecs
+    /// are selected separately and [`ManifestSelection::requires_remux`] is
+    /// set instead of failing.
+    pub fn select_with_remux(
+        &self,
+        include: &[String],
+        exclude: &[String],
+        allow_remux: bool,
+    ) -> Result<ManifestSelection> {
+        self.select_with_category(include, exclude, None, allow_remux)
+    }
+
+    /// Selects the best audio Representation, or `None` when the manifest has
+    /// no audio AdaptationSet.
+    pub fn select_audio(
+        &self,
+        include: &[String],
+        exclude: &[String],
+    ) -> Result<Option<SelectedRepresentation>> {
+        Ok(self
+            .select_audio_with_remux(include, exclude, false)?
+            .map(|selection| selection.representation))
+    }
+
+    /// Selects the best audio Representation, allowing static Periods that
+    /// require remuxing when `allow_remux` is true.
+    pub fn select_audio_with_remux(
+        &self,
+        include: &[String],
+        exclude: &[String],
+        allow_remux: bool,
+    ) -> Result<Option<ManifestSelection>> {
+        if !self.has_audio() {
+            return Ok(None);
+        }
+        self.select_with_category(include, exclude, Some(1), allow_remux)
+            .map(Some)
+    }
+
+    /// Selects every text track in a static manifest for sidecar download.
+    ///
+    /// Tracks are matched across Periods by AdaptationSet id, then language.
+    /// Within one AdaptationSet the highest-bandwidth text Representation is
+    /// chosen. A track's Period segments must share the same format and
+    /// initialization segment.
+    pub fn select_subtitles(&self) -> Result<Vec<SubtitleTrack>> {
+        self.select_subtitles_in_period(None)
+    }
+
+    /// Selects text tracks from one Period, or from all Periods when
+    /// `only_period` is `None`.
+    pub(crate) fn select_subtitles_in_period(
+        &self,
+        only_period: Option<usize>,
+    ) -> Result<Vec<SubtitleTrack>> {
+        struct Track {
+            key: String,
+            label: String,
+            lang: Option<String>,
+            mime_type: Option<String>,
+            extension: &'static str,
+            initialization: Option<SegmentRef>,
+            segments: Vec<SegmentRef>,
+        }
+
+        if self.dynamic {
+            return Err(Error::Backend(
+                "DASH subtitle sidecars require a static manifest".to_string(),
+            ));
+        }
+        let mut tracks: Vec<Track> = Vec::new();
+        for (period_index, period) in self.periods.iter().enumerate() {
+            if only_period.is_some_and(|index| index != period_index) {
+                continue;
+            }
+            let mut position = 0usize;
+            for set in &period.adaptation_sets {
+                let Some(representation) = best_text_representation(set) else {
+                    continue;
+                };
+                let resolved = resolve_selected(
+                    self,
+                    period,
+                    set,
+                    representation,
+                    self.period_total_duration(period_index),
+                )?;
+                let key = subtitle_track_key(set, &resolved, position);
+                let label = resolved
+                    .lang
+                    .clone()
+                    .or_else(|| set.id.clone())
+                    .unwrap_or_else(|| format!("track-{}", position + 1));
+                let extension = subtitle_extension(resolved.mime_type.as_deref());
+                position += 1;
+
+                if let Some(track) = tracks.iter_mut().find(|track| track.key == key) {
+                    if track.extension != extension {
+                        return Err(Error::Backend(
+                            "multi-period DASH subtitle formats differ between Periods".to_string(),
+                        ));
+                    }
+                    if let (Some(first), Some(next)) = (&track.mime_type, &resolved.mime_type)
+                        && first != next
+                    {
+                        return Err(Error::Backend(
+                            "multi-period DASH subtitle MIME types differ between Periods"
+                                .to_string(),
+                        ));
+                    }
+                    if track.initialization != resolved.initialization {
+                        return Err(Error::Backend(
+                            "multi-period DASH subtitles require identical initialization segments \
+                             across Periods"
+                                .to_string(),
+                        ));
+                    }
+                    track.segments.extend(resolved.segments);
+                } else {
+                    tracks.push(Track {
+                        key,
+                        label,
+                        lang: resolved.lang.clone(),
+                        mime_type: resolved.mime_type.clone(),
+                        extension,
+                        initialization: resolved.initialization,
+                        segments: resolved.segments,
+                    });
+                }
+            }
+        }
+        Ok(tracks
+            .into_iter()
+            .map(|track| SubtitleTrack {
+                label: track.label,
+                lang: track.lang,
+                mime_type: track.mime_type,
+                extension: track.extension,
+                initialization: track.initialization,
+                segments: track.segments,
+            })
+            .collect())
+    }
+
+    /// Selects every image track in a static manifest for sidecar download.
+    ///
+    /// Tracks are matched across Periods by AdaptationSet id, then language.
+    /// Within one AdaptationSet the highest-bandwidth image Representation is
+    /// chosen. Each Period contributes its image segments in order.
+    pub fn select_thumbnails(&self) -> Result<Vec<ThumbnailTrack>> {
+        self.select_thumbnails_in_period(None)
+    }
+
+    /// Selects image tracks from one Period, or from all Periods when
+    /// `only_period` is `None`.
+    pub(crate) fn select_thumbnails_in_period(
+        &self,
+        only_period: Option<usize>,
+    ) -> Result<Vec<ThumbnailTrack>> {
+        struct Track {
+            key: String,
+            label: String,
+            lang: Option<String>,
+            mime_type: Option<String>,
+            extension: &'static str,
+            segments: Vec<SegmentRef>,
+        }
+
+        if self.dynamic {
+            return Err(Error::Backend(
+                "DASH thumbnail sidecars require a static manifest".to_string(),
+            ));
+        }
+        let mut tracks: Vec<Track> = Vec::new();
+        for (period_index, period) in self.periods.iter().enumerate() {
+            if only_period.is_some_and(|index| index != period_index) {
+                continue;
+            }
+            let mut position = 0usize;
+            for set in &period.adaptation_sets {
+                let Some(representation) = best_image_representation(set) else {
+                    continue;
+                };
+                let resolved = resolve_selected(
+                    self,
+                    period,
+                    set,
+                    representation,
+                    self.period_total_duration(period_index),
+                )?;
+                let key = image_track_key(set, &resolved, position);
+                let label = resolved
+                    .lang
+                    .clone()
+                    .or_else(|| set.id.clone())
+                    .unwrap_or_else(|| format!("thumbnails-{}", position + 1));
+                let extension = image_extension(resolved.mime_type.as_deref());
+                position += 1;
+
+                if let Some(track) = tracks.iter_mut().find(|track| track.key == key) {
+                    if track.extension != extension {
+                        return Err(Error::Backend(
+                            "multi-period DASH thumbnail formats differ between Periods"
+                                .to_string(),
+                        ));
+                    }
+                    if let (Some(first), Some(next)) = (&track.mime_type, &resolved.mime_type)
+                        && first != next
+                    {
+                        return Err(Error::Backend(
+                            "multi-period DASH thumbnail MIME types differ between Periods"
+                                .to_string(),
+                        ));
+                    }
+                    track.segments.extend(resolved.segments);
+                } else {
+                    tracks.push(Track {
+                        key,
+                        label,
+                        lang: resolved.lang.clone(),
+                        mime_type: resolved.mime_type.clone(),
+                        extension,
+                        segments: resolved.segments,
+                    });
+                }
+            }
+        }
+        Ok(tracks
+            .into_iter()
+            .map(|track| ThumbnailTrack {
+                label: track.label,
+                lang: track.lang,
+                mime_type: track.mime_type,
+                extension: track.extension,
+                segments: track.segments,
+            })
+            .collect())
+    }
+
+    /// Whether any Period declares an audio AdaptationSet.
+    pub fn has_audio(&self) -> bool {
+        self.periods.iter().any(|period| {
+            period.adaptation_sets.iter().any(|set| {
+                set.representations
+                    .iter()
+                    .any(|representation| media_category(set, representation) == Some(1))
+            })
+        })
+    }
+
+    fn select_with_category(
+        &self,
+        include: &[String],
+        exclude: &[String],
+        required_category: Option<u8>,
+        allow_remux: bool,
+    ) -> Result<ManifestSelection> {
         let include = glob_set(include)?;
         let exclude = glob_set(exclude)?;
         if self.dynamic {
-            let period = &self.periods[0];
-            let (set, representation) = best_representation(period, &include, &exclude, None)?;
-            return resolve_selected(
-                self,
-                period,
-                set,
-                representation,
-                self.period_total_duration(0),
-            );
+            // A live manifest lists the current Period last; earlier entries
+            // are usually already expired.
+            let index = self.periods.len() - 1;
+            let period = &self.periods[index];
+            let (set, representation) =
+                best_representation(period, &include, &exclude, None, required_category)?;
+            return Ok(ManifestSelection {
+                representation: resolve_selected(
+                    self,
+                    period,
+                    set,
+                    representation,
+                    self.period_total_duration(index),
+                )?,
+                requires_remux: false,
+            });
         }
 
         let mut parts = Vec::new();
@@ -414,9 +772,15 @@ impl DashManifest {
         let mut first: Option<SelectedRepresentation> = None;
         let mut selected_id: Option<String> = None;
         let mut total_segments = 0u64;
+        let mut requires_remux = false;
         for (index, period) in self.periods.iter().enumerate() {
-            let (set, representation) =
-                best_representation(period, &include, &exclude, selected_id.as_deref())?;
+            let (set, representation) = best_representation(
+                period,
+                &include,
+                &exclude,
+                selected_id.as_deref(),
+                required_category,
+            )?;
             let resolved = resolve_selected(
                 self,
                 period,
@@ -431,35 +795,34 @@ impl DashManifest {
                 )));
             }
             if let Some(first) = &first {
-                if first.extension != resolved.extension {
-                    return Err(Error::Backend(
-                        "multi-period DASH MIME types differ between Periods".to_string(),
-                    ));
-                }
-                if let (Some(first), Some(next)) = (&first.mime_type, &resolved.mime_type)
+                let initialization_mismatch = match (&initialization, &resolved.initialization) {
+                    (None, None) => false,
+                    (Some(first), Some(next)) => first != next,
+                    _ => true,
+                };
+                let incompatible = if first.extension != resolved.extension {
+                    Some("multi-period DASH MIME types differ between Periods")
+                } else if let (Some(first), Some(next)) = (&first.mime_type, &resolved.mime_type)
                     && first != next
                 {
-                    return Err(Error::Backend(
-                        "multi-period DASH MIME types differ between Periods".to_string(),
-                    ));
-                }
-                if let (Some(first), Some(next)) = (&first.codecs, &resolved.codecs)
+                    Some("multi-period DASH MIME types differ between Periods")
+                } else if let (Some(first), Some(next)) = (&first.codecs, &resolved.codecs)
                     && first != next
                 {
-                    return Err(Error::Backend(
-                        "multi-period DASH codecs differ between Periods".to_string(),
-                    ));
-                }
-                match (&initialization, &resolved.initialization) {
-                    (None, None) => {}
-                    (Some(first), Some(next)) if first == next => {}
-                    _ => {
-                        return Err(Error::Backend(
-                            "multi-period DASH requires identical initialization segments \
-                             across Periods; different init segments require remuxing"
-                                .to_string(),
-                        ));
+                    Some("multi-period DASH codecs differ between Periods")
+                } else if initialization_mismatch {
+                    Some(
+                        "multi-period DASH requires identical initialization segments \
+                         across Periods; different init segments require remuxing",
+                    )
+                } else {
+                    None
+                };
+                if let Some(message) = incompatible {
+                    if !allow_remux {
+                        return Err(Error::Backend(message.to_string()));
                     }
+                    requires_remux = true;
                 }
             } else {
                 initialization = resolved.initialization.clone();
@@ -474,18 +837,31 @@ impl DashManifest {
             ids.push(resolved.id.clone());
         }
         let first = first.expect("a manifest always has at least one Period");
-        Ok(SelectedRepresentation {
-            id: ids.join("|"),
-            bandwidth: first.bandwidth,
-            mime_type: first.mime_type,
-            codecs: first.codecs,
-            extension: first.extension,
-            live: false,
-            minimum_update_period_secs: None,
-            dynamic: None,
-            initialization,
-            segments,
-            parts,
+        if requires_remux {
+            // Each part keeps its own init; a single init must not be used.
+            initialization = None;
+        }
+        Ok(ManifestSelection {
+            representation: SelectedRepresentation {
+                id: ids.join("|"),
+                bandwidth: first.bandwidth,
+                mime_type: first.mime_type,
+                codecs: first.codecs,
+                lang: first.lang,
+                extension: first.extension,
+                live: false,
+                minimum_update_period_secs: None,
+                dynamic: None,
+                initialization,
+                segments,
+                parts,
+                segment_base: if ids.len() == 1 {
+                    first.segment_base.clone()
+                } else {
+                    None
+                },
+            },
+            requires_remux,
         })
     }
 
@@ -504,6 +880,130 @@ impl DashManifest {
         }
         Err(Error::Backend(format!(
             "DASH representation {id} disappeared from the manifest"
+        )))
+    }
+
+    /// Number of Periods in this manifest.
+    pub fn period_count(&self) -> usize {
+        self.periods.len()
+    }
+
+    /// Resolves a Period selector to its zero-based index.
+    ///
+    /// A selector that matches a `Period@id` exactly takes precedence;
+    /// otherwise a positive integer selects the Period by its 1-based
+    /// position.
+    pub fn period_index(&self, selector: &str) -> Result<usize> {
+        let selector = selector.trim();
+        if selector.is_empty() {
+            return Err(Error::Backend(
+                "DASH Period selector is empty; use a Period id or a 1-based index".to_string(),
+            ));
+        }
+        if let Some(index) = self
+            .periods
+            .iter()
+            .position(|period| period.id.as_deref() == Some(selector))
+        {
+            return Ok(index);
+        }
+        if let Ok(position) = selector.parse::<usize>() {
+            if position >= 1 && position <= self.periods.len() {
+                return Ok(position - 1);
+            }
+            return Err(Error::Backend(format!(
+                "DASH Period index {position} is out of range; the manifest has {} Period(s)",
+                self.periods.len()
+            )));
+        }
+        Err(Error::Backend(format!(
+            "DASH Period {selector} was not found; use a Period id or a 1-based index"
+        )))
+    }
+
+    /// Stable identity for `index`, used to follow Periods across live polls.
+    pub fn period_key(&self, index: usize) -> Option<PeriodKey> {
+        let period = self.periods.get(index)?;
+        Some(PeriodKey {
+            id: period.id.clone(),
+            start_ms: self
+                .period_start_seconds(index)
+                .map(|seconds| (seconds * 1000.0).round() as i64),
+        })
+    }
+
+    /// Selects a representation inside one Period, preferring `preferred_id`.
+    pub fn select_in_period(
+        &self,
+        index: usize,
+        preferred_id: Option<&str>,
+        include: &[String],
+        exclude: &[String],
+        required_category: Option<u8>,
+    ) -> Result<SelectedRepresentation> {
+        let period = self
+            .periods
+            .get(index)
+            .ok_or_else(|| Error::Backend(format!("DASH Period {index} is out of range")))?;
+        let include = glob_set(include)?;
+        let exclude = glob_set(exclude)?;
+        let (set, representation) =
+            best_representation(period, &include, &exclude, preferred_id, required_category)?;
+        resolve_selected(
+            self,
+            period,
+            set,
+            representation,
+            self.period_total_duration(index),
+        )
+    }
+
+    /// Selects the best audio Representation inside one Period.
+    ///
+    /// Returns `None` when that Period declares no audio AdaptationSet, and an
+    /// error when `index` is out of range.
+    pub fn select_audio_in_period(
+        &self,
+        index: usize,
+        include: &[String],
+        exclude: &[String],
+    ) -> Result<Option<SelectedRepresentation>> {
+        let period = self
+            .periods
+            .get(index)
+            .ok_or_else(|| Error::Backend(format!("DASH Period {index} is out of range")))?;
+        let has_audio = period.adaptation_sets.iter().any(|set| {
+            set.representations
+                .iter()
+                .any(|representation| media_category(set, representation) == Some(1))
+        });
+        if !has_audio {
+            return Ok(None);
+        }
+        self.select_in_period(index, None, include, exclude, Some(1))
+            .map(Some)
+    }
+
+    /// Selects an exact representation id inside one Period.
+    pub fn select_representation_in_period(
+        &self,
+        index: usize,
+        id: &str,
+    ) -> Result<SelectedRepresentation> {
+        let period = self
+            .periods
+            .get(index)
+            .ok_or_else(|| Error::Backend(format!("DASH Period {index} is out of range")))?;
+        let total_duration = self.period_total_duration(index);
+        for set in &period.adaptation_sets {
+            for representation in &set.representations {
+                if representation.id == id {
+                    return resolve_selected(self, period, set, representation, total_duration);
+                }
+            }
+        }
+        Err(Error::Backend(format!(
+            "DASH representation {id} disappeared from Period {index}"
         )))
     }
 
@@ -548,12 +1048,15 @@ fn best_representation<'a>(
     include: &GlobSet,
     exclude: &GlobSet,
     preferred_id: Option<&str>,
+    required_category: Option<u8>,
 ) -> Result<(&'a AdaptationSet, &'a Representation)> {
     if let Some(id) = preferred_id {
         for set in &period.adaptation_sets {
             for representation in &set.representations {
                 if representation.id == id
-                    && media_category(set, representation).is_some()
+                    && media_category(set, representation).is_some_and(|category| {
+                        required_category.is_none_or(|wanted| category == wanted)
+                    })
                     && !matches_any(exclude, set, representation)
                     && (include.is_empty() || matches_any(include, set, representation))
                 {
@@ -568,6 +1071,9 @@ fn best_representation<'a>(
             let Some(category) = media_category(set, representation) else {
                 continue;
             };
+            if required_category.is_some_and(|wanted| category != wanted) {
+                continue;
+            }
             if matches_any(exclude, set, representation) {
                 continue;
             }
@@ -732,6 +1238,16 @@ fn resolve_selected(
     } else {
         "mp4"
     };
+    let segment_base = if template.is_none() && list.is_none() {
+        representation.segment_base.as_ref().and_then(|base| {
+            base.index_range.map(|index_range| SegmentBaseInfo {
+                index_range,
+                initialization_range: base.initialization_range,
+            })
+        })
+    } else {
+        None
+    };
     let parts = vec![RepresentationPart {
         initialization: initialization.clone(),
         segments: segments.clone(),
@@ -741,6 +1257,7 @@ fn resolve_selected(
         bandwidth: representation.bandwidth,
         mime_type,
         codecs,
+        lang: representation.lang.clone().or_else(|| set.lang.clone()),
         extension,
         live: dynamic,
         minimum_update_period_secs: dynamic.then_some(manifest.minimum_update_period).flatten(),
@@ -748,6 +1265,7 @@ fn resolve_selected(
         initialization,
         segments,
         parts,
+        segment_base,
     })
 }
 
@@ -1091,6 +1609,123 @@ fn parse_u64_attr(node: &Node, name: &str) -> Result<Option<u64>> {
         .transpose()
 }
 
+fn image_extension(mime: Option<&str>) -> &'static str {
+    let mime = mime.unwrap_or_default().to_ascii_lowercase();
+    if mime.contains("jpeg") || mime.contains("jpg") {
+        "jpg"
+    } else if mime.contains("png") {
+        "png"
+    } else if mime.contains("webp") {
+        "webp"
+    } else if mime.contains("gif") {
+        "gif"
+    } else {
+        "img"
+    }
+}
+
+fn is_image_track(set: &AdaptationSet, representation: &Representation) -> bool {
+    let mime = representation
+        .mime_type
+        .as_deref()
+        .or(set.mime_type.as_deref())
+        .unwrap_or("");
+    set.content_type.as_deref() == Some("image") || mime.starts_with("image/")
+}
+
+fn best_image_representation(set: &AdaptationSet) -> Option<&Representation> {
+    let mut best: Option<&Representation> = None;
+    for representation in &set.representations {
+        if !is_image_track(set, representation) {
+            continue;
+        }
+        let bandwidth = representation.bandwidth.unwrap_or(0);
+        match best {
+            Some(current) if current.bandwidth.unwrap_or(0) >= bandwidth => {}
+            _ => best = Some(representation),
+        }
+    }
+    best
+}
+
+fn image_track_key(
+    set: &AdaptationSet,
+    selected: &SelectedRepresentation,
+    position: usize,
+) -> String {
+    if let Some(id) = &set.id {
+        format!("id:{id}")
+    } else if let Some(lang) = &selected.lang {
+        format!("lang:{lang}")
+    } else {
+        format!("position:{position}")
+    }
+}
+
+fn subtitle_extension(mime: Option<&str>) -> &'static str {
+    let mime = mime.unwrap_or_default().to_ascii_lowercase();
+    if mime.contains("vtt") {
+        "vtt"
+    } else if mime.contains("ttml") {
+        "ttml"
+    } else if mime.contains("srt") || mime.contains("subrip") {
+        "srt"
+    } else if mime.contains("sbv") {
+        "sbv"
+    } else if mime.starts_with("text/") {
+        "txt"
+    } else {
+        "mp4"
+    }
+}
+
+fn is_text_track(set: &AdaptationSet, representation: &Representation) -> bool {
+    let mime = representation
+        .mime_type
+        .as_deref()
+        .or(set.mime_type.as_deref())
+        .unwrap_or("");
+    let codecs = representation
+        .codecs
+        .as_deref()
+        .or(set.codecs.as_deref())
+        .unwrap_or("");
+    set.content_type.as_deref() == Some("text")
+        || mime.starts_with("text/")
+        || mime.contains("ttml")
+        || codecs.contains("stpp")
+        || codecs.contains("wvtt")
+}
+
+fn best_text_representation(set: &AdaptationSet) -> Option<&Representation> {
+    let mut best: Option<&Representation> = None;
+    for representation in &set.representations {
+        if !is_text_track(set, representation) {
+            continue;
+        }
+        let bandwidth = representation.bandwidth.unwrap_or(0);
+        match best {
+            Some(current) if current.bandwidth.unwrap_or(0) >= bandwidth => {}
+            _ => best = Some(representation),
+        }
+    }
+    best
+}
+
+fn subtitle_track_key(
+    set: &AdaptationSet,
+    selected: &SelectedRepresentation,
+    position: usize,
+) -> String {
+    if let Some(id) = &set.id {
+        format!("id:{id}")
+    } else if let Some(lang) = &selected.lang {
+        format!("lang:{lang}")
+    } else {
+        format!("position:{position}")
+    }
+}
+
 fn media_category(set: &AdaptationSet, representation: &Representation) -> Option<u8> {
     let mime = representation
         .mime_type
@@ -1176,10 +1811,10 @@ fn expand_template(
     let mut output = String::new();
     let mut rest = template;
     while let Some(start) = rest.find('$') {
-        output.push_str(&rest[..start]);
+        push_template_output(&mut output, &rest[..start])?;
         let after = &rest[start + 1..];
         if let Some(after) = after.strip_prefix('$') {
-            output.push('$');
+            push_template_output(&mut output, "$")?;
             rest = after;
             continue;
         }
@@ -1188,17 +1823,22 @@ fn expand_template(
                 "unterminated DASH template placeholder: {template}"
             )));
         };
-        output.push_str(&format_placeholder(
-            &after[..end],
-            representation_id,
-            bandwidth,
-            number,
-            time,
-        )?);
+        let value = format_placeholder(&after[..end], representation_id, bandwidth, number, time)?;
+        push_template_output(&mut output, &value)?;
         rest = &after[end + 1..];
     }
-    output.push_str(rest);
+    push_template_output(&mut output, rest)?;
     Ok(output)
+}
+
+fn push_template_output(output: &mut String, value: &str) -> Result<()> {
+    output.push_str(value);
+    if output.len() > MAX_TEMPLATE_OUTPUT_BYTES {
+        return Err(Error::Backend(format!(
+            "expanded DASH template is too large (limit {MAX_TEMPLATE_OUTPUT_BYTES} bytes)"
+        )));
+    }
+    Ok(())
 }
 
 fn format_placeholder(
@@ -1446,6 +2086,7 @@ fn parse_adaptation_set(
     let set_has_base = period_has_base || set_node.child("BaseURL").is_some();
     let template = parse_template(set_node)?;
     let list = parse_segment_list(set_node)?;
+    let segment_base = parse_segment_base(set_node)?;
 
     let mut representations = Vec::new();
     for rep_node in set_node.children("Representation") {
@@ -1463,6 +2104,7 @@ fn parse_adaptation_set(
             Error::Backend("DASH Representation is missing required id".to_string())
         })?;
         let rep_base = resolve_base(&set_base, rep_node)?;
+        let rep_segment_base = parse_segment_base(rep_node)?;
         representations.push(Representation {
             id: id.to_string(),
             bandwidth: parse_u64_attr(rep_node, "bandwidth")?,
@@ -1475,6 +2117,7 @@ fn parse_adaptation_set(
             has_base: set_has_base || rep_node.child("BaseURL").is_some(),
             template: parse_template(rep_node)?,
             list: parse_segment_list(rep_node)?,
+            segment_base: merge_segment_base(segment_base.as_ref(), rep_segment_base.as_ref()),
         });
     }
     Ok(AdaptationSet {
@@ -1489,6 +2132,44 @@ fn parse_adaptation_set(
         list,
         representations,
     })
+}
+
+fn parse_segment_base(node: &Node) -> Result<Option<SegmentBase>> {
+    let Some(base) = node.child("SegmentBase") else {
+        return Ok(None);
+    };
+    if base.attributes.contains_key("href") {
+        return Err(Error::Backend(
+            "DASH xlink:href is not supported".to_string(),
+        ));
+    }
+    let index_range = base.attr("indexRange").map(parse_byte_range).transpose()?;
+    let initialization_range = base
+        .child("Initialization")
+        .and_then(|initialization| initialization.attr("range"))
+        .map(parse_byte_range)
+        .transpose()?;
+    Ok(Some(SegmentBase {
+        index_range,
+        initialization_range,
+    }))
+}
+
+fn merge_segment_base(
+    set: Option<&SegmentBase>,
+    representation: Option<&SegmentBase>,
+) -> Option<SegmentBase> {
+    match (set, representation) {
+        (None, None) => None,
+        (Some(set), None) => Some(set.clone()),
+        (None, Some(representation)) => Some(representation.clone()),
+        (Some(set), Some(representation)) => Some(SegmentBase {
+            index_range: representation.index_range.or(set.index_range),
+            initialization_range: representation
+                .initialization_range
+                .or(set.initialization_range),
+        }),
+    }
 }
 
 fn parse_template(node: &Node) -> Result<Option<Template>> {
@@ -1578,15 +2259,44 @@ fn parse_segment_list(node: &Node) -> Result<Option<SegmentList>> {
     }))
 }
 
-fn parse_xml(text: &str) -> Result<Node> {
+pub(crate) fn parse_xml(text: &str) -> Result<Node> {
+    parse_xml_limited(text, MAX_XML_DEPTH, MAX_XML_NODES)
+}
+
+fn parse_xml_limited(text: &str, max_depth: usize, max_nodes: usize) -> Result<Node> {
     let mut reader = Reader::from_str(text);
     reader.config_mut().trim_text(true);
     let mut stack: Vec<Node> = Vec::new();
     let mut root: Option<Node> = None;
+    let mut nodes = 0_usize;
     loop {
         match reader.read_event() {
-            Ok(Event::Start(start)) => stack.push(node_from_start(&start)?),
+            Ok(Event::Start(start)) => {
+                nodes += 1;
+                if nodes > max_nodes {
+                    return Err(Error::Backend(format!(
+                        "DASH manifest contains too many elements (limit {max_nodes})"
+                    )));
+                }
+                stack.push(node_from_start(&start)?);
+                if stack.len() > max_depth {
+                    return Err(Error::Backend(format!(
+                        "DASH manifest XML nesting is too deep (limit {max_depth})"
+                    )));
+                }
+            }
             Ok(Event::Empty(start)) => {
+                nodes += 1;
+                if nodes > max_nodes {
+                    return Err(Error::Backend(format!(
+                        "DASH manifest contains too many elements (limit {max_nodes})"
+                    )));
+                }
+                if stack.len() + 1 > max_depth {
+                    return Err(Error::Backend(format!(
+                        "DASH manifest XML nesting is too deep (limit {max_depth})"
+                    )));
+                }
                 let node = node_from_start(&start)?;
                 attach_node(&mut stack, &mut root, node)?;
             }
@@ -1785,6 +2495,42 @@ mod tests {
     }
 
     #[test]
+    fn selects_audio_representations_separately() {
+        let manifest = DashManifest::parse(&base(), template_manifest()).unwrap();
+        assert!(manifest.has_audio());
+        let audio = manifest.select_audio(&[], &[]).unwrap().unwrap();
+        assert_eq!(audio.id, "audio");
+        assert_eq!(audio.mime_type.as_deref(), Some("audio/mp4"));
+        assert_eq!(audio.lang.as_deref(), Some("en"));
+        assert_eq!(
+            audio.initialization.unwrap().url.as_str(),
+            "https://example.com/media/audio/init.mp4"
+        );
+        assert_eq!(audio.segments.len(), 5);
+        let audio = manifest
+            .select_audio(&["*en*".to_string()], &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(audio.lang.as_deref(), Some("en"));
+        assert!(manifest.select_audio(&["*fr*".to_string()], &[]).is_err());
+    }
+
+    #[test]
+    fn manifests_without_audio_report_no_audio_rendition() {
+        let text = r#"<MPD type="static"><Period>
+          <AdaptationSet mimeType="video/mp4" contentType="video">
+            <Representation id="v" bandwidth="1">
+              <SegmentTemplate media="s-$Number$.m4s" initialization="init.mp4"
+                  timescale="1000" duration="4000" endNumber="1"/>
+            </Representation>
+          </AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        assert!(!manifest.has_audio());
+        assert!(manifest.select_audio(&[], &[]).unwrap().is_none());
+    }
+
+    #[test]
     fn parses_a_segment_timeline_with_time_templates() {
         let text = r#"<MPD type="static"><Period>
           <AdaptationSet mimeType="video/mp4">
@@ -1956,9 +2702,572 @@ mod tests {
     }
 
     #[test]
+    fn selects_incompatible_static_periods_for_remuxing() {
+        let text = r#"<MPD type="static"><Period id="p1">
+          <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+            <SegmentTemplate media="p1-$Number$.m4s" initialization="a.mp4"
+                timescale="1000" startNumber="1">
+              <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation></AdaptationSet>
+        </Period><Period id="p2">
+          <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+            <SegmentTemplate media="p2-$Number$.m4s" initialization="b.mp4"
+                timescale="1000" startNumber="1">
+              <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation></AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        assert!(manifest.select(&[], &[]).is_err());
+        assert!(manifest.select_with_remux(&[], &[], false).is_err());
+
+        let outcome = manifest.select_with_remux(&[], &[], true).unwrap();
+        assert!(outcome.requires_remux);
+        let selected = outcome.representation;
+        assert_eq!(selected.parts.len(), 2);
+        assert_eq!(selected.segments.len(), 2);
+        assert!(selected.initialization.is_none());
+        assert_eq!(
+            selected.parts[0]
+                .initialization
+                .as_ref()
+                .unwrap()
+                .url
+                .as_str(),
+            "https://example.com/media/a.mp4"
+        );
+        assert_eq!(
+            selected.parts[1]
+                .initialization
+                .as_ref()
+                .unwrap()
+                .url
+                .as_str(),
+            "https://example.com/media/b.mp4"
+        );
+        assert_eq!(
+            selected.parts[1].segments[0].url.as_str(),
+            "https://example.com/media/p2-1.m4s"
+        );
+    }
+
+    #[test]
+    fn selects_compatible_static_periods_without_remuxing() {
+        let text = r#"<MPD type="static"><Period id="p1">
+          <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+            <SegmentTemplate media="p1-$Number$.m4s" initialization="init.mp4"
+                timescale="1000" startNumber="1">
+              <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation></AdaptationSet>
+        </Period><Period id="p2">
+          <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+            <SegmentTemplate media="p2-$Number$.m4s" initialization="init.mp4"
+                timescale="1000" startNumber="1">
+              <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation></AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        let outcome = manifest.select_with_remux(&[], &[], true).unwrap();
+        assert!(!outcome.requires_remux);
+        assert!(outcome.representation.initialization.is_some());
+        assert_eq!(outcome.representation.parts.len(), 2);
+    }
+
+    #[test]
+    fn selects_incompatible_audio_periods_for_remuxing() {
+        let text = r#"<MPD type="static"><Period id="p1">
+          <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+            <SegmentTemplate media="v-$Number$.m4s" initialization="v.mp4"
+                timescale="1000" startNumber="1">
+              <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation></AdaptationSet>
+          <AdaptationSet mimeType="audio/mp4"><Representation id="a" bandwidth="1">
+            <SegmentTemplate media="a1-$Number$.m4s" initialization="a1.mp4"
+                timescale="1000" startNumber="1">
+              <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation></AdaptationSet>
+        </Period><Period id="p2">
+          <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+            <SegmentTemplate media="v-$Number$.m4s" initialization="v.mp4"
+                timescale="1000" startNumber="1">
+              <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation></AdaptationSet>
+          <AdaptationSet mimeType="audio/mp4"><Representation id="a" bandwidth="1">
+            <SegmentTemplate media="a2-$Number$.m4s" initialization="a2.mp4"
+                timescale="1000" startNumber="1">
+              <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation></AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        assert!(manifest.select_audio(&[], &[]).is_err());
+        assert!(manifest.select_audio_with_remux(&[], &[], false).is_err());
+
+        let audio = manifest
+            .select_audio_with_remux(&[], &[], true)
+            .unwrap()
+            .unwrap();
+        assert!(audio.requires_remux);
+        assert_eq!(audio.representation.parts.len(), 2);
+        assert_eq!(
+            audio.representation.parts[1]
+                .initialization
+                .as_ref()
+                .unwrap()
+                .url
+                .as_str(),
+            "https://example.com/media/a2.mp4"
+        );
+
+        let video = manifest.select_with_remux(&[], &[], true).unwrap();
+        assert!(!video.requires_remux);
+    }
+
+    #[test]
+    fn selects_subtitle_tracks_across_static_periods() {
+        let text = r#"<MPD type="static"><Period id="p1">
+          <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+            <SegmentTemplate media="v-$Number$.m4s" initialization="v.mp4"
+                timescale="1000" startNumber="1">
+              <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation></AdaptationSet>
+          <AdaptationSet id="sub-en" contentType="text" mimeType="text/vtt" lang="en">
+            <Representation id="en" bandwidth="1">
+              <SegmentTemplate media="p1-en-$Number$.vtt" timescale="1000" startNumber="1">
+                <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+          </AdaptationSet>
+          <AdaptationSet id="sub-fr" contentType="text" mimeType="text/vtt" lang="fr">
+            <Representation id="fr" bandwidth="1">
+              <SegmentTemplate media="p1-fr-$Number$.vtt" timescale="1000" startNumber="1">
+                <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+          </AdaptationSet>
+        </Period><Period id="p2">
+          <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+            <SegmentTemplate media="v-$Number$.m4s" initialization="v.mp4"
+                timescale="1000" startNumber="1">
+              <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation></AdaptationSet>
+          <AdaptationSet id="sub-en" contentType="text" mimeType="text/vtt" lang="en">
+            <Representation id="en" bandwidth="1">
+              <SegmentTemplate media="p2-en-$Number$.vtt" timescale="1000" startNumber="1">
+                <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+          </AdaptationSet>
+          <AdaptationSet id="sub-fr" contentType="text" mimeType="text/vtt" lang="fr">
+            <Representation id="fr" bandwidth="1">
+              <SegmentTemplate media="p2-fr-$Number$.vtt" timescale="1000" startNumber="1">
+                <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+          </AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        let tracks = manifest.select_subtitles().unwrap();
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].label, "en");
+        assert_eq!(tracks[0].lang.as_deref(), Some("en"));
+        assert_eq!(tracks[0].extension, "vtt");
+        assert_eq!(tracks[0].segments.len(), 2);
+        assert_eq!(
+            tracks[0].segments[0].url.as_str(),
+            "https://example.com/media/p1-en-1.vtt"
+        );
+        assert_eq!(
+            tracks[0].segments[1].url.as_str(),
+            "https://example.com/media/p2-en-1.vtt"
+        );
+        assert_eq!(tracks[1].label, "fr");
+        assert_eq!(
+            tracks[1].segments[1].url.as_str(),
+            "https://example.com/media/p2-fr-1.vtt"
+        );
+    }
+
+    #[test]
+    fn selects_subtitles_from_only_the_requested_period() {
+        let text = r#"<MPD type="static"><Period id="p1">
+          <AdaptationSet id="sub-en" contentType="text" mimeType="text/vtt" lang="en">
+            <Representation id="en" bandwidth="1">
+              <SegmentTemplate media="p1-en-$Number$.vtt" timescale="1000" startNumber="1">
+                <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+          </AdaptationSet>
+        </Period><Period id="p2">
+          <AdaptationSet id="sub-en" contentType="text" mimeType="text/vtt" lang="en">
+            <Representation id="en" bandwidth="1">
+              <SegmentTemplate media="p2-en-$Number$.vtt" timescale="1000" startNumber="1">
+                <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+          </AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        let tracks = manifest.select_subtitles_in_period(Some(1)).unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].segments.len(), 1);
+        assert_eq!(
+            tracks[0].segments[0].url.as_str(),
+            "https://example.com/media/p2-en-1.vtt"
+        );
+    }
+
+    #[test]
+    fn selects_thumbnails_from_only_the_requested_period() {
+        let text = r#"<MPD type="static"><Period id="p1">
+          <AdaptationSet id="thumbs" contentType="image" mimeType="image/jpeg">
+            <Representation id="t" bandwidth="1">
+              <SegmentTemplate media="p1-thumb-$Number$.jpg" timescale="1000" startNumber="1">
+                <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+          </AdaptationSet>
+        </Period><Period id="p2">
+          <AdaptationSet id="thumbs" contentType="image" mimeType="image/jpeg">
+            <Representation id="t" bandwidth="1">
+              <SegmentTemplate media="p2-thumb-$Number$.jpg" timescale="1000" startNumber="1">
+                <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+          </AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        let tracks = manifest.select_thumbnails_in_period(Some(1)).unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].segments.len(), 1);
+        assert_eq!(
+            tracks[0].segments[0].url.as_str(),
+            "https://example.com/media/p2-thumb-1.jpg"
+        );
+    }
+
+    #[test]
+    fn selects_the_highest_bandwidth_subtitle_representation() {
+        let text = r#"<MPD type="static"><Period>
+          <AdaptationSet id="subs" contentType="text" mimeType="text/vtt" lang="en">
+            <Representation id="low" bandwidth="1">
+              <SegmentTemplate media="low-$Number$.vtt" timescale="1000" startNumber="1">
+                <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+            <Representation id="high" bandwidth="2">
+              <SegmentTemplate media="high-$Number$.vtt" timescale="1000" startNumber="1">
+                <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+          </AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        let tracks = manifest.select_subtitles().unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(
+            tracks[0].segments[0].url.as_str(),
+            "https://example.com/media/high-1.vtt"
+        );
+    }
+
+    #[test]
+    fn rejects_incompatible_subtitle_formats_across_periods() {
+        let text = r#"<MPD type="static"><Period id="p1">
+          <AdaptationSet id="subs" contentType="text" mimeType="text/vtt" lang="en">
+            <Representation id="en" bandwidth="1">
+              <SegmentTemplate media="p1-$Number$.vtt" timescale="1000" startNumber="1">
+                <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+          </AdaptationSet>
+        </Period><Period id="p2">
+          <AdaptationSet id="subs" contentType="text" mimeType="application/ttml+xml" lang="en">
+            <Representation id="en" bandwidth="1">
+              <SegmentTemplate media="p2-$Number$.ttml" timescale="1000" startNumber="1">
+                <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+          </AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        assert!(manifest.select_subtitles().is_err());
+    }
+
+    #[test]
+    fn rejects_subtitle_selection_for_dynamic_manifests() {
+        let text = r#"<MPD type="dynamic" minimumUpdatePeriod="PT1S"><Period>
+          <AdaptationSet id="subs" contentType="text" mimeType="text/vtt" lang="en">
+            <Representation id="en" bandwidth="1">
+              <SegmentTemplate media="p1-$Time$.vtt" timescale="1000">
+                <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+          </AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        assert!(manifest.select_subtitles().is_err());
+    }
+
+    #[test]
+    fn selects_thumbnail_tracks_across_static_periods() {
+        let text = r#"<MPD type="static"><Period id="p1">
+          <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+            <SegmentTemplate media="v-$Number$.m4s" initialization="v.mp4"
+                timescale="1000" startNumber="1">
+              <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation></AdaptationSet>
+          <AdaptationSet id="thumbs" contentType="image" mimeType="image/jpeg">
+            <Representation id="t" bandwidth="1">
+              <SegmentTemplate media="p1-thumb-$Number$.jpg" timescale="1000" startNumber="1">
+                <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+          </AdaptationSet>
+        </Period><Period id="p2">
+          <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+            <SegmentTemplate media="v-$Number$.m4s" initialization="v.mp4"
+                timescale="1000" startNumber="1">
+              <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation></AdaptationSet>
+          <AdaptationSet id="thumbs" contentType="image" mimeType="image/jpeg">
+            <Representation id="t" bandwidth="1">
+              <SegmentTemplate media="p2-thumb-$Number$.jpg" timescale="1000" startNumber="1">
+                <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+          </AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        let tracks = manifest.select_thumbnails().unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].label, "thumbs");
+        assert_eq!(tracks[0].extension, "jpg");
+        assert_eq!(tracks[0].segments.len(), 2);
+        assert_eq!(
+            tracks[0].segments[0].url.as_str(),
+            "https://example.com/media/p1-thumb-1.jpg"
+        );
+        assert_eq!(
+            tracks[0].segments[1].url.as_str(),
+            "https://example.com/media/p2-thumb-1.jpg"
+        );
+    }
+
+    #[test]
+    fn selects_the_highest_bandwidth_thumbnail_representation() {
+        let text = r#"<MPD type="static"><Period>
+          <AdaptationSet id="thumbs" contentType="image" mimeType="image/webp">
+            <Representation id="low" bandwidth="1">
+              <SegmentTemplate media="low-$Number$.webp" timescale="1000" startNumber="1">
+                <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+            <Representation id="high" bandwidth="2">
+              <SegmentTemplate media="high-$Number$.webp" timescale="1000" startNumber="1">
+                <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+          </AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        let tracks = manifest.select_thumbnails().unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].extension, "webp");
+        assert_eq!(
+            tracks[0].segments[0].url.as_str(),
+            "https://example.com/media/high-1.webp"
+        );
+    }
+
+    #[test]
+    fn rejects_incompatible_thumbnail_formats_across_periods() {
+        let text = r#"<MPD type="static"><Period id="p1">
+          <AdaptationSet id="thumbs" contentType="image" mimeType="image/jpeg">
+            <Representation id="t" bandwidth="1">
+              <SegmentTemplate media="p1-$Number$.jpg" timescale="1000" startNumber="1">
+                <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+          </AdaptationSet>
+        </Period><Period id="p2">
+          <AdaptationSet id="thumbs" contentType="image" mimeType="image/png">
+            <Representation id="t" bandwidth="1">
+              <SegmentTemplate media="p2-$Number$.png" timescale="1000" startNumber="1">
+                <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+          </AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        assert!(manifest.select_thumbnails().is_err());
+    }
+
+    #[test]
+    fn rejects_thumbnail_selection_for_dynamic_manifests() {
+        let text = r#"<MPD type="dynamic" minimumUpdatePeriod="PT1S"><Period>
+          <AdaptationSet id="thumbs" contentType="image" mimeType="image/jpeg">
+            <Representation id="t" bandwidth="1">
+              <SegmentTemplate media="thumb-$Time$.jpg" timescale="1000">
+                <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+          </AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        assert!(manifest.select_thumbnails().is_err());
+    }
+
+    #[test]
     fn rejects_dynamic_multi_period_manifests() {
         let text = r#"<MPD type="dynamic"><Period/><Period/></MPD>"#;
         assert!(DashManifest::parse(&base(), text).is_err());
+    }
+
+    #[test]
+    fn selects_periods_of_a_dynamic_multi_period_manifest() {
+        let text = r#"<MPD type="dynamic" minimumUpdatePeriod="PT1S">
+          <Period id="p1" start="PT0S">
+            <AdaptationSet mimeType="video/mp4">
+              <SegmentTemplate media="p1-$Time$.m4s" initialization="init.mp4" timescale="1">
+                <SegmentTimeline><S t="0" d="2" r="1"/></SegmentTimeline>
+              </SegmentTemplate>
+              <Representation id="v1" bandwidth="1"/>
+            </AdaptationSet>
+          </Period>
+          <Period id="p2" start="PT4S">
+            <AdaptationSet mimeType="video/mp4">
+              <SegmentTemplate media="p2-$Time$.m4s" initialization="init.mp4" timescale="1">
+                <SegmentTimeline><S t="4" d="2" r="1"/></SegmentTimeline>
+              </SegmentTemplate>
+              <Representation id="v2" bandwidth="1"/>
+            </AdaptationSet>
+          </Period>
+        </MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        assert_eq!(manifest.period_count(), 2);
+        assert_eq!(manifest.period_key(0).unwrap().id.as_deref(), Some("p1"));
+        assert_ne!(manifest.period_key(0), manifest.period_key(1));
+
+        let selected = manifest.select(&[], &[]).unwrap();
+        assert_eq!(selected.id, "v2");
+        let first = manifest.select_in_period(0, None, &[], &[], None).unwrap();
+        assert_eq!(first.id, "v1");
+        assert_eq!(
+            manifest
+                .select_representation_in_period(1, "v2")
+                .unwrap()
+                .id,
+            "v2"
+        );
+        assert!(manifest.select_representation_in_period(1, "v1").is_err());
+    }
+
+    #[test]
+    fn resolves_period_selectors_by_id_or_one_based_index() {
+        let text = r#"<MPD type="static"><Period id="p1">
+          <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+            <SegmentTemplate media="p1-$Number$.m4s" timescale="1000" startNumber="1">
+              <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation></AdaptationSet>
+        </Period><Period id="p2">
+          <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+            <SegmentTemplate media="p2-$Number$.m4s" timescale="1000" startNumber="1">
+              <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation></AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        assert_eq!(manifest.period_index("p1").unwrap(), 0);
+        assert_eq!(manifest.period_index("p2").unwrap(), 1);
+        assert_eq!(manifest.period_index("1").unwrap(), 0);
+        assert_eq!(manifest.period_index("2").unwrap(), 1);
+        assert!(manifest.period_index("p3").is_err());
+        assert!(manifest.period_index("0").is_err());
+        assert!(manifest.period_index("3").is_err());
+        assert!(manifest.period_index("").is_err());
+        assert!(manifest.period_index("  ").is_err());
+
+        let selected = manifest
+            .select_in_period(manifest.period_index("p2").unwrap(), None, &[], &[], None)
+            .unwrap();
+        assert_eq!(
+            selected.segments[0].url.as_str(),
+            "https://example.com/media/p2-1.m4s"
+        );
+    }
+
+    #[test]
+    fn period_ids_take_precedence_over_numeric_indexes() {
+        let text = r#"<MPD type="static"><Period id="2">
+          <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+            <SegmentTemplate media="first-$Number$.m4s" timescale="1000" startNumber="1">
+              <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation></AdaptationSet>
+        </Period><Period id="p2">
+          <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+            <SegmentTemplate media="second-$Number$.m4s" timescale="1000" startNumber="1">
+              <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation></AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        assert_eq!(manifest.period_index("2").unwrap(), 0);
+        assert_eq!(manifest.period_index("1").unwrap(), 0);
+        let selected = manifest
+            .select_in_period(manifest.period_index("2").unwrap(), None, &[], &[], None)
+            .unwrap();
+        assert_eq!(
+            selected.segments[0].url.as_str(),
+            "https://example.com/media/first-1.m4s"
+        );
+    }
+
+    #[test]
+    fn selects_audio_only_from_the_requested_period() {
+        let text = r#"<MPD type="static"><Period id="p1">
+          <AdaptationSet mimeType="video/mp4"><Representation id="v1" bandwidth="1">
+            <SegmentTemplate media="v1-$Number$.m4s" timescale="1000" startNumber="1">
+              <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation></AdaptationSet>
+          <AdaptationSet mimeType="audio/mp4"><Representation id="a1" bandwidth="1">
+            <SegmentTemplate media="a1-$Number$.m4s" timescale="1000" startNumber="1">
+              <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation></AdaptationSet>
+        </Period><Period id="p2">
+          <AdaptationSet mimeType="video/mp4"><Representation id="v2" bandwidth="1">
+            <SegmentTemplate media="v2-$Number$.m4s" timescale="1000" startNumber="1">
+              <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation></AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        let first = manifest
+            .select_audio_in_period(0, &[], &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.id, "a1");
+        assert!(
+            manifest
+                .select_audio_in_period(1, &[], &[])
+                .unwrap()
+                .is_none()
+        );
+        assert!(manifest.select_audio_in_period(2, &[], &[]).is_err());
     }
 
     #[test]
@@ -2060,6 +3369,91 @@ mod tests {
             selected.segments[0].url.as_str(),
             "https://example.com/media/movie.mp4"
         );
+    }
+
+    #[test]
+    fn exposes_segment_base_sidx_ranges() {
+        let text = r#"<MPD type="static"><Period>
+          <AdaptationSet mimeType="video/mp4">
+            <Representation id="v" bandwidth="1">
+              <BaseURL>movie.mp4</BaseURL>
+              <SegmentBase indexRange="1000-1099">
+                <Initialization range="0-999"/>
+              </SegmentBase>
+            </Representation>
+          </AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        let selected = manifest.select(&[], &[]).unwrap();
+        let segment_base = selected.segment_base.as_ref().unwrap();
+        assert_eq!(
+            segment_base.index_range,
+            ByteRange::new(1000, 1100).unwrap()
+        );
+        assert_eq!(
+            segment_base.initialization_range,
+            Some(ByteRange::new(0, 1000).unwrap())
+        );
+        assert_eq!(selected.segments.len(), 1);
+        assert!(selected.initialization.is_none());
+    }
+
+    #[test]
+    fn inherits_segment_base_from_the_adaptation_set() {
+        let text = r#"<MPD type="static"><Period>
+          <AdaptationSet mimeType="video/mp4">
+            <SegmentBase indexRange="100-199"/>
+            <Representation id="v" bandwidth="1">
+              <BaseURL>movie.mp4</BaseURL>
+            </Representation>
+          </AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        let selected = manifest.select(&[], &[]).unwrap();
+        let segment_base = selected.segment_base.as_ref().unwrap();
+        assert_eq!(segment_base.index_range, ByteRange::new(100, 200).unwrap());
+        assert!(segment_base.initialization_range.is_none());
+    }
+
+    #[test]
+    fn ignores_segment_base_without_an_index_range() {
+        let text = r#"<MPD type="static"><Period>
+          <AdaptationSet mimeType="video/mp4">
+            <Representation id="v" bandwidth="1">
+              <BaseURL>movie.mp4</BaseURL>
+              <SegmentBase>
+                <Initialization range="0-999"/>
+              </SegmentBase>
+            </Representation>
+          </AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        let selected = manifest.select(&[], &[]).unwrap();
+        assert!(selected.segment_base.is_none());
+        assert_eq!(selected.segments.len(), 1);
+    }
+
+    #[test]
+    fn does_not_expand_a_sidx_across_multiple_periods() {
+        let text = r#"<MPD type="static"><Period id="p1">
+          <AdaptationSet mimeType="video/mp4">
+            <Representation id="v" bandwidth="1">
+              <BaseURL>one.mp4</BaseURL>
+              <SegmentBase indexRange="1000-1099"/>
+            </Representation>
+          </AdaptationSet>
+        </Period><Period id="p2">
+          <AdaptationSet mimeType="video/mp4">
+            <Representation id="v" bandwidth="1">
+              <BaseURL>two.mp4</BaseURL>
+              <SegmentBase indexRange="1000-1099"/>
+            </Representation>
+          </AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        let selected = manifest.select(&[], &[]).unwrap();
+        assert!(selected.segment_base.is_none());
+        assert_eq!(selected.segments.len(), 2);
     }
 
     #[test]
@@ -2194,6 +3588,29 @@ mod tests {
         );
         assert_eq!(expand_template("a$$b", "v", None, 1, 0).unwrap(), "a$b");
         assert!(expand_template("$Unknown$", "v", None, 1, 0).is_err());
+    }
+
+    #[test]
+    fn rejects_manifests_nested_beyond_the_depth_limit() {
+        let error = parse_xml_limited("<a><b><c><d/></c></b></a>", 3, 100).unwrap_err();
+        assert!(error.to_string().contains("too deep"), "{error}");
+        assert!(parse_xml_limited("<a><b/></a>", 3, 100).is_ok());
+    }
+
+    #[test]
+    fn rejects_manifests_with_too_many_elements() {
+        let error = parse_xml_limited("<a><b/><c/></a>", 10, 2).unwrap_err();
+        assert!(error.to_string().contains("too many"), "{error}");
+        assert!(parse_xml_limited("<a><b/></a>", 10, 2).is_ok());
+    }
+
+    #[test]
+    fn rejects_template_output_beyond_the_limit() {
+        let huge = "a".repeat(MAX_TEMPLATE_OUTPUT_BYTES + 1);
+        let error = expand_template(&huge, "v", None, 1, 0).unwrap_err();
+        assert!(error.to_string().contains("too large"), "{error}");
+        let error = expand_template("$RepresentationID$", &huge, None, 1, 0).unwrap_err();
+        assert!(error.to_string().contains("too large"), "{error}");
     }
 
     #[test]

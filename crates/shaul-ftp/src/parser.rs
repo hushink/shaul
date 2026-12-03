@@ -11,7 +11,18 @@ use url::Url;
 /// Protocol identifier stored in [`ResourceKind::Custom`] for FTP resources.
 pub const FTP_PROTOCOL: &str = "ftp";
 
-/// Parser for `ftp://` links.
+/// Metadata key marking a resource as a recursive FTP directory.
+pub(crate) const META_DIRECTORY: &str = "ftp.directory";
+/// Metadata key carrying the credential-free URL of a directory resource.
+pub(crate) const META_DIRECTORY_URL: &str = "ftp.directory_url";
+
+fn is_ftp_scheme(scheme: &str) -> bool {
+    scheme.eq_ignore_ascii_case(FTP_PROTOCOL)
+        || scheme.eq_ignore_ascii_case("ftps")
+        || scheme.eq_ignore_ascii_case("ftpsi")
+}
+
+/// Parser for `ftp://`, explicit `ftps://` and implicit `ftpsi://` links.
 pub struct FtpParser;
 
 #[async_trait]
@@ -22,14 +33,14 @@ impl LinkParser for FtpParser {
 
     fn supports(&self, link: &Link) -> bool {
         Url::parse(link.as_str())
-            .map(|url| url.scheme().eq_ignore_ascii_case(FTP_PROTOCOL))
+            .map(|url| is_ftp_scheme(url.scheme()))
             .unwrap_or(false)
     }
 
     async fn parse(&self, link: &Link, options: &ParseOptions) -> Result<Resource> {
         let mut url = Url::parse(link.as_str())
             .map_err(|error| Error::InvalidLink(format!("invalid FTP URL: {error}")))?;
-        if !url.scheme().eq_ignore_ascii_case(FTP_PROTOCOL) {
+        if !is_ftp_scheme(url.scheme()) {
             return Err(Error::InvalidLink(
                 "FTP parser received a non-FTP link".to_string(),
             ));
@@ -41,16 +52,22 @@ impl LinkParser for FtpParser {
         let remote_path = percent_decode_str(url.path())
             .decode_utf8()
             .map_err(|_| Error::InvalidLink("FTP path is not valid UTF-8".to_string()))?;
-        if remote_path.is_empty() || remote_path.ends_with('/') {
-            return Err(Error::InvalidLink(
-                "FTP link must point to a file, not a directory".to_string(),
-            ));
-        }
-        let remote_name = remote_path
-            .rsplit('/')
-            .next()
-            .filter(|name| !name.is_empty())
-            .ok_or_else(|| Error::InvalidLink("FTP link has no file name".to_string()))?;
+        let is_directory = remote_path.is_empty() || remote_path.ends_with('/');
+        let remote_name = if is_directory {
+            remote_path
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .filter(|name| !name.is_empty())
+                .or_else(|| url.host_str())
+                .unwrap_or("ftp")
+        } else {
+            remote_path
+                .rsplit('/')
+                .next()
+                .filter(|name| !name.is_empty())
+                .ok_or_else(|| Error::InvalidLink("FTP link has no file name".to_string()))?
+        };
         let filename = sanitize_file_name(remote_name);
 
         let mut request = options.request.clone();
@@ -71,6 +88,23 @@ impl LinkParser for FtpParser {
             return Err(Error::InvalidLink(
                 "FTP link has a password without a username".to_string(),
             ));
+        }
+
+        if is_directory {
+            let mut metadata = BTreeMap::new();
+            metadata.insert(META_DIRECTORY.to_string(), "true".to_string());
+            metadata.insert(META_DIRECTORY_URL.to_string(), url.to_string());
+            return Ok(Resource {
+                kind: ResourceKind::Custom {
+                    protocol: FTP_PROTOCOL.to_string(),
+                },
+                name: filename,
+                files: Vec::new(),
+                request,
+                checksum: None,
+                revision: None,
+                metadata,
+            });
         }
 
         let checksum = options.checksum.clone();
@@ -137,10 +171,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_directory_links() {
-        let link = Link::new("ftp://example.com/pub/").unwrap();
-        let parser = FtpParser;
-        assert!(parser.parse(&link, &ParseOptions::default()).await.is_err());
+    async fn parses_directory_links_as_directory_resources() {
+        let link = Link::new("ftp://user:secret@example.com/pub/docs/").unwrap();
+        let resource = FtpParser
+            .parse(&link, &ParseOptions::default())
+            .await
+            .unwrap();
+        assert!(resource.files.is_empty());
+        assert_eq!(resource.name, "docs");
+        assert_eq!(
+            resource.metadata.get(META_DIRECTORY).map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            resource
+                .metadata
+                .get(META_DIRECTORY_URL)
+                .map(String::as_str),
+            Some("ftp://example.com/pub/docs/")
+        );
+        assert!(matches!(
+            &resource.request.auth,
+            Some(Auth::Basic { username, password })
+                if username == "user" && password == "secret"
+        ));
+    }
+
+    #[tokio::test]
+    async fn treats_the_root_path_as_a_directory() {
+        let resource = parse("ftp://example.com").await.unwrap();
+        assert!(resource.files.is_empty());
+        assert_eq!(resource.name, "example.com");
+        assert_eq!(
+            resource
+                .metadata
+                .get(META_DIRECTORY_URL)
+                .map(String::as_str),
+            Some("ftp://example.com/")
+        );
     }
 
     #[test]
@@ -148,5 +216,49 @@ mod tests {
         assert!(FtpParser.supports(&Link::new("ftp://example.com/file").unwrap()));
         assert!(!FtpParser.supports(&Link::new("https://example.com/file").unwrap()));
         assert!(!FtpParser.supports(&Link::new("not a url").unwrap()));
+    }
+
+    #[tokio::test]
+    async fn parses_an_explicit_ftps_link() {
+        let resource = parse("ftps://user:secret@example.com:2121/dir/file.bin")
+            .await
+            .unwrap();
+        assert!(matches!(
+            &resource.kind,
+            ResourceKind::Custom { protocol } if protocol == FTP_PROTOCOL
+        ));
+        assert_eq!(resource.files[0].url.scheme(), "ftps");
+        assert_eq!(
+            resource.files[0].url.as_str(),
+            "ftps://example.com:2121/dir/file.bin"
+        );
+        assert!(matches!(
+            &resource.request.auth,
+            Some(Auth::Basic { username, password })
+                if username == "user" && password == "secret"
+        ));
+    }
+
+    #[test]
+    fn supports_the_ftps_scheme() {
+        assert!(FtpParser.supports(&Link::new("ftps://example.com/file").unwrap()));
+    }
+
+    #[tokio::test]
+    async fn parses_an_implicit_ftps_link() {
+        let resource = parse("ftpsi://user:secret@example.com:990/dir/file.bin")
+            .await
+            .unwrap();
+        assert_eq!(resource.files[0].url.scheme(), "ftpsi");
+        assert!(matches!(
+            &resource.request.auth,
+            Some(Auth::Basic { username, password })
+                if username == "user" && password == "secret"
+        ));
+    }
+
+    #[test]
+    fn supports_the_ftpsi_scheme() {
+        assert!(FtpParser.supports(&Link::new("ftpsi://example.com/file").unwrap()));
     }
 }

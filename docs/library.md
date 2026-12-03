@@ -3,7 +3,8 @@
 `shaul` embeds the same engine the CLI uses. You get segmented HTTP
 transfers, resume, verification/extraction finalizers, Hugging Face and
 ModelScope snapshots, HLS playlists, static DASH manifests, and (with the `bt`
-feature) BitTorrent, without going through the command line.
+and `ed2k` features) BitTorrent and ED2K, without going through the command
+line.
 
 The examples below are complete programs under
 [`crates/shaul/examples`](../crates/shaul/examples):
@@ -25,8 +26,8 @@ The examples below are complete programs under
 shaul = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
-# Optional: BitTorrent, FTP, HLS, DASH and Hugging Face Xet support.
-# shaul = { version = "1.4", features = ["bt", "dash", "ftp", "hls", "xet"] }
+# Optional: BitTorrent, ED2K, FTP, HLS, DASH and Hugging Face Xet support.
+# shaul = { version = "1.4", features = ["bt", "dash", "ed2k", "ftp", "hls", "xet"] }
 ```
 
 The async API needs a Tokio runtime. The blocking facade
@@ -40,13 +41,16 @@ opens the sidecar task store:
 - BitTorrent (only with the `bt` feature)
 - Hugging Face and ModelScope (Xet downloads when the `xet` feature is on and
   the tree API reports a `xetHash`)
-- FTP (only with the `ftp` feature; single-stream, no FTPS yet)
+- FTP (only with the `ftp` feature; single-stream, explicit FTPS via
+  `ftps://`)
 - HLS (only with the `hls` feature; VOD playlists, one concatenated output)
   and bounded live HLS capture when `TaskOptions::live_duration_secs` or
   `live_segments` is set (not resumable)
 - DASH (only with the `dash` feature; static single- or compatible
   multi-period manifests, and bounded dynamic captures with SegmentTemplate +
   SegmentTimeline or a constant-duration template, one concatenated output)
+- ED2K (only with the `ed2k` feature; download-only, server-list based, IPv4
+  outbound peers, Red MD4 + AICH verification)
 - direct links as the fallback
 
 ```rust
@@ -60,31 +64,28 @@ async fn build_engine() -> shaul::Result<()> {
 }
 ```
 
-`Config::default()` writes task sidecars under `~/.shaul/tasks`.
-`Config::load` reads the same sources as the CLI:
+`Config::default()` writes task sidecars under `~/.shaul/tasks`. The facade is
+programmatic only: it does not read config files or environment variables.
+Use the fluent builders, or deserialize `shaul::Config` yourself if your
+application owns a configuration file. The `shaul` CLI owns
+`~/.shaul/config.toml` and environment layering.
 
 ```rust
 use shaul::{Config, default_engine};
 
 async fn build_engine() -> shaul::Result<()> {
-    // defaults -> environment -> config file (or $SHAUL_CONFIG / explicit path)
-    let (config, path) = Config::load(None)?;
-    println!("config: {}", path.display());
+    let config = Config::builder()
+        .state_dir("/var/lib/shaul/tasks")
+        .build();
     let (engine, _store) = default_engine(config)?;
     let _ = engine;
     Ok(())
 }
 ```
 
-The library does not parse command-line flags. If your application has flags,
-apply them to the `Config` after `load` so your precedence stays
-**flags > config file > environment > defaults**. A custom state directory is
-available as `config.state_dir = Some(path)` before building the engine.
-
-`Config::default()` is intentionally inert: it does not read the user's config
-file or environment. Library callers must fill the fields they need. The CLI
-uses `Config::load` and then applies its flags, which is the main capability
-difference between the two entry points.
+If your application has flags, apply them while assembling `Config`; the
+library does not parse command-line flags. A custom state directory is
+available through `.state_dir(path)` on the builder.
 
 ### Network controls
 
@@ -92,20 +93,29 @@ Proxy and bandwidth settings are part of the same `Config`, and every option
 is available to library callers:
 
 ```rust
-use shaul::{Config, TaskOptions};
+use shaul::{Config, DownloadConfig, NetworkConfig, TaskOptions};
 
 fn configure() -> shaul::Result<(Config, TaskOptions)> {
-    let mut config = Config::default();
-    config.network.proxy = Some("socks5://127.0.0.1:1080".to_string());
-    config.network.no_proxy = Some("localhost,127.0.0.1".to_string());
-    config.download.rate_limit = Some(8 * 1024 * 1024); // global bytes/sec
-    config.download.per_host_rate_limit = Some(2 * 1024 * 1024); // per host
-    config.download.file_jobs = 4; // files within one multi-file task
-    config.download.global = 32; // active HTTP file transfers across tasks
-    config.download.per_host_active = 8; // active HTTP file transfers per host
-    config.download.content_cache = true; // reuse verified files by checksum+size
-    config.download.content_cache_dir = Some("/var/cache/shaul/content".into());
-    config.download.disk_space_check = true; // fail before a known-too-large transfer
+    let config = Config::builder()
+        .network(
+            NetworkConfig::builder()
+                .proxy("socks5://127.0.0.1:1080")
+                .no_proxy("localhost,127.0.0.1")
+                .build(),
+        )
+        .download(
+            DownloadConfig::builder()
+                .rate_limit(8 * 1024 * 1024) // global bytes/sec
+                .per_host_rate_limit(2 * 1024 * 1024) // per host
+                .file_jobs(4) // files within one multi-file task
+                .global(32) // active HTTP file transfers across tasks
+                .per_host_active(8) // active HTTP file transfers per host
+                .content_cache(true) // reuse verified files by checksum+size
+                .content_cache_dir("/var/cache/shaul/content")
+                .disk_space_check(true) // fail before a known-too-large transfer
+                .build(),
+        )
+        .build();
 
     let options = TaskOptions {
         rate_limit: Some(1024 * 1024), // additional per-task cap

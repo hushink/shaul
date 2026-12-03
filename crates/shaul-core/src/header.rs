@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use http::{HeaderName, HeaderValue};
+use http::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -70,6 +70,41 @@ pub fn is_sensitive_header_name(name: &str) -> bool {
             | "x-amz-security-token"
             | "x-goog-api-key"
     )
+}
+
+/// Whether a header value is safe to forward to another origin (and to show
+/// in configuration output). Unknown names are treated as potentially secret
+/// because a custom header is the conventional place to carry a token.
+pub fn is_cross_origin_safe_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "accept"
+            | "accept-encoding"
+            | "accept-language"
+            | "cache-control"
+            | "content-type"
+            | "if-match"
+            | "if-modified-since"
+            | "if-none-match"
+            | "if-range"
+            | "pragma"
+            | "range"
+            | "user-agent"
+    )
+}
+
+/// Removes every header that is not [`is_cross_origin_safe_header`] from
+/// `headers`. Used when a redirect or mirror moves the request to another
+/// origin.
+pub fn strip_cross_origin_headers(headers: &mut HeaderMap) {
+    let unsafe_names: Vec<HeaderName> = headers
+        .keys()
+        .filter(|name| !is_cross_origin_safe_header(name.as_str()))
+        .cloned()
+        .collect();
+    for name in unsafe_names {
+        headers.remove(&name);
+    }
 }
 
 /// Expand `${env:NAME}` placeholders so secrets can be referenced by name in
@@ -201,16 +236,16 @@ impl RequestOptions {
 
     /// Adapts these options for a request to `target`. When `target` is
     /// cross-origin relative to `trust` and `allow_cross_origin_auth` is
-    /// false, credentials and credential-bearing headers are removed.
+    /// false, authentication and every header that is not known to be safe
+    /// are removed.
     pub fn for_origin(&self, trust: &Url, target: &Url) -> Self {
         if self.allow_cross_origin_auth || trust.origin() == target.origin() {
             return self.clone();
         }
-        let sensitive = self.sensitive_header_names();
         let mut filtered = self.clone();
         filtered
             .headers
-            .retain(|header| !sensitive.contains(&header.name.to_ascii_lowercase()));
+            .retain(|header| is_cross_origin_safe_header(&header.name));
         filtered.auth = None;
         filtered
     }
@@ -318,6 +353,53 @@ mod tests {
         let mut allowed = request.clone();
         allowed.allow_cross_origin_auth = true;
         assert!(allowed.for_origin(&trust, &other).auth.is_some());
+    }
+
+    #[test]
+    fn for_origin_drops_unknown_headers_instead_of_only_known_secrets() {
+        let request = RequestOptions {
+            headers: vec![
+                Header::new("X-Company-Secret", "secret").unwrap(),
+                Header::new("Accept-Language", "en").unwrap(),
+                Header::new("Range", "bytes=0-0").unwrap(),
+            ],
+            ..RequestOptions::default()
+        };
+        let trust = url::Url::parse("https://a.example/file").unwrap();
+        let other = url::Url::parse("https://b.example/file").unwrap();
+        let stripped = request.for_origin(&trust, &other);
+        let names: Vec<&str> = stripped
+            .headers
+            .iter()
+            .map(|header| header.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["Accept-Language", "Range"]);
+    }
+
+    #[test]
+    fn cross_origin_stripping_keeps_only_safe_headers() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static("x-company-secret"),
+            HeaderValue::from_static("secret"),
+        );
+        headers.insert(
+            HeaderName::from_static("authorization"),
+            HeaderValue::from_static("Bearer token"),
+        );
+        headers.insert(
+            HeaderName::from_static("accept-language"),
+            HeaderValue::from_static("en"),
+        );
+        headers.insert(
+            HeaderName::from_static("range"),
+            HeaderValue::from_static("bytes=0-0"),
+        );
+        strip_cross_origin_headers(&mut headers);
+        assert!(headers.get("x-company-secret").is_none());
+        assert!(headers.get("authorization").is_none());
+        assert_eq!(headers.get("accept-language").unwrap(), "en");
+        assert_eq!(headers.get("range").unwrap(), "bytes=0-0");
     }
 
     #[test]

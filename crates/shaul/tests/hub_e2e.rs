@@ -1,13 +1,19 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use shaul::{Auth, Config, Link, RequestOptions, TaskOptions, TaskState};
+use shaul::{
+    Auth, CancellationToken, Checksum, ChecksumAlgorithm, Config, DownloadBackend, DownloadOutcome,
+    DownloadRequest, EventSink, HttpBackend, HubBackend, HubClient, HubConfig, Link,
+    RequestOptions, Resource, ResourceFile, ResourceKind, ResumeCheckpoint, TaskId, TaskOptions,
+    TaskResume, TaskState,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -709,6 +715,81 @@ async fn hf_repo_rejects_traversal_paths() {
     );
     assert!(!dir.path().join("escape.bin").exists());
     assert!(!config.download.dir.join("escape.bin").exists());
+}
+
+struct NoopHubCheckpoint;
+
+#[async_trait]
+impl ResumeCheckpoint for NoopHubCheckpoint {
+    async fn save(&self, _resume: &TaskResume) -> shaul::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn hub_download_rebuilds_urls_from_the_current_endpoint() {
+    let files = vec![MockFile {
+        path: "config.json".to_string(),
+        data: br#"{"ok":true}"#.to_vec(),
+        lfs: false,
+    }];
+    let server = spawn_hf(files.clone(), "test-token", "commit123").await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.network.retries = 0;
+
+    let hub = HubConfig::builder().hf_endpoint(server.endpoint()).build();
+    let client = Arc::new(HubClient::new(&config, &hub).unwrap());
+    let backend = HubBackend::with_http(client, HttpBackend::new(&config).unwrap());
+
+    let metadata = BTreeMap::from([
+        ("hub.provider".to_string(), "huggingface".to_string()),
+        ("hub.repo".to_string(), "org/repo".to_string()),
+        ("hub.repo_type".to_string(), "model".to_string()),
+        ("hub.revision".to_string(), "main".to_string()),
+    ]);
+    let checksum = Checksum::new(ChecksumAlgorithm::Sha256, sha256_hex(&files[0].data)).unwrap();
+    let file = ResourceFile {
+        path: "config.json".to_string(),
+        // A URL pinned when the task was created with another endpoint.
+        url: "https://huggingface.co/org/repo/resolve/main/config.json"
+            .parse()
+            .unwrap(),
+        size: Some(files[0].data.len() as u64),
+        checksum: Some(checksum),
+        headers: Vec::new(),
+        metadata: BTreeMap::new(),
+        use_response_filename: false,
+    };
+    let resource = Resource {
+        kind: ResourceKind::Custom {
+            protocol: shaul::HUB_PROTOCOL.to_string(),
+        },
+        name: "repo".to_string(),
+        files: vec![file],
+        request: RequestOptions::default(),
+        checksum: None,
+        revision: None,
+        metadata,
+    };
+    let options = config.resolve(dir.path(), &options("test-token")).unwrap();
+    let request = DownloadRequest {
+        task_id: TaskId::nil(),
+        resource,
+        destination: dir.path().to_path_buf(),
+        options,
+        resume: None,
+        cancel: CancellationToken::new(),
+        events: EventSink::default(),
+        checkpoint: Arc::new(NoopHubCheckpoint),
+    };
+
+    let outcome = backend.download(request).await.unwrap();
+    let DownloadOutcome::Completed(files) = outcome else {
+        panic!("expected a completed download");
+    };
+    assert_eq!(std::fs::read(&files[0].path).unwrap(), b"{\"ok\":true}");
+    assert!(server.file_requests() >= 1);
 }
 
 #[tokio::test]

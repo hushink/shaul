@@ -46,11 +46,11 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ## 示例
 
 ```rust,no_run
-use shaul_core::{Config, SidecarStore, TaskStore};
+use shaul_core::{CoreConfig, SidecarStore, TaskStore};
 
 #[tokio::main]
 async fn main() -> shaul_core::Result<()> {
-    let config = Config::default();
+    let config = CoreConfig::builder().build();
     let store = SidecarStore::new(config.state_dir()?)?;
     let tasks = store.list().await?;
     println!("{} task(s)", tasks.len());
@@ -58,7 +58,7 @@ async fn main() -> shaul_core::Result<()> {
 }
 ```
 
-用你的 parser 和 backend 构建 `Router`，再连同 `TaskStore` 与 `Config`
+用你的 parser 和 backend 构建 `Router`，再连同 `TaskStore` 与 `CoreConfig`
 传给 `DownloadEngine::new`。
 
 ## 文档

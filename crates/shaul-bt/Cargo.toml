@@ -13,6 +13,7 @@ readme = "README.md"
 async-trait.workspace = true
 globset.workspace = true
 librqbit.workspace = true
+serde.workspace = true
 shaul-core.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

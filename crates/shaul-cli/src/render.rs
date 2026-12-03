@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::{IsTerminal, Write};
 use std::time::{Duration, Instant};
 
-use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
+use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use shaul::{DownloadEvent, EventKind};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
@@ -236,7 +236,9 @@ async fn render_progress(
     mut receiver: broadcast::Receiver<DownloadEvent>,
     stop: CancellationToken,
 ) {
-    let multi = MultiProgress::new();
+    // Coalesce updates from many concurrent files. Redrawing on every event
+    // makes the whole block flicker, especially in Windows terminals.
+    let multi = MultiProgress::with_draw_target(ProgressDrawTarget::stderr_with_hz(10));
     let mut bars: HashMap<String, ProgressBar> = HashMap::new();
 
     loop {
@@ -260,7 +262,9 @@ async fn render_progress(
                         let pb = bars
                             .entry(key)
                             .or_insert_with(|| new_bar(&multi, &file, total_bytes));
-                        if let Some(total) = total_bytes {
+                        if let Some(total) = total_bytes
+                            && pb.length() != Some(total)
+                        {
                             pb.set_length(total);
                         }
                     }
@@ -274,10 +278,14 @@ async fn render_progress(
                         let pb = bars
                             .entry(key)
                             .or_insert_with(|| new_bar(&multi, &file, total_bytes));
-                        if let Some(total) = total_bytes {
+                        if let Some(total) = total_bytes
+                            && pb.length() != Some(total)
+                        {
                             pb.set_length(total);
                         }
-                        pb.set_position(downloaded_bytes);
+                        if pb.position() != downloaded_bytes {
+                            pb.set_position(downloaded_bytes);
+                        }
                     }
                     EventKind::FileCompleted {
                         task_id,
@@ -357,12 +365,12 @@ async fn render_progress(
                         let _ = multi.println(format!("[{}] cancelled", short_id(&task_id)));
                     }
                     EventKind::Warning { message, .. } => {
-                        eprintln!("warning: {}", redact_message(&message))
+                        let _ = multi.println(format!("warning: {}", redact_message(&message)));
                     }
                     _ => {}
                 },
                 Err(broadcast::error::RecvError::Lagged(count)) => {
-                    eprintln!("warning: event stream lagged by {count} events");
+                    let _ = multi.println(format!("warning: event stream lagged by {count} events"));
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
             }
@@ -392,7 +400,6 @@ fn new_bar(multi: &MultiProgress, file: &str, total: Option<u64>) -> ProgressBar
         .progress_chars("=>-");
     pb.set_style(style);
     pb.set_message(printable(file));
-    pb.enable_steady_tick(Duration::from_millis(100));
     pb
 }
 

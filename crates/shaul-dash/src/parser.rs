@@ -11,10 +11,14 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::client::DashClient;
-use crate::mpd::DashManifest;
+use crate::mpd::ManifestSelection;
 
 /// Protocol identifier stored in [`ResourceKind::Custom`] for DASH resources.
 pub const DASH_PROTOCOL: &str = "dash";
+
+pub(crate) const AUDIO_REPRESENTATION_KEY: &str = "dash.audio_representation_id";
+pub(crate) const AUDIO_LANGUAGE_KEY: &str = "dash.audio_language";
+pub(crate) const AUDIO_MIME_KEY: &str = "dash.audio_mime_type";
 
 /// Parser for HTTP(S) `.mpd` links.
 #[derive(Clone)]
@@ -54,10 +58,66 @@ impl LinkParser for DashParser {
         }
         let (text, final_url) = self
             .client
-            .fetch_text(&url, &options.request, &CancellationToken::new())
+            .fetch_text_with_mirrors(
+                &url,
+                &options.mirrors,
+                &options.request,
+                &url,
+                &CancellationToken::new(),
+                |message| tracing::warn!("{message}"),
+            )
             .await?;
-        let manifest = DashManifest::parse(&final_url, &text)?;
-        let selected = manifest.select(&options.include, &options.exclude)?;
+        let manifest = crate::xlink::parse_manifest(
+            &final_url,
+            &text,
+            &self.client,
+            &options.request,
+            &url,
+            &CancellationToken::new(),
+        )
+        .await?;
+        let period = options
+            .period
+            .as_deref()
+            .map(|selector| manifest.period_index(selector))
+            .transpose()?;
+        if period.is_some() && manifest.is_dynamic() {
+            return Err(Error::Backend(
+                "DASH Period selection is not supported for live manifests".to_string(),
+            ));
+        }
+        let selection = match period {
+            Some(index) => ManifestSelection {
+                representation: manifest.select_in_period(
+                    index,
+                    None,
+                    &options.include,
+                    &options.exclude,
+                    None,
+                )?,
+                requires_remux: false,
+            },
+            None => manifest.select_with_remux(
+                &options.include,
+                &options.exclude,
+                options.remux_periods,
+            )?,
+        };
+        let selected = &selection.representation;
+        let audio = match period {
+            Some(index) => manifest.select_audio_in_period(
+                index,
+                &options.audio_include,
+                &options.audio_exclude,
+            )?,
+            None => manifest
+                .select_audio_with_remux(
+                    &options.audio_include,
+                    &options.audio_exclude,
+                    options.remux_periods,
+                )?
+                .map(|selection| selection.representation),
+        };
 
         let mut metadata = BTreeMap::new();
         metadata.insert(
@@ -74,11 +134,22 @@ impl LinkParser for DashParser {
         if let Some(codecs) = &selected.codecs {
             metadata.insert("dash.codecs".to_string(), codecs.clone());
         }
+        if let Some(audio) = &audio {
+            metadata.insert(AUDIO_REPRESENTATION_KEY.to_string(), audio.id.clone());
+            if let Some(language) = &audio.lang {
+                metadata.insert(AUDIO_LANGUAGE_KEY.to_string(), language.clone());
+            }
+            if let Some(mime_type) = &audio.mime_type {
+                metadata.insert(AUDIO_MIME_KEY.to_string(), mime_type.clone());
+            }
+        }
 
         let filename = output_name(&url);
         let file = ResourceFile {
             path: filename.clone(),
-            url: final_url,
+            // Keep the user-supplied source so the backend can retry the
+            // primary URL and mirrors on its own.
+            url: url.clone(),
             size: None,
             checksum: options.checksum.clone(),
             headers: Vec::new(),
@@ -126,8 +197,9 @@ mod tests {
 
     #[test]
     fn supports_only_http_mpd_links() {
-        let client =
-            Arc::new(DashClient::new(&shaul_core::Config::default()).expect("client should build"));
+        let client = Arc::new(
+            DashClient::new(&shaul_core::CoreConfig::default()).expect("client should build"),
+        );
         let parser = DashParser::new(client);
         assert!(parser.supports(&Link::new("https://example.com/a.mpd").unwrap()));
         assert!(parser.supports(&Link::new("https://example.com/a.MPD?x=1").unwrap()));

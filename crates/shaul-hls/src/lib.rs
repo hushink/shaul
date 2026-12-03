@@ -8,8 +8,10 @@
 //!
 //! Supported: VOD TS playlists and fMP4 playlists with a single
 //! `#EXT-X-MAP`, AES-128 encryption (including key rotation),
-//! `#EXT-X-BYTERANGE` segments and init maps, segment-level VOD resume, and
-//! bounded live capture through `live_duration_secs` or `live_segments`.
+//! `#EXT-X-BYTERANGE` segments and init maps, segment-level VOD resume,
+//! bounded live capture through `live_duration_secs` or `live_segments`, and
+//! alternate audio renditions (VOD and bounded live) muxed through an external
+//! `ffmpeg` when `TaskOptions::mux_audio` is enabled.
 //! SAMPLE-AES and DASH are not supported.
 
 #![forbid(unsafe_code)]
@@ -23,6 +25,7 @@ pub mod client;
 pub mod parser;
 /// Master and media playlist parsing.
 pub mod playlist;
+mod remux;
 
 pub use backend::HlsBackend;
 pub use client::HlsClient;
@@ -30,10 +33,10 @@ pub use parser::{HLS_PROTOCOL, HlsParser};
 
 use std::sync::Arc;
 
-use shaul_core::{Config, ParserRegistry, Result, Router, backend_arc, parser_arc};
+use shaul_core::{CoreConfig, ParserRegistry, Result, Router, backend_arc, parser_arc};
 
 /// Build a router containing only the HLS parser and backend.
-pub fn default_router(config: &Config) -> Result<Router> {
+pub fn default_router(config: &CoreConfig) -> Result<Router> {
     let client = Arc::new(HlsClient::new(config)?);
     let http = shaul_http::HttpBackend::new(config)?;
     let parsers = ParserRegistry::new().with(parser_arc(HlsParser::new(client.clone())));

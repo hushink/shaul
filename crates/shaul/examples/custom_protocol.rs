@@ -141,7 +141,7 @@ async fn main() -> Result<()> {
     let parsers = ParserRegistry::new().with(parser_arc(MemoryParser));
     let router = Router::new(parsers, vec![backend_arc(MemoryBackend)]);
     let store: Arc<dyn TaskStore> = Arc::new(SidecarStore::new(config.state_dir()?)?);
-    let engine = DownloadEngine::new(Arc::new(router), store, config)
+    let engine = DownloadEngine::new(Arc::new(router), store, config.core)
         .with_telemetry(Arc::new(PrintTelemetry));
 
     let task = engine

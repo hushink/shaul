@@ -16,7 +16,7 @@
 - 定位写入单个预分配的 `.part` 文件
 - `If-Range`、`416` 与 `200 + Content-Range` 处理
 - 服务器忽略 `Range` 时回退单流
-- 手动重定向处理，跨源时剥离凭据
+- 手动重定向处理，跨源时只保留安全请求头
 - 非 GET 请求（`POST`/`PUT`/`PATCH` 等）与可选请求体；单次发送，不分片、
   不续传、不使用镜像
 - 通过 `HttpBackend::download_range` 下载精确字节区间；服务器忽略 `Range`
@@ -36,10 +36,10 @@
 HTTP 栈：
 
 ```rust,no_run
-use shaul_core::Config;
+use shaul_core::CoreConfig;
 
 fn main() -> shaul_core::Result<()> {
-    let config = Config::default();
+    let config = CoreConfig::builder().build();
     let router = shaul_http::default_router(&config)?;
     let _ = router;
     Ok(())

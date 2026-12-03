@@ -3,16 +3,19 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use directories::BaseDirs;
-use reqwest::header::{ACCEPT, HeaderName, HeaderValue, LOCATION, USER_AGENT};
+use reqwest::header::{ACCEPT, HeaderName, HeaderValue, LINK, LOCATION, USER_AGENT};
 use reqwest::{Client, Response};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use shaul_core::{
-    Auth, Checksum, ChecksumAlgorithm, Config, Error, Header, HubProvider, HubRepoType,
-    ProxySetting, RequestOptions, Result, expand_env, sanitize_file_name, validate_relative_path,
+    Auth, Checksum, ChecksumAlgorithm, CoreConfig, Error, Header, ProxySetting, RequestOptions,
+    Result, expand_env, sanitize_file_name, validate_relative_path,
 };
 use shaul_http::client::proxy_from_config;
 use url::Url;
+
+use crate::config::HubConfig;
+use crate::resource::{HubProvider, HubRepoType, HubResourceSpec};
 
 /// A file discovered through a provider's metadata API.
 #[derive(Clone, Debug)]
@@ -27,6 +30,27 @@ pub struct HubEntry {
     pub metadata: BTreeMap<String, String>,
 }
 
+/// Network settings the Xet client can honor. Xet owns a separate HTTP stack,
+/// so a configured proxy, no-proxy list or custom CA forces the HTTP backend.
+#[cfg(feature = "xet")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct XetSettings {
+    pub(crate) compatible: bool,
+    pub(crate) connect_timeout: Duration,
+    pub(crate) read_timeout: Duration,
+}
+
+#[cfg(feature = "xet")]
+pub(crate) fn xet_settings_for(core: &CoreConfig) -> XetSettings {
+    XetSettings {
+        compatible: core.network.proxy.is_none()
+            && core.network.no_proxy.is_none()
+            && core.network.ca_certificate.is_none(),
+        connect_timeout: Duration::from_secs(core.network.connect_timeout_secs.max(1)),
+        read_timeout: Duration::from_secs(core.network.timeout_secs.max(1)),
+    }
+}
+
 /// HTTP client, endpoint and cache configuration shared by Hub parsers and
 /// the Hub backend.
 #[derive(Clone)]
@@ -39,38 +63,48 @@ pub struct HubClient {
     global_headers: Vec<Header>,
     user_agent: String,
     timeout: Duration,
+    #[cfg(feature = "xet")]
+    xet_settings: XetSettings,
 }
 
 impl HubClient {
-    /// Build a client from global configuration.
-    pub fn new(config: &Config) -> Result<Self> {
+    /// Build a client from shared and Hub-specific configuration.
+    pub fn new(core: &CoreConfig, hub: &HubConfig) -> Result<Self> {
         let mut builder = Client::builder()
             // Redirects are followed manually so credential headers can be
             // stripped when a hop crosses origins.
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(
-                config.network.connect_timeout_secs.max(1),
+                core.network.connect_timeout_secs.max(1),
             ))
-            .user_agent(config.network.user_agent.clone());
-        if let Some(proxy) = proxy_from_config(config)? {
+            .user_agent(core.network.user_agent.clone());
+        if let Some(proxy) = proxy_from_config(core)? {
             builder = builder.proxy(proxy);
-        } else if matches!(config.proxy_setting(), ProxySetting::Disabled) {
+        } else if matches!(core.proxy_setting(), ProxySetting::Disabled) {
             builder = builder.no_proxy();
         }
-        builder = shaul_http::configure_tls(builder, config)?;
+        builder = shaul_http::configure_tls(builder, core)?;
         let client = builder
             .build()
             .map_err(|error| Error::Backend(format!("failed to build Hub client: {error}")))?;
         Ok(Self {
             client,
-            hf_endpoint: parse_endpoint(&config.hf_endpoint())?,
-            ms_endpoint: parse_endpoint(&config.modelscope_endpoint())?,
-            hf_cache: config.hf_cache_dir()?,
-            ms_cache: config.modelscope_cache_dir()?,
-            global_headers: config.header_defaults()?,
-            user_agent: config.network.user_agent.clone(),
-            timeout: Duration::from_secs(config.network.timeout_secs.max(1)),
+            hf_endpoint: parse_endpoint(&hub.hf_endpoint())?,
+            ms_endpoint: parse_endpoint(&hub.modelscope_endpoint())?,
+            hf_cache: hub.hf_cache_dir()?,
+            ms_cache: hub.modelscope_cache_dir()?,
+            global_headers: core.header_defaults()?,
+            user_agent: core.network.user_agent.clone(),
+            timeout: Duration::from_secs(core.network.timeout_secs.max(1)),
+            #[cfg(feature = "xet")]
+            xet_settings: xet_settings_for(core),
         })
+    }
+
+    /// Network settings Xet can honor.
+    #[cfg(feature = "xet")]
+    pub(crate) fn xet_settings(&self) -> XetSettings {
+        self.xet_settings
     }
 
     /// Configured Hugging Face endpoint.
@@ -147,17 +181,12 @@ impl HubClient {
                     }
                 }
             }
-            _ => {}
         }
         let endpoint = match provider {
-            HubProvider::HuggingFace => Some(&self.hf_endpoint),
-            HubProvider::ModelScope => Some(&self.ms_endpoint),
-            _ => None,
+            HubProvider::HuggingFace => &self.hf_endpoint,
+            HubProvider::ModelScope => &self.ms_endpoint,
         };
-        if credentials_added
-            && let Some(endpoint) = endpoint
-            && endpoint.scheme() == "http"
-        {
+        if credentials_added && endpoint.scheme() == "http" {
             tracing::warn!(
                 endpoint = %endpoint,
                 "provider credentials are being sent over plaintext HTTP"
@@ -183,11 +212,6 @@ impl HubClient {
                 HubRepoType::Model => {}
                 HubRepoType::Dataset => {
                     segments.push("datasets");
-                }
-                _ => {
-                    return Err(Error::Backend(
-                        "unsupported Hugging Face repository type".to_string(),
-                    ));
                 }
             }
             push_repo(&mut segments, repo);
@@ -216,9 +240,6 @@ impl HubClient {
             let repo_segment = match repo_type {
                 HubRepoType::Model => "models",
                 HubRepoType::Dataset => "datasets",
-                _ => {
-                    return Err(Error::Backend("unsupported repository type".to_string()));
-                }
             };
             segments.push(repo_segment);
             push_repo(&mut segments, repo);
@@ -228,6 +249,24 @@ impl HubClient {
             .append_pair("Revision", revision)
             .append_pair("FilePath", path);
         Ok(url)
+    }
+
+    /// Builds a download URL from the endpoint configured *now*, rather than
+    /// from a URL stored in a task sidecar.
+    pub(crate) fn download_url(&self, spec: &HubResourceSpec, path: &str) -> Result<Url> {
+        let revision = if spec.revision.trim().is_empty() {
+            "main"
+        } else {
+            spec.revision.as_str()
+        };
+        match spec.provider {
+            HubProvider::HuggingFace => {
+                self.hf_resolve_url(&spec.repo, spec.repo_type, revision, path)
+            }
+            HubProvider::ModelScope => {
+                self.modelscope_download_url(&spec.repo, spec.repo_type, revision, path)
+            }
+        }
     }
 
     /// Cache directory for a provider repository.
@@ -240,7 +279,6 @@ impl HubClient {
         let prefix = match repo_type {
             HubRepoType::Model => "models",
             HubRepoType::Dataset => "datasets",
-            _ => "repositories",
         };
         let repo = repo
             .split('/')
@@ -250,7 +288,6 @@ impl HubClient {
         let root = match provider {
             HubProvider::HuggingFace => &self.hf_cache,
             HubProvider::ModelScope => &self.ms_cache,
-            _ => &self.hf_cache,
         };
         root.join(format!("{prefix}--{repo}"))
     }
@@ -272,9 +309,6 @@ impl HubClient {
             let repo_segment = match repo_type {
                 HubRepoType::Model => "models",
                 HubRepoType::Dataset => "datasets",
-                _ => {
-                    return Err(Error::Backend("unsupported repository type".to_string()));
-                }
             };
             segments.push(repo_segment);
             push_repo(&mut segments, repo);
@@ -285,41 +319,32 @@ impl HubClient {
             .append_pair("recursive", "true")
             .append_pair("expand", "true");
 
-        let response: Vec<HfEntry> = self.get_json(url, request).await?;
         let mut entries = Vec::new();
-        for entry in response {
-            if entry.kind.as_deref() != Some("file") {
-                continue;
+        let mut visited = 0_usize;
+        let mut next = Some(url);
+        let mut pages = 0_usize;
+        while let Some(page_url) = next {
+            pages += 1;
+            if pages > MAX_HUB_TREE_PAGES {
+                return Err(Error::Backend(format!(
+                    "Hugging Face tree listing exceeds {MAX_HUB_TREE_PAGES} pages"
+                )));
             }
-            let path = match validated_hub_path(&entry.path)? {
-                Some(path) => path,
-                None => continue,
-            };
-            let mut metadata = BTreeMap::new();
-            if let Some(oid) = &entry.oid {
-                metadata.insert("hub.oid".to_string(), oid.clone());
+            let (response, page_next): (Vec<HfEntry>, Option<Url>) = self
+                .get_json_limited_page(page_url, request, MAX_JSON_BYTES)
+                .await?;
+            visited += response.len();
+            if visited > MAX_HUB_TREE_ENTRIES {
+                return Err(Error::Backend(format!(
+                    "Hugging Face tree listing exceeds {MAX_HUB_TREE_ENTRIES} entries"
+                )));
             }
-            if let Some(xet_hash) = &entry.xet_hash {
-                metadata.insert("hub.xet_hash".to_string(), xet_hash.clone());
-            }
-            let (size, checksum, blob) = match entry.lfs {
-                Some(lfs) => {
-                    metadata.insert("hub.lfs".to_string(), "true".to_string());
-                    metadata.insert("hub.blob".to_string(), lfs.oid.clone());
-                    let checksum = Checksum::new(ChecksumAlgorithm::Sha256, &lfs.oid).ok();
-                    (lfs.size.or(entry.size), checksum, Some(lfs.oid))
+            next = page_next;
+            for entry in response {
+                if let Some(entry) = hf_entry_to_hub_entry(entry)? {
+                    entries.push(entry);
                 }
-                None => (entry.size, None, entry.oid.clone()),
-            };
-            if let Some(blob) = blob {
-                metadata.entry("hub.blob".to_string()).or_insert(blob);
             }
-            entries.push(HubEntry {
-                path,
-                size,
-                checksum,
-                metadata,
-            });
         }
         Ok(entries)
     }
@@ -342,9 +367,6 @@ impl HubClient {
             let repo_segment = match repo_type {
                 HubRepoType::Model => "models",
                 HubRepoType::Dataset => "datasets",
-                _ => {
-                    return Err(Error::Backend("unsupported repository type".to_string()));
-                }
             };
             segments.push(repo_segment);
             push_repo(&mut segments, repo);
@@ -402,7 +424,19 @@ impl HubClient {
         request: &RequestOptions,
         max_bytes: usize,
     ) -> Result<T> {
-        let response = self.send(url, request).await?;
+        let (value, _) = self.get_json_limited_page(url, request, max_bytes).await?;
+        Ok(value)
+    }
+
+    /// Fetches one JSON document and returns the `rel="next"` URL when the
+    /// response advertises a same-origin next page.
+    async fn get_json_limited_page<T: DeserializeOwned>(
+        &self,
+        url: Url,
+        request: &RequestOptions,
+        max_bytes: usize,
+    ) -> Result<(T, Option<Url>)> {
+        let response = self.send(url.clone(), request).await?;
         let status = response.status();
         if !status.is_success() {
             let error_code = response
@@ -419,9 +453,19 @@ impl HubClient {
                 "Hub API HTTP {status}{error_code}: {snippet}"
             )));
         }
+        let link = response
+            .headers()
+            .get(LINK)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
         let text = read_limited_text(response, max_bytes, self.timeout).await?;
-        serde_json::from_str(&text)
-            .map_err(|error| Error::Backend(format!("Hub API returned invalid JSON: {error}")))
+        let value = serde_json::from_str(&text)
+            .map_err(|error| Error::Backend(format!("Hub API returned invalid JSON: {error}")))?;
+        let next = match link {
+            Some(header) => next_page_url(&url, &header)?,
+            None => None,
+        };
+        Ok((value, next))
     }
 
     async fn send(&self, url: Url, request: &RequestOptions) -> Result<Response> {
@@ -494,6 +538,8 @@ impl HubClient {
 const MAX_HUB_REDIRECTS: usize = 10;
 const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+const MAX_HUB_TREE_PAGES: usize = 1_000;
+const MAX_HUB_TREE_ENTRIES: usize = 200_000;
 
 async fn read_limited_text(
     mut response: reqwest::Response,
@@ -531,15 +577,86 @@ fn same_origin(left: &Url, right: &Url) -> bool {
     left.origin() == right.origin()
 }
 
+/// Resolves the `rel="next"` target of a `Link` header.
+///
+/// Pagination must stay on the configured Hub origin: a malicious or
+/// compromised endpoint could otherwise redirect the authenticated listing
+/// request to an unrelated host.
+fn next_page_url(current: &Url, header: &str) -> Result<Option<Url>> {
+    let Some(link) = parse_next_link(header) else {
+        return Ok(None);
+    };
+    let next = current
+        .join(link)
+        .map_err(|error| Error::Backend(format!("invalid Hub pagination link: {error}")))?;
+    if !same_origin(current, &next) {
+        return Err(Error::Backend(
+            "Hub pagination link points to a different origin".to_string(),
+        ));
+    }
+    Ok(Some(next))
+}
+
+fn parse_next_link(header: &str) -> Option<&str> {
+    header.split(',').find_map(|part| {
+        let mut pieces = part.split(';');
+        let target = pieces.next()?.trim();
+        let target = target.strip_prefix('<')?.strip_suffix('>')?;
+        let is_next = pieces.any(|parameter| {
+            let mut pair = parameter.splitn(2, '=');
+            let name = pair.next().map(str::trim).unwrap_or_default();
+            let value = pair.next().map(str::trim).unwrap_or_default();
+            name.eq_ignore_ascii_case("rel") && value.trim_matches('"').eq_ignore_ascii_case("next")
+        });
+        is_next.then_some(target)
+    })
+}
+
+/// Converts one tree entry into a downloadable file. Non-LFS git blobs carry
+/// their content SHA-1 as the object id, which gives cache reuse and
+/// verification a real digest instead of size-only validation.
+fn hf_entry_to_hub_entry(entry: HfEntry) -> Result<Option<HubEntry>> {
+    if entry.kind.as_deref() != Some("file") {
+        return Ok(None);
+    }
+    let Some(path) = validated_hub_path(&entry.path)? else {
+        return Ok(None);
+    };
+    let mut metadata = BTreeMap::new();
+    if let Some(oid) = &entry.oid {
+        metadata.insert("hub.oid".to_string(), oid.clone());
+    }
+    if let Some(xet_hash) = &entry.xet_hash {
+        metadata.insert("hub.xet_hash".to_string(), xet_hash.clone());
+    }
+    let (size, checksum, blob) = match entry.lfs {
+        Some(lfs) => {
+            metadata.insert("hub.lfs".to_string(), "true".to_string());
+            metadata.insert("hub.blob".to_string(), lfs.oid.clone());
+            let checksum = Checksum::new(ChecksumAlgorithm::Sha256, &lfs.oid).ok();
+            (lfs.size.or(entry.size), checksum, Some(lfs.oid))
+        }
+        None => (entry.size, None, entry.oid.clone()),
+    };
+    if let Some(blob) = blob {
+        metadata.entry("hub.blob".to_string()).or_insert(blob);
+    }
+    Ok(Some(HubEntry {
+        path,
+        size,
+        checksum,
+        metadata,
+    }))
+}
+
 /// Drops credentials and credential-bearing headers before a cross-origin
 /// redirect. The Hub client follows redirects manually, so this is the only
 /// place that decides whether they may continue.
 fn strip_credentials(request: &RequestOptions) -> RequestOptions {
-    let sensitive = request.sensitive_header_names();
     let mut stripped = request.clone();
     stripped
         .headers
-        .retain(|header| !sensitive.contains(&header.name.to_ascii_lowercase()));
+        .retain(|header| shaul_core::is_cross_origin_safe_header(&header.name));
     stripped.auth = None;
     stripped.allow_cross_origin_auth = false;
     stripped
@@ -810,6 +927,20 @@ mod tests {
     }
 
     #[test]
+    fn keeps_git_blob_ids_out_of_provider_checksums() {
+        let oid = "a".repeat(40);
+        let entry: HfEntry = serde_json::from_str(&format!(
+            r#"{{"type":"file","path":"a.bin","size":4,"oid":"{oid}"}}"#
+        ))
+        .unwrap();
+        let entry = hf_entry_to_hub_entry(entry).unwrap().unwrap();
+        assert!(
+            entry.checksum.is_none(),
+            "non-LFS git blobs have no provider-published digest"
+        );
+    }
+
+    #[test]
     fn parses_xet_hash_from_tree_entries() {
         let entry: HfEntry =
             serde_json::from_str(r#"{"type":"file","path":"a","size":1,"xetHash":"abc"}"#).unwrap();
@@ -817,16 +948,52 @@ mod tests {
     }
 
     #[test]
+    fn builds_download_urls_from_the_current_endpoint() {
+        let core = CoreConfig::default();
+        let hub = HubConfig::builder()
+            .hf_endpoint("https://mirror.example")
+            .build();
+        let client = HubClient::new(&core, &hub).unwrap();
+        let spec = HubResourceSpec {
+            provider: HubProvider::HuggingFace,
+            repo: "org/repo".to_string(),
+            repo_type: HubRepoType::Model,
+            revision: "main".to_string(),
+        };
+        assert_eq!(
+            client
+                .download_url(&spec, "weights/model.bin")
+                .unwrap()
+                .as_str(),
+            "https://mirror.example/org/repo/resolve/main/weights/model.bin"
+        );
+
+        let hub = HubConfig::builder()
+            .modelscope_endpoint("https://ms.example")
+            .build();
+        let client = HubClient::new(&core, &hub).unwrap();
+        let spec = HubResourceSpec {
+            provider: HubProvider::ModelScope,
+            ..spec
+        };
+        let url = client.download_url(&spec, "weights/model.bin").unwrap();
+        assert!(
+            url.as_str()
+                .starts_with("https://ms.example/api/v1/models/org/repo/repo?")
+        );
+    }
+
+    #[test]
     fn proxy_configuration_supports_disabling_ambient_proxies() {
-        let mut config = Config::default();
-        assert!(proxy_from_config(&config).unwrap().is_none());
+        let mut core = CoreConfig::default();
+        assert!(proxy_from_config(&core).unwrap().is_none());
 
-        config.network.proxy = Some(String::new());
-        assert_eq!(config.proxy_setting(), ProxySetting::Disabled);
-        assert!(proxy_from_config(&config).unwrap().is_none());
+        core.network.proxy = Some(String::new());
+        assert_eq!(core.proxy_setting(), ProxySetting::Disabled);
+        assert!(proxy_from_config(&core).unwrap().is_none());
 
-        config.network.proxy = Some("http://127.0.0.1:8080".to_string());
-        assert!(proxy_from_config(&config).unwrap().is_some());
+        core.network.proxy = Some("http://127.0.0.1:8080".to_string());
+        assert!(proxy_from_config(&core).unwrap().is_some());
     }
 
     #[test]
@@ -843,6 +1010,32 @@ mod tests {
         assert!(validated_hub_path("../escape.bin").is_err());
         assert!(validated_hub_path("..\\..\\escape.bin").is_err());
         assert!(validated_hub_path("C:/Windows/System32/evil.dll").is_err());
+    }
+
+    #[test]
+    fn strips_unknown_headers_for_cross_origin_redirects() {
+        let request = RequestOptions {
+            headers: vec![
+                Header::new("X-Company-Secret", "secret").unwrap(),
+                Header::new("Accept-Language", "en").unwrap(),
+            ],
+            auth: Some(Auth::bearer("token")),
+            ..RequestOptions::default()
+        };
+        let stripped = strip_credentials(&request);
+        assert!(stripped.auth.is_none());
+        assert!(
+            stripped
+                .headers
+                .iter()
+                .all(|header| header.name != "X-Company-Secret")
+        );
+        assert!(
+            stripped
+                .headers
+                .iter()
+                .any(|header| header.name == "Accept-Language")
+        );
     }
 
     #[test]
@@ -871,6 +1064,99 @@ mod tests {
                 .iter()
                 .any(|header| header.name == "Accept-Language")
         );
+    }
+
+    #[test]
+    fn parses_hub_pagination_links() {
+        let base =
+            Url::parse("https://huggingface.co/api/models/org/repo/tree/main?recursive=true")
+                .unwrap();
+        let next = next_page_url(
+            &base,
+            "<https://huggingface.co/api/models/org/repo/tree/main?cursor=abc>; rel=\"next\", \
+             <https://huggingface.co/api/models/org/repo/tree/main?cursor=prev>; rel=\"prev\"",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            next.as_str(),
+            "https://huggingface.co/api/models/org/repo/tree/main?cursor=abc"
+        );
+        assert!(
+            next_page_url(&base, "<https://evil.example/page2>; rel=\"next\"").is_err(),
+            "cross-origin pagination must be rejected"
+        );
+        assert!(
+            next_page_url(&base, "<https://huggingface.co/prev>; rel=\"prev\"")
+                .unwrap()
+                .is_none()
+        );
+        assert!(next_page_url(&base, "not a link header").unwrap().is_none());
+    }
+
+    async fn spawn_paginated_tree_server() -> (Url, std::sync::Arc<std::sync::atomic::AtomicUsize>)
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let endpoint = Url::parse(&format!("http://{addr}")).unwrap();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_for_task = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buffer = [0u8; 8192];
+                let read = socket.read(&mut buffer).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]);
+                hits_for_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let (body, link) = if request.contains("cursor=page2") {
+                    (
+                        r#"[{"type":"file","path":"sub/b.bin","size":2,"oid":"def"}]"#,
+                        String::new(),
+                    )
+                } else {
+                    (
+                        r#"[{"type":"file","path":"a.bin","size":1,"oid":"abc"},
+                            {"type":"directory","path":"sub"}]"#,
+                        format!(
+                            "Link: <http://{addr}/api/models/org/repo/tree/main?cursor=page2>; rel=\"next\"\r\n"
+                        ),
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n{body}",
+                    body.len(),
+                    link
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        (endpoint, hits)
+    }
+
+    #[tokio::test]
+    async fn follows_hub_tree_pagination() {
+        let (endpoint, hits) = spawn_paginated_tree_server().await;
+        let hub = HubConfig::builder()
+            .hf_endpoint(endpoint.to_string())
+            .build();
+        let client = HubClient::new(&CoreConfig::default(), &hub).unwrap();
+        let entries = client
+            .hf_tree(
+                "org/repo",
+                HubRepoType::Model,
+                "main",
+                &RequestOptions::default(),
+            )
+            .await
+            .unwrap();
+        let paths: Vec<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
+        assert_eq!(paths, vec!["a.bin", "sub/b.bin"]);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     async fn spawn_oversized_server() -> Url {
@@ -904,9 +1190,9 @@ mod tests {
     #[tokio::test]
     async fn rejects_oversized_metadata_before_buffering_it() {
         let url = spawn_oversized_server().await;
-        let mut config = Config::default();
-        config.network.timeout_secs = 1;
-        let client = HubClient::new(&config).unwrap();
+        let mut core = CoreConfig::default();
+        core.network.timeout_secs = 1;
+        let client = HubClient::new(&core, &HubConfig::default()).unwrap();
         let error = client
             .get_json_limited::<serde_json::Value>(url, &RequestOptions::default(), 64)
             .await
@@ -917,11 +1203,45 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "xet")]
+    #[test]
+    fn xet_settings_follow_the_http_network_configuration() {
+        let core = CoreConfig::default();
+        let settings = xet_settings_for(&core);
+        assert!(settings.compatible);
+        assert_eq!(settings.connect_timeout, Duration::from_secs(15));
+        assert_eq!(settings.read_timeout, Duration::from_secs(60));
+
+        let mut proxied = CoreConfig::default();
+        proxied.network.proxy = Some("http://127.0.0.1:8080".to_string());
+        assert!(!xet_settings_for(&proxied).compatible);
+
+        let mut disabled = CoreConfig::default();
+        disabled.network.proxy = Some(String::new());
+        assert!(!xet_settings_for(&disabled).compatible);
+
+        let mut no_proxy = CoreConfig::default();
+        no_proxy.network.no_proxy = Some("localhost".to_string());
+        assert!(!xet_settings_for(&no_proxy).compatible);
+
+        let mut custom_ca = CoreConfig::default();
+        custom_ca.network.ca_certificate = Some(PathBuf::from("ca.pem"));
+        assert!(!xet_settings_for(&custom_ca).compatible);
+
+        let mut timeouts = CoreConfig::default();
+        timeouts.network.connect_timeout_secs = 7;
+        timeouts.network.timeout_secs = 11;
+        let settings = xet_settings_for(&timeouts);
+        assert_eq!(settings.connect_timeout, Duration::from_secs(7));
+        assert_eq!(settings.read_timeout, Duration::from_secs(11));
+    }
+
     #[test]
     fn builds_cache_dirs() {
-        let mut config = Config::default();
-        config.hub.hf_cache = Some(PathBuf::from("cache"));
-        let client = HubClient::new(&config).unwrap();
+        let hub = HubConfig::builder()
+            .hf_cache(PathBuf::from("cache"))
+            .build();
+        let client = HubClient::new(&CoreConfig::default(), &hub).unwrap();
         assert_eq!(
             client.cache_repo_dir(HubProvider::HuggingFace, "org/repo", HubRepoType::Model),
             PathBuf::from("cache").join("models--org--repo")

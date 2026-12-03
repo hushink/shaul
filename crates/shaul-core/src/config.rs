@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 use std::time::Duration;
 
 use directories::BaseDirs;
@@ -10,21 +9,18 @@ use crate::error::{Error, Result};
 use crate::header::{Header, RequestOptions};
 use crate::task::{TaskOptions, VerifyMode};
 
-/// Effective configuration. Precedence is CLI flags > config file >
-/// environment variables > built-in defaults; see `Config::load`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Shared runtime configuration consumed by the engine and every backend.
+///
+/// Protocol-specific settings live in each backend crate's own configuration
+/// type. Configuration files and environment variables are owned by the CLI.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-#[derive(Default)]
 #[non_exhaustive]
-pub struct Config {
+pub struct CoreConfig {
     /// Download behavior and defaults.
     pub download: DownloadConfig,
     /// HTTP timeout, retry and user-agent settings.
     pub network: NetworkConfig,
-    /// Hub provider cache and endpoint settings.
-    pub hub: HubConfig,
-    /// BitTorrent backend settings.
-    pub bt: BtConfig,
     /// Directory for task sidecars; defaults to `~/.shaul/tasks`.
     pub state_dir: Option<PathBuf>,
     /// Default headers applied to every request; values may use `${env:NAME}`
@@ -33,7 +29,7 @@ pub struct Config {
 }
 
 /// Defaults for how files are downloaded, resumed, verified and extracted.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
 pub struct DownloadConfig {
@@ -78,7 +74,7 @@ pub struct DownloadConfig {
 }
 
 /// HTTP networking defaults: timeouts, retries, user agent and auth policy.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
 pub struct NetworkConfig {
@@ -116,68 +112,19 @@ pub enum ProxySetting {
     Url(String),
 }
 
-/// Hugging Face and ModelScope cache and endpoint settings.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
-#[derive(Default)]
-#[non_exhaustive]
-pub struct HubConfig {
-    /// Populate a provider cache while downloading. HF uses the Python
-    /// compatible `models--org--repo` layout.
-    pub use_cache: bool,
-    /// Override for the Hugging Face cache root.
-    pub hf_cache: Option<PathBuf>,
-    /// Override for the ModelScope cache root.
-    pub modelscope_cache: Option<PathBuf>,
-    /// Override for the Hugging Face endpoint; defaults to the public site.
-    pub hf_endpoint: Option<String>,
-    /// Override for the ModelScope endpoint; defaults to the public site.
-    pub modelscope_endpoint: Option<String>,
-}
-
-/// BitTorrent backend settings.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
-#[non_exhaustive]
-pub struct BtConfig {
-    /// Enable DHT peer discovery.
-    pub dht: bool,
-    /// Use the trackers announced by the torrent.
-    pub trackers: bool,
-    /// Listen for incoming peer connections.
-    pub listen: bool,
-    /// Persist session state and fastresume data under the state directory.
-    pub persistence: bool,
-    /// Optional limit on connected peers.
-    pub peer_limit: Option<usize>,
-    /// `ip:port` endpoints used directly as initial peers.
-    pub initial_peers: Vec<String>,
-}
-
-impl Default for BtConfig {
-    fn default() -> Self {
-        Self {
-            dht: true,
-            trackers: true,
-            listen: true,
-            persistence: true,
-            peer_limit: None,
-            initial_peers: Vec::new(),
-        }
-    }
-}
-
 impl Default for DownloadConfig {
     fn default() -> Self {
         Self {
             dir: PathBuf::from("."),
-            connections: 8,
+            connections: 16,
             per_host: 16,
             per_host_active: 16,
             global: 64,
             rate_limit: None,
             per_host_rate_limit: None,
-            file_jobs: 1,
+            // Multi-file jobs now overlap by default; single-file tasks are
+            // unaffected because they only have one file.
+            file_jobs: 4,
             content_cache: false,
             content_cache_dir: None,
             disk_space_check: true,
@@ -206,7 +153,27 @@ impl Default for NetworkConfig {
     }
 }
 
-/// Options after task overrides and config defaults have been resolved.
+fn ambient_env(names: &[&str]) -> Option<String> {
+    names.iter().find_map(|name| {
+        std::env::var(name)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+    })
+}
+
+fn ambient_proxy() -> Option<url::Url> {
+    let raw = ambient_env(&[
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+    ])?;
+    url::Url::parse(raw.trim()).ok()
+}
+
+/// Fully resolved per-task options handed to backends and finalizers.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct ResolvedOptions {
@@ -242,12 +209,26 @@ pub struct ResolvedOptions {
     pub mirrors: Vec<url::Url>,
     /// Byte size of each ranged HTTP segment.
     pub segment_size: u64,
+    /// Effective proxy URL for raw TCP backends.
+    pub proxy: Option<url::Url>,
+    /// Hosts that bypass `proxy` for raw TCP backends.
+    pub no_proxy: Vec<String>,
     /// Whether resume is enabled for this task.
     pub resume: bool,
     /// Stop a live stream capture after this many seconds of media.
     pub live_duration_secs: Option<u64>,
     /// Stop a live stream capture after this many segments.
     pub live_segments: Option<usize>,
+    /// DASH Period id or 1-based index selecting a single Period.
+    pub period: Option<String>,
+    /// Whether incompatible static DASH Periods may be remuxed with ffmpeg.
+    pub remux_periods: bool,
+    /// Whether DASH text tracks are downloaded as sidecar files.
+    pub subtitles: bool,
+    /// Whether DASH image tracks are downloaded as sidecar files.
+    pub thumbnails: bool,
+    /// Whether to mux a separate HLS/DASH audio rendition with ffmpeg.
+    pub mux_audio: bool,
     /// Effective checksum verification policy.
     pub verify: VerifyMode,
     /// Expected checksum supplied by the task, if any.
@@ -258,12 +239,17 @@ pub struct ResolvedOptions {
     pub extract_dir: Option<PathBuf>,
     /// Whether to delete the archive after extraction.
     pub delete_archive: bool,
-    /// Whether to populate the provider cache for Hub tasks.
-    pub cache: bool,
+    /// Explicit provider-cache preference for Hub tasks. `None` leaves the
+    /// default to the Hub backend's own configuration.
+    pub cache: Option<bool>,
     /// Include glob filters passed from the task.
     pub include: Vec<String>,
     /// Exclude glob filters passed from the task.
     pub exclude: Vec<String>,
+    /// Include glob filters for HLS/DASH audio renditions.
+    pub audio_include: Vec<String>,
+    /// Exclude glob filters for HLS/DASH audio renditions.
+    pub audio_exclude: Vec<String>,
     /// Merged request options: config headers plus task overrides.
     pub request: RequestOptions,
     /// Whether existing destination files are replaced.
@@ -280,10 +266,33 @@ pub struct ResolvedOptions {
     pub user_agent: String,
 }
 
-impl Config {
-    /// Default config file path (`~/.shaul/config.toml`).
-    pub fn default_config_path() -> Result<PathBuf> {
-        Ok(shaul_home()?.join("config.toml"))
+impl ResolvedOptions {
+    /// Effective aggregate bandwidth limit: the lower of the global and
+    /// per-task caps, ignoring zero values.
+    pub fn rate_limit_bps(&self) -> Option<u64> {
+        let global = self.rate_limit.filter(|value| *value > 0);
+        let task = self.task_rate_limit.filter(|value| *value > 0);
+        match (global, task) {
+            (Some(global), Some(task)) => Some(global.min(task)),
+            (Some(rate), None) | (None, Some(rate)) => Some(rate),
+            (None, None) => None,
+        }
+    }
+}
+
+/// Builds a [`CoreConfig`] from its defaults.
+#[derive(Clone, Debug)]
+#[must_use = "builders do nothing unless build() is called"]
+pub struct CoreConfigBuilder {
+    config: CoreConfig,
+}
+
+impl CoreConfig {
+    /// Starts a builder with the shared default configuration.
+    pub fn builder() -> CoreConfigBuilder {
+        CoreConfigBuilder {
+            config: CoreConfig::default(),
+        }
     }
 
     /// Default directory for task sidecars (`~/.shaul/tasks`).
@@ -297,30 +306,6 @@ impl Config {
             Some(dir) => Ok(dir.clone()),
             None => Self::default_state_dir(),
         }
-    }
-
-    /// Resolved Hugging Face cache root: configured override or
-    /// `~/.cache/huggingface/hub`.
-    pub fn hf_cache_dir(&self) -> Result<PathBuf> {
-        if let Some(dir) = &self.hub.hf_cache {
-            return Ok(dir.clone());
-        }
-        let base = BaseDirs::new()
-            .ok_or_else(|| Error::Config("cannot determine home directory".to_string()))?;
-        Ok(base
-            .home_dir()
-            .join(".cache")
-            .join("huggingface")
-            .join("hub"))
-    }
-
-    /// Resolved ModelScope cache root: configured override or
-    /// `~/.shaul/cache/modelscope`.
-    pub fn modelscope_cache_dir(&self) -> Result<PathBuf> {
-        if let Some(dir) = &self.hub.modelscope_cache {
-            return Ok(dir.clone());
-        }
-        Ok(shaul_home()?.join("cache").join("modelscope"))
     }
 
     /// Resolved content-addressed cache root: configured override or
@@ -345,266 +330,31 @@ impl Config {
         }
     }
 
-    /// Configured Hugging Face endpoint or the public default.
-    pub fn hf_endpoint(&self) -> String {
-        self.hub
-            .hf_endpoint
+    fn resolved_proxy(&self) -> Result<Option<url::Url>> {
+        match self.proxy_setting() {
+            ProxySetting::Disabled => Ok(None),
+            ProxySetting::Url(url) => url::Url::parse(url.trim())
+                .map(Some)
+                .map_err(|error| Error::Config(format!("invalid proxy URL: {error}"))),
+            ProxySetting::Ambient => Ok(ambient_proxy()),
+        }
+    }
+
+    fn resolved_no_proxy(&self) -> Vec<String> {
+        let raw = self
+            .network
+            .no_proxy
             .clone()
-            .unwrap_or_else(|| "https://huggingface.co".to_string())
-    }
-
-    /// Configured ModelScope endpoint or the public default.
-    pub fn modelscope_endpoint(&self) -> String {
-        self.hub
-            .modelscope_endpoint
-            .clone()
-            .unwrap_or_else(|| "https://modelscope.cn".to_string())
-    }
-
-    /// Resolve the config path from an explicit argument, `SHAUL_CONFIG`, or
-    /// `~/.shaul/config.toml`.
-    pub fn resolve_path(explicit: Option<&Path>) -> Result<PathBuf> {
-        if let Some(path) = explicit {
-            return Ok(path.to_path_buf());
-        }
-        if let Ok(path) = std::env::var("SHAUL_CONFIG")
-            && !path.trim().is_empty()
-        {
-            return Ok(PathBuf::from(path));
-        }
-        Self::default_config_path()
-    }
-
-    /// Load defaults, then environment variables, then the config file. CLI
-    /// flags are applied by the caller afterwards.
-    pub fn load(explicit: Option<&Path>) -> Result<(Self, PathBuf)> {
-        let path = Self::resolve_path(explicit)?;
-        let mut config = Self::default();
-        config.apply_env()?;
-        if path.exists() {
-            let text = std::fs::read_to_string(&path)?;
-            let partial: PartialConfig = toml::from_str(&text)?;
-            partial.apply(&mut config)?;
-        }
-        Ok((config, path))
-    }
-
-    /// Load only defaults + file. Used by `config set` so environment values
-    /// are not baked into the file.
-    pub fn load_file_only(path: &Path) -> Result<Self> {
-        let mut config = Self::default();
-        if path.exists() {
-            let text = std::fs::read_to_string(path)?;
-            let partial: PartialConfig = toml::from_str(&text)?;
-            partial.apply(&mut config)?;
-        }
-        Ok(config)
-    }
-
-    /// Serialize the config as TOML, creating parent directories as needed.
-    ///
-    /// The file is written through a sibling temporary file and renamed into
-    /// place. On Unix it is created with mode 0600 because it can contain
-    /// literal header values and proxy credentials.
-    pub fn save(&self, path: &Path) -> Result<()> {
-        let text = toml::to_string_pretty(self)?;
-        Self::save_text(path, &text)
-    }
-
-    /// Atomically write TOML text to `path`, creating parent directories as
-    /// needed. On Unix the file is created with mode 0600.
-    pub fn save_text(path: &Path, text: &str) -> Result<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        let file_name = path
-            .file_name()
-            .ok_or_else(|| Error::Config(format!("invalid config path: {}", path.display())))?;
-        let mut temp_name = std::ffi::OsString::from(".");
-        temp_name.push(file_name);
-        temp_name.push(format!(".tmp-{}", uuid::Uuid::new_v4()));
-        let temp = path.with_file_name(temp_name);
-
-        let write = || -> Result<()> {
-            let mut options = std::fs::OpenOptions::new();
-            options.create_new(true).write(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options.open(&temp)?;
-            use std::io::Write;
-            file.write_all(text.as_bytes())?;
-            file.sync_all()?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))?;
-            }
-            Ok(())
-        };
-        if let Err(error) = write() {
-            let _ = std::fs::remove_file(&temp);
-            return Err(error);
-        }
-        if let Err(error) = std::fs::rename(&temp, path) {
-            let _ = std::fs::remove_file(&temp);
-            return Err(error.into());
-        }
-        Ok(())
-    }
-
-    /// Apply `SHAUL_*` and provider environment variables on top of the
-    /// current values.
-    pub fn apply_env(&mut self) -> Result<()> {
-        if let Some(value) = env("SHAUL_DIR") {
-            self.download.dir = PathBuf::from(value);
-        }
-        if let Some(value) = env_parse::<usize>("SHAUL_CONNECTIONS")? {
-            self.download.connections = value;
-        }
-        if let Some(value) = env_parse::<usize>("SHAUL_PER_HOST")? {
-            self.download.per_host = value;
-        }
-        if let Some(value) = env_parse::<usize>("SHAUL_PER_HOST_ACTIVE")? {
-            self.download.per_host_active = value.max(1);
-        }
-        if let Some(value) = env_parse::<usize>("SHAUL_GLOBAL")? {
-            self.download.global = value;
-        }
-        if let Some(value) = env("SHAUL_RATE_LIMIT") {
-            self.download.rate_limit = Some(parse_bytes(&value)?).filter(|value| *value > 0);
-        }
-        if let Some(value) = env("SHAUL_PER_HOST_RATE_LIMIT") {
-            self.download.per_host_rate_limit =
-                Some(parse_bytes(&value)?).filter(|value| *value > 0);
-        }
-        if let Some(value) = env_parse::<usize>("SHAUL_FILE_JOBS")? {
-            self.download.file_jobs = value.max(1);
-        }
-        if let Some(value) = env_parse::<bool>("SHAUL_CONTENT_CACHE")? {
-            self.download.content_cache = value;
-        }
-        if let Some(value) = env("SHAUL_CONTENT_CACHE_DIR") {
-            self.download.content_cache_dir = Some(PathBuf::from(value));
-        }
-        if let Some(value) = env_parse::<bool>("SHAUL_DISK_SPACE_CHECK")? {
-            self.download.disk_space_check = value;
-        }
-        if let Some(value) = env("SHAUL_SEGMENT_SIZE") {
-            self.download.segment_size = parse_bytes(&value)?;
-        }
-        if let Some(value) = env_parse::<bool>("SHAUL_RESUME")? {
-            self.download.resume = value;
-        }
-        if let Some(value) = env("SHAUL_VERIFY") {
-            self.download.verify = parse_verify_mode(&value)?;
-        }
-        if let Some(value) = env_parse::<bool>("SHAUL_EXTRACT")? {
-            self.download.extract = value;
-        }
-        if let Some(value) = env("SHAUL_EXTRACT_DIR") {
-            self.download.extract_dir = Some(PathBuf::from(value));
-        }
-        if let Some(value) = env_parse::<bool>("SHAUL_DELETE_ARCHIVE")? {
-            self.download.delete_archive = value;
-        }
-        if let Some(value) = env("SHAUL_STATE_DIR") {
-            self.state_dir = Some(PathBuf::from(value));
-        }
-        if let Some(value) = env_parse::<u64>("SHAUL_TIMEOUT_SECS")? {
-            self.network.timeout_secs = value;
-        }
-        if let Some(value) = env_parse::<u64>("SHAUL_CONNECT_TIMEOUT_SECS")? {
-            self.network.connect_timeout_secs = value;
-        }
-        if let Some(value) = env_parse::<u32>("SHAUL_RETRIES")? {
-            self.network.retries = value;
-        }
-        if let Some(value) = env("SHAUL_USER_AGENT") {
-            self.network.user_agent = value;
-        }
-        if let Some(value) = env_parse::<bool>("SHAUL_ALLOW_CROSS_ORIGIN_AUTH")? {
-            self.network.allow_cross_origin_auth = value;
-        }
-        if let Some(value) = env("SHAUL_PROXY").or_else(|| {
-            env("HTTPS_PROXY")
-                .or_else(|| env("https_proxy"))
-                .or_else(|| env("HTTP_PROXY"))
-                .or_else(|| env("http_proxy"))
-                .or_else(|| env("ALL_PROXY"))
-                .or_else(|| env("all_proxy"))
-        }) {
-            self.network.proxy = Some(value);
-        }
-        if let Some(value) = env("SHAUL_NO_PROXY")
-            .or_else(|| env("NO_PROXY"))
-            .or_else(|| env("no_proxy"))
-        {
-            self.network.no_proxy = Some(value);
-        }
-        if let Some(value) = env("SHAUL_CA_CERTIFICATE") {
-            self.network.ca_certificate = non_empty_path(PathBuf::from(value));
-        }
-
-        if let Some(value) = env("HF_HOME") {
-            self.hub.hf_cache = Some(PathBuf::from(value).join("hub"));
-        }
-        if let Some(value) = env("HF_HUB_CACHE") {
-            self.hub.hf_cache = Some(PathBuf::from(value));
-        }
-        if let Some(value) = env("SHAUL_HF_CACHE") {
-            self.hub.hf_cache = Some(PathBuf::from(value));
-        }
-        if let Some(value) = env("HF_ENDPOINT") {
-            self.hub.hf_endpoint = Some(value);
-        }
-        if let Some(value) = env("SHAUL_HF_ENDPOINT") {
-            self.hub.hf_endpoint = Some(value);
-        }
-        if let Some(value) = env("MODELSCOPE_CACHE") {
-            self.hub.modelscope_cache = Some(PathBuf::from(value));
-        }
-        if let Some(value) = env("SHAUL_MODELSCOPE_CACHE") {
-            self.hub.modelscope_cache = Some(PathBuf::from(value));
-        }
-        if let Some(value) = env("MODELSCOPE_ENDPOINT").or_else(|| env("MODELSCOPE_DOMAIN")) {
-            self.hub.modelscope_endpoint = Some(value);
-        }
-        if let Some(value) = env("SHAUL_MODELSCOPE_ENDPOINT") {
-            self.hub.modelscope_endpoint = Some(value);
-        }
-        if let Some(value) = env_parse::<bool>("SHAUL_HUB_USE_CACHE")? {
-            self.hub.use_cache = value;
-        }
-
-        if let Some(value) = env_parse::<bool>("SHAUL_BT_DHT")? {
-            self.bt.dht = value;
-        }
-        if let Some(value) = env_parse::<bool>("SHAUL_BT_TRACKERS")? {
-            self.bt.trackers = value;
-        }
-        if let Some(value) = env_parse::<bool>("SHAUL_BT_LISTEN")? {
-            self.bt.listen = value;
-        }
-        if let Some(value) = env_parse::<bool>("SHAUL_BT_PERSISTENCE")? {
-            self.bt.persistence = value;
-        }
-        if let Some(value) = env_parse::<usize>("SHAUL_BT_PEER_LIMIT")? {
-            self.bt.peer_limit = Some(value);
-        }
-        if let Some(value) = env("SHAUL_BT_INITIAL_PEERS") {
-            self.bt.initial_peers = value
+            .or_else(|| ambient_env(&["NO_PROXY", "no_proxy"]));
+        raw.map(|value| {
+            value
                 .split(',')
                 .map(str::trim)
-                .filter(|value| !value.is_empty())
+                .filter(|entry| !entry.is_empty())
                 .map(str::to_string)
-                .collect();
-        }
-        Ok(())
+                .collect()
+        })
+        .unwrap_or_default()
     }
 
     /// Parse the configured default headers into validated [`Header`] values.
@@ -639,9 +389,16 @@ impl Config {
             disk_space_check: self.download.disk_space_check,
             mirrors: options.mirrors.clone(),
             segment_size: self.download.segment_size.max(64 * 1024),
+            proxy: self.resolved_proxy()?,
+            no_proxy: self.resolved_no_proxy(),
             resume: options.resume.unwrap_or(self.download.resume),
             live_duration_secs: options.live_duration_secs,
             live_segments: options.live_segments,
+            period: options.period.clone(),
+            remux_periods: options.remux_periods.unwrap_or(false),
+            subtitles: options.subtitles.unwrap_or(false),
+            thumbnails: options.thumbnails.unwrap_or(false),
+            mux_audio: options.mux_audio.unwrap_or(false),
             verify: options.verify.unwrap_or(self.download.verify),
             checksum: options.checksum.clone(),
             extract: options.extract.unwrap_or(self.download.extract),
@@ -652,9 +409,11 @@ impl Config {
             delete_archive: options
                 .delete_archive
                 .unwrap_or(self.download.delete_archive),
-            cache: options.cache.unwrap_or(self.hub.use_cache),
+            cache: options.cache,
             include: options.include.clone(),
             exclude: options.exclude.clone(),
+            audio_include: options.audio_include.clone(),
+            audio_exclude: options.audio_exclude.clone(),
             request,
             overwrite: options.overwrite,
             rename_on_conflict: options.rename_on_conflict,
@@ -664,270 +423,259 @@ impl Config {
             user_agent: self.network.user_agent.clone(),
         })
     }
+}
 
-    /// Read a config value by its dotted key, as used by `config get`.
-    pub fn get_value(&self, key: &str) -> Result<String> {
-        let value = match key {
-            "download.dir" => self.download.dir.display().to_string(),
-            "download.connections" => self.download.connections.to_string(),
-            "download.per_host" => self.download.per_host.to_string(),
-            "download.per_host_active" => self.download.per_host_active.to_string(),
-            "download.global" => self.download.global.to_string(),
-            "download.rate_limit" => self
-                .download
-                .rate_limit
-                .map(|value| value.to_string())
-                .unwrap_or_default(),
-            "download.per_host_rate_limit" => self
-                .download
-                .per_host_rate_limit
-                .map(|value| value.to_string())
-                .unwrap_or_default(),
-            "download.file_jobs" => self.download.file_jobs.to_string(),
-            "download.content_cache" => self.download.content_cache.to_string(),
-            "download.content_cache_dir" => self.content_cache_dir()?.display().to_string(),
-            "download.disk_space_check" => self.download.disk_space_check.to_string(),
-            "download.segment_size" => self.download.segment_size.to_string(),
-            "download.resume" => self.download.resume.to_string(),
-            "download.verify" => verify_mode_str(self.download.verify).to_string(),
-            "download.extract" => self.download.extract.to_string(),
-            "download.extract_dir" => self
-                .download
-                .extract_dir
-                .as_ref()
-                .map(|path| path.display().to_string())
-                .unwrap_or_default(),
-            "download.delete_archive" => self.download.delete_archive.to_string(),
-            "network.timeout_secs" => self.network.timeout_secs.to_string(),
-            "network.connect_timeout_secs" => self.network.connect_timeout_secs.to_string(),
-            "network.retries" => self.network.retries.to_string(),
-            "network.user_agent" => self.network.user_agent.clone(),
-            "network.allow_cross_origin_auth" => self.network.allow_cross_origin_auth.to_string(),
-            "network.proxy" => self.network.proxy.clone().unwrap_or_default(),
-            "network.no_proxy" => self.network.no_proxy.clone().unwrap_or_default(),
-            "network.ca_certificate" => self
-                .network
-                .ca_certificate
-                .as_ref()
-                .map(|path| path.display().to_string())
-                .unwrap_or_default(),
-            "hub.use_cache" => self.hub.use_cache.to_string(),
-            "hub.hf_cache" => self.hf_cache_dir()?.display().to_string(),
-            "hub.modelscope_cache" => self.modelscope_cache_dir()?.display().to_string(),
-            "hub.hf_endpoint" => self.hf_endpoint(),
-            "hub.modelscope_endpoint" => self.modelscope_endpoint(),
-            "bt.dht" => self.bt.dht.to_string(),
-            "bt.trackers" => self.bt.trackers.to_string(),
-            "bt.listen" => self.bt.listen.to_string(),
-            "bt.persistence" => self.bt.persistence.to_string(),
-            "bt.peer_limit" => self
-                .bt
-                .peer_limit
-                .map(|value| value.to_string())
-                .unwrap_or_default(),
-            "bt.initial_peers" => self.bt.initial_peers.join(","),
-            "state_dir" => self
-                .state_dir
-                .as_ref()
-                .map(|path| path.display().to_string())
-                .unwrap_or_default(),
-            _ if key.starts_with("headers.") => {
-                let name = &key["headers.".len()..];
-                self.headers.get(name).cloned().unwrap_or_default()
-            }
-            _ => return Err(Error::Config(format!("unknown config key: {key}"))),
-        };
-        Ok(value)
+impl CoreConfigBuilder {
+    /// Replaces the download defaults.
+    pub fn download(mut self, download: DownloadConfig) -> Self {
+        self.config.download = download;
+        self
     }
 
-    /// Set a config value by its dotted key, as used by `config set`.
-    pub fn set_value(&mut self, key: &str, value: &str) -> Result<()> {
-        match key {
-            "download.dir" => self.download.dir = PathBuf::from(value),
-            "download.connections" => self.download.connections = parse_value(value)?,
-            "download.per_host" => self.download.per_host = parse_value(value)?,
-            "download.per_host_active" => {
-                self.download.per_host_active = parse_value::<usize>(value)?.max(1)
-            }
-            "download.global" => self.download.global = parse_value(value)?,
-            "download.rate_limit" => {
-                self.download.rate_limit = if value.trim().is_empty() {
-                    None
-                } else {
-                    Some(parse_bytes(value)?).filter(|value| *value > 0)
-                }
-            }
-            "download.per_host_rate_limit" => {
-                self.download.per_host_rate_limit = if value.trim().is_empty() {
-                    None
-                } else {
-                    Some(parse_bytes(value)?).filter(|value| *value > 0)
-                }
-            }
-            "download.file_jobs" => self.download.file_jobs = parse_value::<usize>(value)?.max(1),
-            "download.content_cache" => self.download.content_cache = parse_value(value)?,
-            "download.content_cache_dir" => {
-                self.download.content_cache_dir = if value.trim().is_empty() {
-                    None
-                } else {
-                    Some(PathBuf::from(value))
-                }
-            }
-            "download.disk_space_check" => self.download.disk_space_check = parse_value(value)?,
-            "download.segment_size" => self.download.segment_size = parse_bytes(value)?,
-            "download.resume" => self.download.resume = parse_value(value)?,
-            "download.verify" => self.download.verify = parse_verify_mode(value)?,
-            "download.extract" => self.download.extract = parse_value(value)?,
-            "download.extract_dir" => {
-                self.download.extract_dir = if value.trim().is_empty() {
-                    None
-                } else {
-                    Some(PathBuf::from(value))
-                }
-            }
-            "download.delete_archive" => self.download.delete_archive = parse_value(value)?,
-            "network.timeout_secs" => self.network.timeout_secs = parse_value(value)?,
-            "network.connect_timeout_secs" => {
-                self.network.connect_timeout_secs = parse_value(value)?
-            }
-            "network.retries" => self.network.retries = parse_value(value)?,
-            "network.user_agent" => self.network.user_agent = value.to_string(),
-            "network.allow_cross_origin_auth" => {
-                self.network.allow_cross_origin_auth = parse_value(value)?
-            }
-            "network.proxy" => self.network.proxy = Some(value.to_string()),
-            "network.ca_certificate" => {
-                self.network.ca_certificate = if value.trim().is_empty() {
-                    None
-                } else {
-                    Some(PathBuf::from(value))
-                }
-            }
-            "network.no_proxy" => {
-                self.network.no_proxy = if value.trim().is_empty() {
-                    None
-                } else {
-                    Some(value.to_string())
-                }
-            }
-            "hub.use_cache" => self.hub.use_cache = parse_value(value)?,
-            "hub.hf_cache" => {
-                self.hub.hf_cache = if value.trim().is_empty() {
-                    None
-                } else {
-                    Some(PathBuf::from(value))
-                }
-            }
-            "hub.modelscope_cache" => {
-                self.hub.modelscope_cache = if value.trim().is_empty() {
-                    None
-                } else {
-                    Some(PathBuf::from(value))
-                }
-            }
-            "hub.hf_endpoint" => {
-                self.hub.hf_endpoint = if value.trim().is_empty() {
-                    None
-                } else {
-                    Some(value.to_string())
-                }
-            }
-            "hub.modelscope_endpoint" => {
-                self.hub.modelscope_endpoint = if value.trim().is_empty() {
-                    None
-                } else {
-                    Some(value.to_string())
-                }
-            }
-            "bt.dht" => self.bt.dht = parse_value(value)?,
-            "bt.trackers" => self.bt.trackers = parse_value(value)?,
-            "bt.listen" => self.bt.listen = parse_value(value)?,
-            "bt.persistence" => self.bt.persistence = parse_value(value)?,
-            "bt.peer_limit" => {
-                self.bt.peer_limit = if value.trim().is_empty() {
-                    None
-                } else {
-                    Some(parse_value(value)?)
-                }
-            }
-            "bt.initial_peers" => {
-                self.bt.initial_peers = value
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .map(str::to_string)
-                    .collect();
-            }
-            "state_dir" => {
-                self.state_dir = if value.trim().is_empty() {
-                    None
-                } else {
-                    Some(PathBuf::from(value))
-                }
-            }
-            _ if key.starts_with("headers.") => {
-                let name = key["headers.".len()..].to_string();
-                Header::new(&name, value)?;
-                if value.trim().is_empty() {
-                    self.headers.remove(&name);
-                } else {
-                    self.headers.insert(name, value.to_string());
-                }
-            }
-            _ => return Err(Error::Config(format!("unknown config key: {key}"))),
-        }
-        Ok(())
+    /// Replaces the networking defaults.
+    pub fn network(mut self, network: NetworkConfig) -> Self {
+        self.config.network = network;
+        self
+    }
+
+    /// Sets the sidecar state directory.
+    pub fn state_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.config.state_dir = Some(dir.into());
+        self
+    }
+
+    /// Replaces the default request headers.
+    pub fn headers(mut self, headers: BTreeMap<String, String>) -> Self {
+        self.config.headers = headers;
+        self
+    }
+
+    /// Adds or replaces one default request header.
+    pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.config.headers.insert(name.into(), value.into());
+        self
+    }
+
+    /// Returns the configured value.
+    pub fn build(self) -> CoreConfig {
+        self.config
     }
 }
 
-fn shaul_home() -> Result<PathBuf> {
+/// Builds a [`DownloadConfig`] from its defaults.
+#[derive(Clone, Debug)]
+#[must_use = "builders do nothing unless build() is called"]
+pub struct DownloadConfigBuilder {
+    config: DownloadConfig,
+}
+
+impl DownloadConfig {
+    /// Starts a builder with the download defaults.
+    pub fn builder() -> DownloadConfigBuilder {
+        DownloadConfigBuilder {
+            config: DownloadConfig::default(),
+        }
+    }
+}
+
+impl DownloadConfigBuilder {
+    /// Sets the default destination directory.
+    pub fn dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.config.dir = dir.into();
+        self
+    }
+
+    /// Sets the default connection count.
+    pub fn connections(mut self, connections: usize) -> Self {
+        self.config.connections = connections;
+        self
+    }
+
+    /// Sets the HTTP idle-connection limit per host.
+    pub fn per_host(mut self, per_host: usize) -> Self {
+        self.config.per_host = per_host;
+        self
+    }
+
+    /// Sets the active HTTP request budget per host.
+    pub fn per_host_active(mut self, per_host_active: usize) -> Self {
+        self.config.per_host_active = per_host_active;
+        self
+    }
+
+    /// Sets the global active HTTP request budget.
+    pub fn global(mut self, global: usize) -> Self {
+        self.config.global = global;
+        self
+    }
+
+    /// Sets the global bandwidth limit in bytes per second.
+    pub fn rate_limit(mut self, rate_limit: u64) -> Self {
+        self.config.rate_limit = Some(rate_limit);
+        self
+    }
+
+    /// Sets the per-host bandwidth limit in bytes per second.
+    pub fn per_host_rate_limit(mut self, per_host_rate_limit: u64) -> Self {
+        self.config.per_host_rate_limit = Some(per_host_rate_limit);
+        self
+    }
+
+    /// Sets the number of concurrent files within one task.
+    pub fn file_jobs(mut self, file_jobs: usize) -> Self {
+        self.config.file_jobs = file_jobs;
+        self
+    }
+
+    /// Enables or disables the content-addressed cache.
+    pub fn content_cache(mut self, content_cache: bool) -> Self {
+        self.config.content_cache = content_cache;
+        self
+    }
+
+    /// Sets the content-addressed cache root.
+    pub fn content_cache_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.config.content_cache_dir = Some(dir.into());
+        self
+    }
+
+    /// Enables or disables the destination free-space preflight.
+    pub fn disk_space_check(mut self, disk_space_check: bool) -> Self {
+        self.config.disk_space_check = disk_space_check;
+        self
+    }
+
+    /// Sets the ranged HTTP segment size in bytes.
+    pub fn segment_size(mut self, segment_size: u64) -> Self {
+        self.config.segment_size = segment_size;
+        self
+    }
+
+    /// Enables or disables resume by default.
+    pub fn resume(mut self, resume: bool) -> Self {
+        self.config.resume = resume;
+        self
+    }
+
+    /// Sets the default checksum verification policy.
+    pub fn verify(mut self, verify: VerifyMode) -> Self {
+        self.config.verify = verify;
+        self
+    }
+
+    /// Enables or disables archive extraction by default.
+    pub fn extract(mut self, extract: bool) -> Self {
+        self.config.extract = extract;
+        self
+    }
+
+    /// Sets the default extraction directory.
+    pub fn extract_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.config.extract_dir = Some(dir.into());
+        self
+    }
+
+    /// Enables or disables deleting archives after extraction.
+    pub fn delete_archive(mut self, delete_archive: bool) -> Self {
+        self.config.delete_archive = delete_archive;
+        self
+    }
+
+    /// Returns the configured value.
+    pub fn build(self) -> DownloadConfig {
+        self.config
+    }
+}
+
+/// Builds a [`NetworkConfig`] from its defaults.
+#[derive(Clone, Debug)]
+#[must_use = "builders do nothing unless build() is called"]
+pub struct NetworkConfigBuilder {
+    config: NetworkConfig,
+}
+
+impl NetworkConfig {
+    /// Starts a builder with the networking defaults.
+    pub fn builder() -> NetworkConfigBuilder {
+        NetworkConfigBuilder {
+            config: NetworkConfig::default(),
+        }
+    }
+}
+
+impl NetworkConfigBuilder {
+    /// Sets the response/read timeout in seconds.
+    pub fn timeout_secs(mut self, timeout_secs: u64) -> Self {
+        self.config.timeout_secs = timeout_secs;
+        self
+    }
+
+    /// Sets the connection timeout in seconds.
+    pub fn connect_timeout_secs(mut self, connect_timeout_secs: u64) -> Self {
+        self.config.connect_timeout_secs = connect_timeout_secs;
+        self
+    }
+
+    /// Sets the HTTP retry count.
+    pub fn retries(mut self, retries: u32) -> Self {
+        self.config.retries = retries;
+        self
+    }
+
+    /// Sets the default `User-Agent`.
+    pub fn user_agent(mut self, user_agent: impl Into<String>) -> Self {
+        self.config.user_agent = user_agent.into();
+        self
+    }
+
+    /// Allows or rejects authentication headers on cross-origin redirects.
+    pub fn allow_cross_origin_auth(mut self, allow: bool) -> Self {
+        self.config.allow_cross_origin_auth = allow;
+        self
+    }
+
+    /// Sets an explicit proxy URL.
+    pub fn proxy(mut self, proxy: impl Into<String>) -> Self {
+        self.config.proxy = Some(proxy.into());
+        self
+    }
+
+    /// Sets the proxy bypass list.
+    pub fn no_proxy(mut self, no_proxy: impl Into<String>) -> Self {
+        self.config.no_proxy = Some(no_proxy.into());
+        self
+    }
+
+    /// Sets the additional CA certificate bundle path.
+    pub fn ca_certificate(mut self, path: impl Into<PathBuf>) -> Self {
+        self.config.ca_certificate = Some(path.into());
+        self
+    }
+
+    /// Returns the configured value.
+    pub fn build(self) -> NetworkConfig {
+        self.config
+    }
+}
+
+/// Returns `~/.shaul`, the shared base directory for state and caches.
+pub fn shaul_home() -> Result<PathBuf> {
     let base = BaseDirs::new()
         .ok_or_else(|| Error::Config("cannot determine home directory".to_string()))?;
     Ok(base.home_dir().join(".shaul"))
 }
 
-fn env(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-}
-
-fn env_parse<T: FromStr>(name: &str) -> Result<Option<T>> {
-    match env(name) {
-        Some(value) => value
-            .parse::<T>()
-            .map(Some)
-            .map_err(|_| Error::Config(format!("invalid value for {name}: {value}"))),
-        None => Ok(None),
-    }
-}
-
-fn parse_value<T: FromStr>(value: &str) -> Result<T> {
-    value
-        .parse::<T>()
-        .map_err(|_| Error::Config(format!("invalid value: {value}")))
-}
-
-fn non_empty_path(value: PathBuf) -> Option<PathBuf> {
-    (!value.as_os_str().is_empty()).then_some(value)
-}
-
-fn non_empty_string(value: String) -> Option<String> {
-    (!value.trim().is_empty()).then_some(value)
-}
-
-/// Parse a verify mode name or one of its boolean-like aliases.
+/// Parse a verification mode from its CLI/config spelling.
 pub fn parse_verify_mode(value: &str) -> Result<VerifyMode> {
     match value.trim().to_ascii_lowercase().as_str() {
         "auto" => Ok(VerifyMode::Auto),
-        "require" | "on" | "true" | "yes" | "1" => Ok(VerifyMode::Require),
-        "disabled" | "off" | "false" | "no" | "0" | "none" => Ok(VerifyMode::Disabled),
+        "require" | "required" => Ok(VerifyMode::Require),
+        "disabled" | "disable" | "off" | "none" => Ok(VerifyMode::Disabled),
         _ => Err(Error::Config(format!("invalid verify mode: {value}"))),
     }
 }
 
-/// Canonical string form of a verify mode.
+/// Canonical string for a verification mode.
 pub fn verify_mode_str(mode: VerifyMode) -> &'static str {
     match mode {
         VerifyMode::Auto => "auto",
@@ -936,283 +684,43 @@ pub fn verify_mode_str(mode: VerifyMode) -> &'static str {
     }
 }
 
-/// Parse byte sizes such as `8MiB`, `256K`, `1G` or a plain byte count.
+/// Parse a byte size such as `8MiB`, `1.5G` or a plain number of bytes.
 pub fn parse_bytes(value: &str) -> Result<u64> {
     let value = value.trim();
-    let lower = value.to_ascii_lowercase();
-    let (number, multiplier) = if let Some(number) = lower.strip_suffix("kib") {
-        (number, 1024)
-    } else if let Some(number) = lower.strip_suffix("mib") {
-        (number, 1024 * 1024)
-    } else if let Some(number) = lower.strip_suffix("gib") {
-        (number, 1024 * 1024 * 1024)
-    } else if let Some(number) = lower.strip_suffix("kb") {
-        (number, 1000)
-    } else if let Some(number) = lower.strip_suffix("mb") {
-        (number, 1000 * 1000)
-    } else if let Some(number) = lower.strip_suffix("gb") {
-        (number, 1000 * 1000 * 1000)
-    } else if let Some(number) = lower.strip_suffix('k') {
-        (number, 1024)
-    } else if let Some(number) = lower.strip_suffix('m') {
-        (number, 1024 * 1024)
-    } else if let Some(number) = lower.strip_suffix('g') {
-        (number, 1024 * 1024 * 1024)
-    } else {
-        (lower.as_str(), 1)
-    };
-    let number = number.trim();
-    let parsed = number
-        .parse::<f64>()
+    if value.is_empty() {
+        return Err(Error::Config("empty byte size".to_string()));
+    }
+    let split = value
+        .find(|character: char| !character.is_ascii_digit() && character != '.')
+        .unwrap_or(value.len());
+    let (number, suffix) = value.split_at(split);
+    let number: f64 = number
+        .parse()
         .map_err(|_| Error::Config(format!("invalid byte size: {value}")))?;
-    if !parsed.is_finite() || parsed < 0.0 {
+    if !number.is_finite() || number < 0.0 {
         return Err(Error::Config(format!("invalid byte size: {value}")));
     }
-    Ok((parsed * multiplier as f64) as u64)
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PartialConfig {
-    #[serde(default)]
-    download: Option<PartialDownload>,
-    #[serde(default)]
-    network: Option<PartialNetwork>,
-    #[serde(default)]
-    hub: Option<PartialHub>,
-    #[serde(default)]
-    bt: Option<PartialBt>,
-    #[serde(default)]
-    state_dir: Option<PathBuf>,
-    #[serde(default)]
-    headers: Option<BTreeMap<String, String>>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PartialDownload {
-    #[serde(default)]
-    dir: Option<PathBuf>,
-    #[serde(default)]
-    connections: Option<usize>,
-    #[serde(default)]
-    per_host: Option<usize>,
-    #[serde(default)]
-    per_host_active: Option<usize>,
-    #[serde(default)]
-    global: Option<usize>,
-    #[serde(default)]
-    rate_limit: Option<u64>,
-    #[serde(default)]
-    per_host_rate_limit: Option<u64>,
-    #[serde(default)]
-    file_jobs: Option<usize>,
-    #[serde(default)]
-    content_cache: Option<bool>,
-    #[serde(default)]
-    content_cache_dir: Option<PathBuf>,
-    #[serde(default)]
-    disk_space_check: Option<bool>,
-    #[serde(default)]
-    segment_size: Option<u64>,
-    #[serde(default)]
-    resume: Option<bool>,
-    #[serde(default)]
-    verify: Option<VerifyMode>,
-    #[serde(default)]
-    extract: Option<bool>,
-    #[serde(default)]
-    extract_dir: Option<PathBuf>,
-    #[serde(default)]
-    delete_archive: Option<bool>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PartialNetwork {
-    #[serde(default)]
-    timeout_secs: Option<u64>,
-    #[serde(default)]
-    connect_timeout_secs: Option<u64>,
-    #[serde(default)]
-    retries: Option<u32>,
-    #[serde(default)]
-    user_agent: Option<String>,
-    #[serde(default)]
-    allow_cross_origin_auth: Option<bool>,
-    #[serde(default)]
-    proxy: Option<String>,
-    #[serde(default)]
-    no_proxy: Option<String>,
-    #[serde(default)]
-    ca_certificate: Option<PathBuf>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PartialHub {
-    #[serde(default)]
-    use_cache: Option<bool>,
-    #[serde(default)]
-    hf_cache: Option<PathBuf>,
-    #[serde(default)]
-    modelscope_cache: Option<PathBuf>,
-    #[serde(default)]
-    hf_endpoint: Option<String>,
-    #[serde(default)]
-    modelscope_endpoint: Option<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PartialBt {
-    #[serde(default)]
-    dht: Option<bool>,
-    #[serde(default)]
-    trackers: Option<bool>,
-    #[serde(default)]
-    listen: Option<bool>,
-    #[serde(default)]
-    persistence: Option<bool>,
-    #[serde(default)]
-    peer_limit: Option<usize>,
-    #[serde(default)]
-    initial_peers: Option<Vec<String>>,
-}
-
-impl PartialConfig {
-    fn apply(self, config: &mut Config) -> Result<()> {
-        if let Some(download) = self.download {
-            if let Some(value) = download.dir {
-                config.download.dir = value;
-            }
-            if let Some(value) = download.connections {
-                config.download.connections = value;
-            }
-            if let Some(value) = download.per_host {
-                config.download.per_host = value;
-            }
-            if let Some(value) = download.per_host_active {
-                config.download.per_host_active = value.max(1);
-            }
-            if let Some(value) = download.global {
-                config.download.global = value;
-            }
-            if let Some(value) = download.rate_limit {
-                config.download.rate_limit = (value > 0).then_some(value);
-            }
-            if let Some(value) = download.per_host_rate_limit {
-                config.download.per_host_rate_limit = (value > 0).then_some(value);
-            }
-            if let Some(value) = download.file_jobs {
-                config.download.file_jobs = value.max(1);
-            }
-            if let Some(value) = download.content_cache {
-                config.download.content_cache = value;
-            }
-            if let Some(value) = download.content_cache_dir {
-                config.download.content_cache_dir = non_empty_path(value);
-            }
-            if let Some(value) = download.disk_space_check {
-                config.download.disk_space_check = value;
-            }
-            if let Some(value) = download.segment_size {
-                config.download.segment_size = value;
-            }
-            if let Some(value) = download.resume {
-                config.download.resume = value;
-            }
-            if let Some(value) = download.verify {
-                config.download.verify = value;
-            }
-            if let Some(value) = download.extract {
-                config.download.extract = value;
-            }
-            if let Some(value) = download.extract_dir {
-                config.download.extract_dir = non_empty_path(value);
-            }
-            if let Some(value) = download.delete_archive {
-                config.download.delete_archive = value;
-            }
+    let multiplier = match suffix.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 1.0,
+        "k" | "kb" => 1024.0,
+        "ki" | "kib" => 1024.0,
+        "m" | "mb" => 1024.0 * 1024.0,
+        "mi" | "mib" => 1024.0 * 1024.0,
+        "g" | "gb" => 1024.0 * 1024.0 * 1024.0,
+        "gi" | "gib" => 1024.0 * 1024.0 * 1024.0,
+        "t" | "tb" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        "ti" | "tib" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        other => {
+            return Err(Error::Config(format!(
+                "invalid byte size suffix in {value}: {other}"
+            )));
         }
-        if let Some(network) = self.network {
-            if let Some(value) = network.timeout_secs {
-                config.network.timeout_secs = value;
-            }
-            if let Some(value) = network.connect_timeout_secs {
-                config.network.connect_timeout_secs = value;
-            }
-            if let Some(value) = network.retries {
-                config.network.retries = value;
-            }
-            if let Some(value) = network.user_agent {
-                config.network.user_agent = value;
-            }
-            if let Some(value) = network.allow_cross_origin_auth {
-                config.network.allow_cross_origin_auth = value;
-            }
-            if let Some(value) = network.proxy {
-                config.network.proxy = Some(value);
-            }
-            if let Some(value) = network.no_proxy {
-                config.network.no_proxy = (!value.trim().is_empty()).then_some(value);
-            }
-            if let Some(value) = network.ca_certificate {
-                config.network.ca_certificate = non_empty_path(value);
-            }
-        }
-        if let Some(hub) = self.hub {
-            if let Some(value) = hub.use_cache {
-                config.hub.use_cache = value;
-            }
-            if let Some(value) = hub.hf_cache {
-                config.hub.hf_cache = non_empty_path(value);
-            }
-            if let Some(value) = hub.modelscope_cache {
-                config.hub.modelscope_cache = non_empty_path(value);
-            }
-            if let Some(value) = hub.hf_endpoint {
-                config.hub.hf_endpoint = non_empty_string(value);
-            }
-            if let Some(value) = hub.modelscope_endpoint {
-                config.hub.modelscope_endpoint = non_empty_string(value);
-            }
-        }
-        if let Some(bt) = self.bt {
-            if let Some(value) = bt.dht {
-                config.bt.dht = value;
-            }
-            if let Some(value) = bt.trackers {
-                config.bt.trackers = value;
-            }
-            if let Some(value) = bt.listen {
-                config.bt.listen = value;
-            }
-            if let Some(value) = bt.persistence {
-                config.bt.persistence = value;
-            }
-            if let Some(value) = bt.peer_limit {
-                config.bt.peer_limit = Some(value);
-            }
-            if let Some(value) = bt.initial_peers {
-                config.bt.initial_peers = value
-                    .into_iter()
-                    .map(|value| value.trim().to_string())
-                    .filter(|value| !value.is_empty())
-                    .collect();
-            }
-        }
-        if let Some(value) = self.state_dir {
-            config.state_dir = non_empty_path(value);
-        }
-        if let Some(headers) = self.headers {
-            for (name, value) in headers {
-                Header::new(&name, &value)?;
-                config.headers.insert(name, value);
-            }
-        }
-        Ok(())
+    };
+    let bytes = number * multiplier;
+    if bytes > u64::MAX as f64 {
+        return Err(Error::Config(format!("byte size is too large: {value}")));
     }
+    Ok(bytes as u64)
 }
 
 #[cfg(test)]
@@ -1220,45 +728,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn file_overrides_environment_layer() {
-        let mut config = Config::default();
-        config.download.connections = 3; // pretend env set this
-        let partial: PartialConfig = toml::from_str("[download]\nconnections = 11\n").unwrap();
-        partial.apply(&mut config).unwrap();
-        assert_eq!(config.download.connections, 11);
+    fn default_concurrency_favors_throughput() {
+        let config = CoreConfig::default();
+        assert_eq!(config.download.connections, 16);
+        assert_eq!(config.download.file_jobs, 4);
     }
 
     #[test]
     fn default_paths_use_home_dot_shaul() {
         let home = BaseDirs::new().unwrap().home_dir().to_path_buf();
         let root = home.join(".shaul");
+        assert_eq!(CoreConfig::default_state_dir().unwrap(), root.join("tasks"));
         assert_eq!(
-            Config::default_config_path().unwrap(),
-            root.join("config.toml")
-        );
-        assert_eq!(Config::default_state_dir().unwrap(), root.join("tasks"));
-        assert_eq!(
-            Config::default().content_cache_dir().unwrap(),
+            CoreConfig::default().content_cache_dir().unwrap(),
             root.join("cache").join("content")
         );
-        assert_eq!(
-            Config::default().modelscope_cache_dir().unwrap(),
-            root.join("cache").join("modelscope")
-        );
+        assert_eq!(shaul_home().unwrap(), root);
     }
 
     #[test]
-    fn sets_and_gets_a_ca_certificate() {
-        let mut config = Config::default();
-        config
-            .set_value("network.ca_certificate", "/tmp/ca.pem")
-            .unwrap();
+    fn proxy_setting_distinguishes_ambient_and_disabled() {
+        let mut config = CoreConfig::default();
+        assert_eq!(config.proxy_setting(), ProxySetting::Ambient);
+        config.network.proxy = Some("http://127.0.0.1:8080".to_string());
         assert_eq!(
-            config.get_value("network.ca_certificate").unwrap(),
-            Path::new("/tmp/ca.pem").display().to_string()
+            config.proxy_setting(),
+            ProxySetting::Url("http://127.0.0.1:8080".to_string())
         );
-        config.set_value("network.ca_certificate", "").unwrap();
-        assert_eq!(config.get_value("network.ca_certificate").unwrap(), "");
+        config.network.proxy = Some(String::new());
+        assert_eq!(config.proxy_setting(), ProxySetting::Disabled);
+        config.network.proxy = Some("   ".to_string());
+        assert_eq!(config.proxy_setting(), ProxySetting::Disabled);
     }
 
     #[test]
@@ -1268,180 +768,27 @@ mod tests {
     }
 
     #[test]
-    fn gets_and_sets_values() {
-        let mut config = Config::default();
-        config.set_value("download.connections", "12").unwrap();
-        assert_eq!(config.get_value("download.connections").unwrap(), "12");
-        config.set_value("download.rate_limit", "2MiB").unwrap();
-        assert_eq!(
-            config.get_value("download.rate_limit").unwrap(),
-            (2 * 1024 * 1024).to_string()
-        );
-        config
-            .set_value("download.per_host_rate_limit", "1MiB")
-            .unwrap();
-        assert_eq!(
-            config.get_value("download.per_host_rate_limit").unwrap(),
-            (1024 * 1024).to_string()
-        );
-        config.set_value("download.file_jobs", "3").unwrap();
-        assert_eq!(config.get_value("download.file_jobs").unwrap(), "3");
-        config.set_value("download.content_cache", "true").unwrap();
-        assert_eq!(config.get_value("download.content_cache").unwrap(), "true");
-        config
-            .set_value("download.content_cache_dir", "/tmp/shaul-content")
-            .unwrap();
-        assert_eq!(
-            config.get_value("download.content_cache_dir").unwrap(),
-            Path::new("/tmp/shaul-content").display().to_string()
-        );
-        config.set_value("download.per_host_active", "7").unwrap();
-        assert_eq!(config.get_value("download.per_host_active").unwrap(), "7");
-        config
-            .set_value("network.proxy", "http://127.0.0.1:8080")
-            .unwrap();
-        assert_eq!(
-            config.get_value("network.proxy").unwrap(),
-            "http://127.0.0.1:8080"
-        );
-        config
-            .set_value("network.no_proxy", "localhost,127.0.0.1")
-            .unwrap();
-        assert_eq!(
-            config.get_value("network.no_proxy").unwrap(),
-            "localhost,127.0.0.1"
-        );
-        config.set_value("headers.X-Test", "yes").unwrap();
-        assert_eq!(config.get_value("headers.X-Test").unwrap(), "yes");
-    }
-
-    #[test]
-    fn rejects_unknown_config_keys() {
-        for text in [
-            "[download]\nconnection = 8\n",
-            "[dowload]\nconnections = 8\n",
-            "headers = { Authorization = \"x\" }\nextra = 1\n",
-            "[bt]\npeer_limits = 5\n",
-        ] {
-            assert!(
-                toml::from_str::<PartialConfig>(text).is_err(),
-                "unknown key was accepted: {text}"
-            );
-        }
-    }
-
-    #[test]
-    fn empty_optional_values_are_unset() {
-        let partial: PartialConfig = toml::from_str(
-            r#"
-state_dir = ""
-[download]
-extract_dir = ""
-content_cache_dir = ""
-[hub]
-hf_cache = ""
-modelscope_cache = ""
-hf_endpoint = ""
-modelscope_endpoint = ""
-[bt]
-initial_peers = ["", " 1.2.3.4:6881 "]
-"#,
-        )
-        .unwrap();
-        let mut config = Config::default();
-        partial.apply(&mut config).unwrap();
-        assert!(config.state_dir.is_none());
-        assert!(config.download.extract_dir.is_none());
-        assert!(config.download.content_cache_dir.is_none());
-        assert!(config.hub.hf_cache.is_none());
-        assert!(config.hub.modelscope_cache.is_none());
-        assert!(config.hub.hf_endpoint.is_none());
-        assert!(config.hub.modelscope_endpoint.is_none());
-        assert_eq!(config.bt.initial_peers, vec!["1.2.3.4:6881".to_string()]);
-    }
-
-    #[test]
     fn task_auth_overrides_config_authorization_header() {
-        let mut config = Config::default();
+        let mut config = CoreConfig::default();
         config
             .headers
             .insert("Authorization".to_string(), "Bearer config".to_string());
-        let options = TaskOptions {
-            request: RequestOptions {
-                auth: Some(crate::header::Auth::bearer("cli")),
-                ..RequestOptions::default()
-            },
-            ..TaskOptions::default()
-        };
-        let resolved = config.resolve(Path::new("."), &options).unwrap();
+        let mut options = TaskOptions::default();
+        options.request.auth = Some(crate::header::Auth::bearer("task"));
+        let resolved = config
+            .resolve(Path::new("/tmp"), &options)
+            .expect("resolve should succeed");
         assert_eq!(
             resolved.request.auth,
-            Some(crate::header::Auth::bearer("cli"))
-        );
-        assert!(
-            resolved
-                .request
-                .headers
-                .iter()
-                .all(|header| !header.name.eq_ignore_ascii_case("authorization"))
+            Some(crate::header::Auth::bearer("task"))
         );
     }
 
     #[test]
-    fn proxy_setting_distinguishes_ambient_and_disabled() {
-        let mut config = Config::default();
-        assert_eq!(config.proxy_setting(), ProxySetting::Ambient);
-
-        config.network.proxy = Some("http://127.0.0.1:8080".to_string());
-        assert_eq!(
-            config.proxy_setting(),
-            ProxySetting::Url("http://127.0.0.1:8080".to_string())
-        );
-
-        let partial: PartialConfig = toml::from_str("[network]\nproxy = \"\"\n").unwrap();
-        config.network.proxy = Some("http://env:8080".to_string());
-        partial.apply(&mut config).unwrap();
-        assert_eq!(config.network.proxy, Some(String::new()));
-        assert_eq!(config.proxy_setting(), ProxySetting::Disabled);
-
-        config.set_value("network.proxy", "").unwrap();
-        assert_eq!(config.proxy_setting(), ProxySetting::Disabled);
-    }
-
-    #[test]
-    fn save_replaces_the_file_and_leaves_no_temp_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.toml");
-        let mut config = Config::default();
-        config.download.connections = 3;
-        config.save(&path).unwrap();
-        config.download.connections = 7;
-        config.save(&path).unwrap();
-
-        let loaded = Config::load_file_only(&path).unwrap();
-        assert_eq!(loaded.download.connections, 7);
-        let leftovers: Vec<String> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
-            .filter(|name| name.contains(".tmp-"))
-            .collect();
-        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600);
-        }
-    }
-
-    #[test]
-    fn resolves_proxy_and_rate_limits() {
-        let mut config = Config::default();
+    fn resolves_rate_limits_and_file_jobs() {
+        let mut config = CoreConfig::default();
         config.download.rate_limit = Some(1024);
         config.download.per_host_rate_limit = Some(512);
-        config.network.proxy = Some("http://127.0.0.1:8080".to_string());
-        config.network.no_proxy = Some("localhost".to_string());
         config.download.file_jobs = 4;
         config.download.content_cache = true;
         let options = TaskOptions {
@@ -1458,15 +805,163 @@ initial_peers = ["", " 1.2.3.4:6881 "]
         assert_eq!(resolved.per_host_active, 16);
         assert!(!resolved.content_cache);
         assert!(resolved.content_cache_dir.ends_with("content"));
+    }
 
-        let partial: PartialConfig = toml::from_str(
-            "[download]\nrate_limit = 0\n[network]\nproxy = \"\"\nno_proxy = \"\"\n",
-        )
-        .unwrap();
-        partial.apply(&mut config).unwrap();
-        assert_eq!(config.download.rate_limit, None);
-        assert_eq!(config.network.proxy, Some(String::new()));
-        assert_eq!(config.proxy_setting(), ProxySetting::Disabled);
-        assert_eq!(config.network.no_proxy, None);
+    #[test]
+    fn cache_override_is_preserved_without_a_backend_default() {
+        let config = CoreConfig::default();
+        let resolved = config
+            .resolve(Path::new("/tmp"), &TaskOptions::default())
+            .unwrap();
+        assert_eq!(resolved.cache, None);
+
+        let options = TaskOptions {
+            cache: Some(true),
+            ..TaskOptions::default()
+        };
+        let resolved = config.resolve(Path::new("/tmp"), &options).unwrap();
+        assert_eq!(resolved.cache, Some(true));
+    }
+
+    #[test]
+    fn effective_rate_uses_the_lower_of_global_and_task_limits() {
+        let mut options = CoreConfig::default()
+            .resolve(Path::new("."), &TaskOptions::default())
+            .unwrap();
+        assert_eq!(options.rate_limit_bps(), None);
+        options.rate_limit = Some(1_000);
+        assert_eq!(options.rate_limit_bps(), Some(1_000));
+        options.task_rate_limit = Some(500);
+        assert_eq!(options.rate_limit_bps(), Some(500));
+        options.rate_limit = Some(2_000);
+        assert_eq!(options.rate_limit_bps(), Some(500));
+    }
+
+    #[test]
+    fn resolves_audio_rendition_filters() {
+        let config = CoreConfig::default();
+        let options = TaskOptions {
+            audio_include: vec!["*en*".to_string()],
+            audio_exclude: vec!["*commentary*".to_string()],
+            ..TaskOptions::default()
+        };
+        let resolved = config.resolve(Path::new("."), &options).unwrap();
+        assert_eq!(resolved.audio_include, vec!["*en*".to_string()]);
+        assert_eq!(resolved.audio_exclude, vec!["*commentary*".to_string()]);
+    }
+
+    #[test]
+    fn resolves_a_dash_period_selector() {
+        let config = CoreConfig::default();
+        let options = TaskOptions {
+            period: Some("p2".to_string()),
+            ..TaskOptions::default()
+        };
+        let resolved = config.resolve(Path::new("."), &options).unwrap();
+        assert_eq!(resolved.period.as_deref(), Some("p2"));
+    }
+
+    #[test]
+    fn resolves_subtitle_sidecars_opt_in() {
+        let config = CoreConfig::default();
+        let resolved = config
+            .resolve(Path::new("."), &TaskOptions::default())
+            .unwrap();
+        assert!(!resolved.subtitles);
+
+        let options = TaskOptions {
+            subtitles: Some(true),
+            ..TaskOptions::default()
+        };
+        let resolved = config.resolve(Path::new("."), &options).unwrap();
+        assert!(resolved.subtitles);
+    }
+
+    #[test]
+    fn resolves_thumbnail_sidecars_opt_in() {
+        let config = CoreConfig::default();
+        let resolved = config
+            .resolve(Path::new("."), &TaskOptions::default())
+            .unwrap();
+        assert!(!resolved.thumbnails);
+
+        let options = TaskOptions {
+            thumbnails: Some(true),
+            ..TaskOptions::default()
+        };
+        let resolved = config.resolve(Path::new("."), &options).unwrap();
+        assert!(resolved.thumbnails);
+    }
+
+    #[test]
+    fn resolves_period_remux_opt_in() {
+        let config = CoreConfig::default();
+        let resolved = config
+            .resolve(Path::new("."), &TaskOptions::default())
+            .unwrap();
+        assert!(!resolved.remux_periods);
+
+        let options = TaskOptions {
+            remux_periods: Some(true),
+            ..TaskOptions::default()
+        };
+        let resolved = config.resolve(Path::new("."), &options).unwrap();
+        assert!(resolved.remux_periods);
+    }
+
+    #[test]
+    fn resolves_mux_audio_opt_in() {
+        let config = CoreConfig::default();
+        let resolved = config
+            .resolve(Path::new("."), &TaskOptions::default())
+            .unwrap();
+        assert!(!resolved.mux_audio);
+
+        let options = TaskOptions {
+            mux_audio: Some(true),
+            ..TaskOptions::default()
+        };
+        let resolved = config.resolve(Path::new("."), &options).unwrap();
+        assert!(resolved.mux_audio);
+    }
+
+    #[test]
+    fn builders_start_from_defaults_and_set_fields() {
+        assert_eq!(DownloadConfig::builder().build(), DownloadConfig::default());
+        assert_eq!(NetworkConfig::builder().build(), NetworkConfig::default());
+        assert_eq!(CoreConfig::builder().build(), CoreConfig::default());
+
+        let config = CoreConfig::builder()
+            .download(
+                DownloadConfig::builder()
+                    .dir("/tmp/downloads")
+                    .connections(4)
+                    .rate_limit(1024)
+                    .content_cache(true)
+                    .build(),
+            )
+            .network(
+                NetworkConfig::builder()
+                    .timeout_secs(5)
+                    .proxy("http://127.0.0.1:8080")
+                    .build(),
+            )
+            .state_dir("/tmp/state")
+            .header("X-Test", "yes")
+            .build();
+        assert_eq!(config.download.dir, PathBuf::from("/tmp/downloads"));
+        assert_eq!(config.download.connections, 4);
+        assert_eq!(config.download.rate_limit, Some(1024));
+        assert!(config.download.content_cache);
+        assert_eq!(config.network.timeout_secs, 5);
+        assert_eq!(
+            config.network.proxy.as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
+        assert_eq!(config.state_dir.as_deref(), Some(Path::new("/tmp/state")));
+        assert_eq!(
+            config.headers.get("X-Test").map(String::as_str),
+            Some("yes")
+        );
     }
 }

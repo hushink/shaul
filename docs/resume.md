@@ -5,6 +5,13 @@ is conservative by default: when a backend or server cannot prove that
 partial bytes still belong to the same object, shaul restarts the file instead
 of appending to stale data.
 
+> **3.0 sidecar note:** Hub and BitTorrent resources now use
+> `ResourceKind::Custom` with protocol metadata. Sidecars whose `kind` is the
+> old `hub` or `bit_torrent` value cannot be deserialized; they are moved to
+> `<state_dir>/tasks/legacy/` and no longer produce warnings. Re-add those
+> tasks. HTTP, Custom (HLS/DASH/ED2K/FTP) and other existing tasks keep
+> working.
+
 ## Controls
 
 - `download.resume` / `TaskOptions.resume` enable or disable resume.
@@ -26,6 +33,7 @@ of appending to stale data.
 | HTTP | yes | yes | Strong `ETag`/`Last-Modified`/size validators, `If-Range`, byte-range checkpoints |
 | Hub | yes | yes | File transfers use the HTTP backend; cache hits skip network bytes |
 | BitTorrent | no | yes | librqbit fastresume/piece state; piece hashes are the integrity check |
+| ED2K | no | yes | Backend-private part file; each part is revalidated with MD4/AICH hashes |
 | FTP | no | conditional | `SIZE`/`MDTM` + `REST`; falls back to a fresh transfer if REST is rejected |
 | Custom | backend-defined | backend-defined | Must honor `options.resume` and may ignore `resume` if it returns `resume = false` |
 
@@ -49,6 +57,18 @@ of appending to stale data.
 - Existing destination files are refused unless `--force`/`--overwrite` is
   passed. Without persisted state (for example after clearing the state
   directory), a restart that finds files on disk requires `--force`.
+
+## ED2K
+
+- The backend owns its temp file under `<output>.shaul.ed2k.parts/`; the engine
+  manifest is not used for byte ranges.
+- On resume, every 9,728,000-byte part is rehashed and compared with the link's
+  `p=` hashes when available, or with the peer's MD4 hash set. AICH part hashes
+  are checked when the link carries an AICH root.
+- A complete temporary file whose parts all validate is renamed into place
+  without any network access.
+- Corrupt blocks (184,320 bytes) can be repaired through AICH recovery data
+  instead of re-downloading the whole part.
 
 ## FTP
 

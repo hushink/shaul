@@ -26,6 +26,7 @@ fn shaul() -> Command {
         "SHAUL_FILE_JOBS",
         "SHAUL_CONTENT_CACHE",
         "SHAUL_CONTENT_CACHE_DIR",
+        "SHAUL_DISK_SPACE_CHECK",
         "SHAUL_SEGMENT_SIZE",
         "SHAUL_RESUME",
         "SHAUL_VERIFY",
@@ -39,6 +40,35 @@ fn shaul() -> Command {
         "SHAUL_USER_AGENT",
         "SHAUL_PROXY",
         "SHAUL_NO_PROXY",
+        "SHAUL_ALLOW_CROSS_ORIGIN_AUTH",
+        "SHAUL_CA_CERTIFICATE",
+        "SHAUL_HF_CACHE",
+        "SHAUL_HF_ENDPOINT",
+        "SHAUL_MODELSCOPE_CACHE",
+        "SHAUL_MODELSCOPE_ENDPOINT",
+        "SHAUL_HUB_USE_CACHE",
+        "SHAUL_HUB_XET",
+        "HF_HUB_DISABLE_XET",
+        "SHAUL_BT_DHT",
+        "SHAUL_BT_TRACKERS",
+        "SHAUL_BT_LISTEN",
+        "SHAUL_BT_PERSISTENCE",
+        "SHAUL_BT_PEER_LIMIT",
+        "SHAUL_BT_INITIAL_PEERS",
+        "SHAUL_ED2K_SERVERS",
+        "SHAUL_ED2K_SERVER_LIST",
+        "SHAUL_ED2K_SERVER_LIST_URL",
+        "SHAUL_ED2K_PEER_LIMIT",
+        "SHAUL_ED2K_CONNECT_TIMEOUT_SECS",
+        "SHAUL_ED2K_IO_TIMEOUT_SECS",
+        "SHAUL_ED2K_VERIFY_AICH",
+        "SHAUL_ED2K_CLIENT_NAME",
+        "HF_HOME",
+        "HF_HUB_CACHE",
+        "HF_ENDPOINT",
+        "MODELSCOPE_CACHE",
+        "MODELSCOPE_ENDPOINT",
+        "MODELSCOPE_DOMAIN",
         "HTTP_PROXY",
         "HTTPS_PROXY",
         "ALL_PROXY",
@@ -106,7 +136,7 @@ fn reports_version_and_config_path() {
 fn default_config_path_uses_home_dot_shaul() {
     let output = run(shaul().args(["config", "path"]));
     let printed = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let expected = shaul::Config::default_config_path().unwrap();
+    let expected = shaul::shaul_home().unwrap().join("config.toml");
     assert_eq!(printed, expected.to_string_lossy());
     assert!(
         expected.ends_with(std::path::Path::new(".shaul").join("config.toml")),
@@ -161,6 +191,29 @@ fn network_flags_override_config_and_environment() {
 }
 
 #[test]
+fn hub_xet_can_be_disabled_by_flag_or_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_config(&dir, "");
+    let config = path.to_str().unwrap();
+
+    let output = run(shaul().args(["--config", config, "config", "get", "hub.xet"]));
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "true");
+
+    let output = run(shaul()
+        .args(["--config", config, "config", "get", "hub.xet"])
+        .env("HF_HUB_DISABLE_XET", "1"));
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "false");
+
+    let output = run(shaul().args(["--config", config, "--no-xet", "config", "get", "hub.xet"]));
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "false");
+
+    let output = run(shaul().args(["--config", config, "config", "set", "hub.xet", "false"]));
+    let _ = output;
+    let output = run(shaul().args(["--config", config, "config", "get", "hub.xet"]));
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "false");
+}
+
+#[test]
 fn cacert_flag_overrides_config_and_environment() {
     let dir = tempfile::tempdir().unwrap();
     let path = write_config(&dir, "[network]\nca_certificate = \"file.pem\"\n");
@@ -206,6 +259,51 @@ fn config_file_wins_over_environment() {
         ])
         .env("SHAUL_PER_HOST", "33"));
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "33");
+}
+
+#[test]
+fn backend_environment_variables_apply() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_config(&dir, "");
+
+    let output = run(shaul()
+        .args([
+            "--config",
+            path.to_str().unwrap(),
+            "config",
+            "get",
+            "ed2k.servers",
+        ])
+        .env("SHAUL_ED2K_SERVERS", "1.2.3.4:4661"));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "1.2.3.4:4661"
+    );
+
+    let output = run(shaul()
+        .args([
+            "--config",
+            path.to_str().unwrap(),
+            "config",
+            "get",
+            "bt.initial_peers",
+        ])
+        .env("SHAUL_BT_INITIAL_PEERS", "5.6.7.8:6881"));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "5.6.7.8:6881"
+    );
+
+    let output = run(shaul()
+        .args([
+            "--config",
+            path.to_str().unwrap(),
+            "config",
+            "get",
+            "hub.use_cache",
+        ])
+        .env("SHAUL_HUB_USE_CACHE", "true"));
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "true");
 }
 
 #[test]
@@ -284,6 +382,44 @@ fn config_show_redacts_proxy_credentials() {
         stdout.contains("redacted"),
         "proxy was not redacted: {stdout}"
     );
+}
+
+#[test]
+fn config_show_redacts_backend_credentials_and_custom_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_config(
+        &dir,
+        r#"[network]
+proxy = "http://user:network-secret@127.0.0.1:8080"
+[hub]
+hf_endpoint = "https://user:hub-secret@mirror.example"
+modelscope_endpoint = "https://user:ms-secret@ms.example/path?token=ms-query-secret"
+[bt]
+proxy = "socks5://user:bt-secret@127.0.0.1:1080"
+[ed2k]
+server_list_url = "https://user:ed2k-secret@ed2k.example/list.met?token=ed2k-query-secret"
+[headers]
+X-Company-Secret = "header-secret"
+Accept-Language = "en"
+"#,
+    );
+    let output = run(shaul().args(["--config", path.to_str().unwrap(), "config", "show"]));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for secret in [
+        "network-secret",
+        "hub-secret",
+        "ms-secret",
+        "ms-query-secret",
+        "bt-secret",
+        "ed2k-secret",
+        "ed2k-query-secret",
+        "header-secret",
+    ] {
+        assert!(!stdout.contains(secret), "{secret} leaked: {stdout}");
+    }
+    assert!(stdout.contains("redacted"), "{stdout}");
+    assert!(stdout.contains("Accept-Language"), "{stdout}");
+    assert!(stdout.contains("\"en\""), "{stdout}");
 }
 
 #[test]
@@ -1133,6 +1269,93 @@ fn live_dash_download_runs_through_the_cli() {
 }
 
 #[test]
+fn dash_period_selection_runs_through_the_cli() {
+    let (url, _server) = spawn_multi_period_dash_server();
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_config(&dir, "");
+    let output_path = dir.path().join("downloads").join("multi.mp4");
+
+    run(shaul().args([
+        "--config",
+        path.to_str().unwrap(),
+        "download",
+        &url,
+        "--period",
+        "p2",
+    ]));
+
+    assert_eq!(fs::read(&output_path).unwrap(), b"INIT-BB1B2".to_vec());
+}
+
+#[test]
+fn dash_period_remux_flag_runs_through_the_cli() {
+    let (url, _server) = spawn_multi_period_dash_server();
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_config(&dir, "");
+
+    let output = run(shaul().args([
+        "--config",
+        path.to_str().unwrap(),
+        "--json",
+        "add",
+        &url,
+        "--remux-periods",
+    ]));
+    let task = &json_stdout(&output)[0];
+    assert_eq!(task["state"], "pending");
+    assert_eq!(task["backend"], "dash");
+}
+
+#[test]
+fn dash_subtitle_sidecars_run_through_the_cli() {
+    let (url, _server) = spawn_subtitle_dash_server();
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_config(&dir, "");
+
+    run(shaul().args([
+        "--config",
+        path.to_str().unwrap(),
+        "download",
+        &url,
+        "--subtitles",
+    ]));
+
+    let downloads = dir.path().join("downloads");
+    assert_eq!(fs::read(downloads.join("subs.mp4")).unwrap(), b"VIV1V2");
+    assert_eq!(fs::read(downloads.join("subs.en.vtt")).unwrap(), b"en1en2");
+}
+
+#[test]
+fn dash_thumbnail_sidecars_run_through_the_cli() {
+    let (url, _server) = spawn_thumbnail_dash_server();
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_config(&dir, "");
+
+    run(shaul().args([
+        "--config",
+        path.to_str().unwrap(),
+        "download",
+        &url,
+        "--thumbnails",
+    ]));
+
+    let downloads = dir.path().join("downloads");
+    assert_eq!(fs::read(downloads.join("thumbs.mp4")).unwrap(), b"VIV1V2");
+    assert_eq!(
+        fs::read(downloads.join("thumbs.thumbnails").join("00001.jpg")).unwrap(),
+        b"J1"
+    );
+    assert_eq!(
+        fs::read(downloads.join("thumbs.thumbnails").join("00002.jpg")).unwrap(),
+        b"J2"
+    );
+}
+
+#[test]
 fn clean_removes_failed_dash_live_temp_directories() {
     let (url, _server) = spawn_live_dash_server(Some("/seg-2000.m4s"));
 
@@ -1444,6 +1667,64 @@ fn wait_until(mut predicate: impl FnMut() -> bool, message: &str) {
         assert!(Instant::now() < deadline, "{message}");
         thread::sleep(Duration::from_millis(50));
     }
+}
+
+#[test]
+fn ed2k_add_server_writes_the_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = config_path(&dir);
+    let link = "ed2k://|server|1.2.3.4|4661|/";
+
+    let output = run(shaul().args([
+        "--config",
+        path.to_str().unwrap(),
+        "ed2k",
+        "add-server",
+        link,
+    ]));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("1.2.3.4:4661"), "{stdout}");
+
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("[ed2k]"), "{text}");
+    assert_eq!(text.matches("1.2.3.4:4661").count(), 1, "{text}");
+
+    run(shaul().args([
+        "--config",
+        path.to_str().unwrap(),
+        "ed2k",
+        "add-server",
+        link,
+    ]));
+    let text = fs::read_to_string(&path).unwrap();
+    assert_eq!(text.matches("1.2.3.4:4661").count(), 1, "{text}");
+}
+
+#[test]
+fn ed2k_update_serverlist_downloads_and_validates_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = config_path(&dir);
+    let target = dir.path().join("server.met");
+    let data = vec![0xE0, 1, 0, 0, 0, 1, 2, 3, 4, 0x35, 0x12, 0, 0, 0, 0];
+    let (url, _server) = spawn_file_server(data.clone());
+    fs::write(
+        &path,
+        format!(
+            "[ed2k]\nserver_list = {:?}\nserver_list_url = {:?}\n",
+            target.display().to_string(),
+            url
+        ),
+    )
+    .unwrap();
+
+    run(shaul().args([
+        "--config",
+        path.to_str().unwrap(),
+        "ed2k",
+        "update-serverlist",
+    ]));
+
+    assert_eq!(fs::read(&target).unwrap(), data);
 }
 
 /// Minimal HTTP/1.1 server that ignores Range and always returns the full body.
@@ -1780,6 +2061,171 @@ fn spawn_dash_server(fail_segment: Option<&str>) -> (String, thread::JoinHandle<
         }
     });
     (format!("http://{address}/master.mpd"), handle)
+}
+
+/// Serves a tiny static DASH manifest with two Periods that use different
+/// initialization segments.
+fn spawn_multi_period_dash_server() -> (String, thread::JoinHandle<()>) {
+    const MANIFEST: &[u8] = br#"<MPD type="static"><Period id="p1">
+<AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+<SegmentTemplate media="p1-$Number$.m4s" initialization="init-a.mp4" timescale="1000" startNumber="1">
+<SegmentTimeline><S t="0" d="2000" r="1"/></SegmentTimeline>
+</SegmentTemplate>
+</Representation></AdaptationSet></Period><Period id="p2">
+<AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+<SegmentTemplate media="p2-$Number$.m4s" initialization="init-b.mp4" timescale="1000" startNumber="1">
+<SegmentTimeline><S t="0" d="2000" r="1"/></SegmentTimeline>
+</SegmentTemplate>
+</Representation></AdaptationSet></Period></MPD>"#;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                break;
+            };
+            thread::spawn(move || {
+                let mut request = [0_u8; 16 * 1024];
+                let _ = stream.read(&mut request);
+                let text = String::from_utf8_lossy(&request);
+                let path = text
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .split('?')
+                    .next()
+                    .unwrap_or("/");
+                let (body, content_type) = match path {
+                    "/multi.mpd" => (MANIFEST, "application/dash+xml"),
+                    "/init-b.mp4" => (&b"INIT-B"[..], "video/mp4"),
+                    "/p2-1.m4s" => (&b"B1"[..], "video/mp4"),
+                    "/p2-2.m4s" => (&b"B2"[..], "video/mp4"),
+                    _ => (&b""[..], "application/octet-stream"),
+                };
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: {content_type}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(headers.as_bytes());
+                let _ = stream.write_all(body);
+                let _ = stream.flush();
+            });
+        }
+    });
+    (format!("http://{address}/multi.mpd"), handle)
+}
+
+/// Serves a static DASH manifest with one text track.
+fn spawn_subtitle_dash_server() -> (String, thread::JoinHandle<()>) {
+    const MANIFEST: &[u8] = br#"<MPD type="static"><Period>
+<AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+<SegmentTemplate media="v-$Number$.m4s" initialization="v-init.mp4" timescale="1000" startNumber="1">
+<SegmentTimeline><S t="0" d="2000" r="1"/></SegmentTimeline>
+</SegmentTemplate>
+</Representation></AdaptationSet>
+<AdaptationSet id="sub-en" contentType="text" mimeType="text/vtt" lang="en">
+<Representation id="en" bandwidth="1">
+<SegmentTemplate media="en-$Number$.vtt" timescale="1000" startNumber="1">
+<SegmentTimeline><S t="0" d="2000" r="1"/></SegmentTimeline>
+</SegmentTemplate>
+</Representation></AdaptationSet>
+</Period></MPD>"#;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                break;
+            };
+            thread::spawn(move || {
+                let mut request = [0_u8; 16 * 1024];
+                let _ = stream.read(&mut request);
+                let text = String::from_utf8_lossy(&request);
+                let path = text
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .split('?')
+                    .next()
+                    .unwrap_or("/");
+                let (body, content_type) = match path {
+                    "/subs.mpd" => (MANIFEST, "application/dash+xml"),
+                    "/v-init.mp4" => (&b"VI"[..], "video/mp4"),
+                    "/v-1.m4s" => (&b"V1"[..], "video/mp4"),
+                    "/v-2.m4s" => (&b"V2"[..], "video/mp4"),
+                    "/en-1.vtt" => (&b"en1"[..], "text/vtt"),
+                    "/en-2.vtt" => (&b"en2"[..], "text/vtt"),
+                    _ => (&b""[..], "application/octet-stream"),
+                };
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: {content_type}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(headers.as_bytes());
+                let _ = stream.write_all(body);
+                let _ = stream.flush();
+            });
+        }
+    });
+    (format!("http://{address}/subs.mpd"), handle)
+}
+
+/// Serves a static DASH manifest with one image track.
+fn spawn_thumbnail_dash_server() -> (String, thread::JoinHandle<()>) {
+    const MANIFEST: &[u8] = br#"<MPD type="static"><Period>
+<AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+<SegmentTemplate media="v-$Number$.m4s" initialization="v-init.mp4" timescale="1000" startNumber="1">
+<SegmentTimeline><S t="0" d="2000" r="1"/></SegmentTimeline>
+</SegmentTemplate>
+</Representation></AdaptationSet>
+<AdaptationSet id="thumbs" contentType="image" mimeType="image/jpeg">
+<Representation id="t" bandwidth="1">
+<SegmentTemplate media="t-$Number$.jpg" timescale="1000" startNumber="1">
+<SegmentTimeline><S t="0" d="2000" r="1"/></SegmentTimeline>
+</SegmentTemplate>
+</Representation></AdaptationSet>
+</Period></MPD>"#;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                break;
+            };
+            thread::spawn(move || {
+                let mut request = [0_u8; 16 * 1024];
+                let _ = stream.read(&mut request);
+                let text = String::from_utf8_lossy(&request);
+                let path = text
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .split('?')
+                    .next()
+                    .unwrap_or("/");
+                let (body, content_type) = match path {
+                    "/thumbs.mpd" => (MANIFEST, "application/dash+xml"),
+                    "/v-init.mp4" => (&b"VI"[..], "video/mp4"),
+                    "/v-1.m4s" => (&b"V1"[..], "video/mp4"),
+                    "/v-2.m4s" => (&b"V2"[..], "video/mp4"),
+                    "/t-1.jpg" => (&b"J1"[..], "image/jpeg"),
+                    "/t-2.jpg" => (&b"J2"[..], "image/jpeg"),
+                    _ => (&b""[..], "application/octet-stream"),
+                };
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: {content_type}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(headers.as_bytes());
+                let _ = stream.write_all(body);
+                let _ = stream.flush();
+            });
+        }
+    });
+    (format!("http://{address}/thumbs.mpd"), handle)
 }
 
 /// Serves the body in chunks with a delay between writes so a non-terminal
