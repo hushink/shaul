@@ -387,14 +387,14 @@ order.
 ```toml
 [download]
 dir = "."
-connections = 8
+connections = 16
 per_host = 16
 per_host_active = 16
 global = 64
 segment_size = 8388608
 rate_limit = 0
 per_host_rate_limit = 0
-file_jobs = 1
+file_jobs = 4
 content_cache = false
 # content_cache_dir = "/var/cache/shaul/content"
 disk_space_check = true

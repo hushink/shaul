@@ -123,9 +123,9 @@ downloads are not cached. `shaul stats` reports entries/bytes and
 ## Can a Hub snapshot download files in parallel?
 
 Yes. Set `download.file_jobs` (or `--file-jobs N`) to the number of files a
-multi-file task may download concurrently. The default is 1, which preserves
-the previous sequential behavior. Per-file checkpoints are merged into the
-same sidecar, so pause/resume still works across the whole task.
+multi-file task may download concurrently. The default is 4. Per-file
+checkpoints are merged into the same sidecar, so pause/resume still works
+across the whole task.
 
 ## Can I supply mirrors for a direct link?
 
