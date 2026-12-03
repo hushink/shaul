@@ -299,11 +299,12 @@ that directory for completed or cancelled tasks, along with the concatenation
 
 ## Does BitTorrent seed after completion?
 
-No. shaul is leech-only: it responds to uploads while downloading, then pauses
-the torrent after completion. Piece state and fastresume data are owned by
-librqbit under `<state_dir>/bt`. Existing destination files are never replaced
-unless `--force`/`--overwrite` is passed; resume normally works through
-librqbit's persisted state.
+No. shaul is leech-only by default: piece uploads are disabled and the torrent
+is paused after completion. Set `bt.upload = true` (or
+`BtConfig::upload(true)`) to serve pieces while downloading. Piece state and
+fastresume data are owned by librqbit under `<state_dir>/bt`. Existing
+destination files are never replaced unless `--force`/`--overwrite` is passed;
+resume normally works through librqbit's persisted state.
 
 ## Does ED2K upload or seed?
 

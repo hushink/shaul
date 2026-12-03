@@ -19,13 +19,14 @@ BitTorrent support for [shaul](https://github.com/hushink/shaul), built on
 - Embedded librqbit session with DHT, trackers, listening and persistence
 - File selection with include/exclude globs
 - Progress delivered through shaul's typed event stream
-- Leech-only behavior: uploads are served while downloading, then the torrent
-  is paused after completion; shaul does not keep seeding
+- Leech-only by default: piece uploads are disabled and the torrent is paused
+  after completion; shaul never seeds. Set `BtConfig::upload(true)` (or
+  `bt.upload = true`) to serve pieces while downloading
 - Existing destination files are never replaced unless overwrite/`--force` is set
 - Lazy session construction: creating the backend has no filesystem side effects
 - `--output` is rejected; BitTorrent always writes under a destination directory
-- Optional download/upload rate limits and a SOCKS5 peer proxy via
-  `BtConfig::download_limit`, `upload_limit` and `proxy`
+- Optional download rate limit, an upload limit for opt-in uploads, and a
+  SOCKS5 peer proxy via `BtConfig::download_limit`, `upload_limit` and `proxy`
 
 ## Usage
 

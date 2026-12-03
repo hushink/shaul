@@ -313,9 +313,10 @@ DASH 链接用 `--include`/`--exclude` 选择变体或 Representation。
   自动回退普通 HTTP。可用 `--no-xet`、`hub.xet = false`、
   `SHAUL_HUB_XET=0` 或 `HF_HUB_DISABLE_XET=1` 关闭 Xet。Xet 在重建块完成
   前按网络已传输字节数估算进度。文件传输使用 HTTP/1.1，避免部分 CDN 对
-  HTTP/2 多路复用 Range 请求限速；慢镜像上可组合 `--no-xet -n 16`。下载 URL
-  会在运行时按当前 endpoint 重建，因此修改 `HF_ENDPOINT` 也会作用于已创建的
-  任务。
+  HTTP/2 多路复用 Range 请求限速；慢镜像上可组合 `--no-xet -n 16`。Xet 使用
+  独立的 HTTP 栈，配置了代理、no-proxy 列表、自定义 CA 或限速时会回退到
+  HTTP 后端；配置的连接/读取超时对 Xet 生效。下载 URL 会在运行时按当前
+  endpoint 重建，因此修改 `HF_ENDPOINT` 也会作用于已创建的任务。
 
 ### 队列与自动化
 
@@ -392,6 +393,7 @@ dht = true
 trackers = true
 listen = true
 persistence = true
+upload = false
 # peer_limit = 50
 # initial_peers = ["1.2.3.4:6881"]
 
@@ -443,7 +445,8 @@ provider token 在运行时解析，不会写入任务 sidecar。Unix 上 sideca
   删除行为。
 - `--output` 用于单文件 HTTP/FTP/HLS/DASH/ED2K 直链；Hub 仓库和 BitTorrent
   请用 `--dir`，这两个后端会拒绝 `--output`。
-- BitTorrent 只做 leech：下载期间响应上传，完成后暂停，不常驻做种。目标位置
+- BitTorrent 默认严格只做 leech：禁止分片上传，完成后暂停，不常驻做种；需要
+  下载期间响应对端时设置 `bt.upload = true`。目标位置
   已有文件时默认拒绝覆盖，需显式 `--force`；正常情况下续传由 librqbit 的
   持久化状态负责。
 - 从 2.x 升级：Hub 与 BitTorrent 资源不再使用专属 `ResourceKind` 变体，旧

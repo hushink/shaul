@@ -343,8 +343,11 @@ HTTPS URLs also accept `/tree/<rev>`, `/blob/<rev>/<path>` and
   `HF_HUB_DISABLE_XET=1`. Xet progress is estimated from network transfer bytes
   until reconstructed blocks complete. File transfers use HTTP/1.1 because
   some CDNs throttle HTTP/2 range requests; combine `--no-xet` with `-n 16`
-  on a slow mirror. Download URLs are rebuilt from the current endpoint at run
-  time, so changing `HF_ENDPOINT` also applies to existing tasks.
+  on a slow mirror. Xet uses its own HTTP stack, so it falls back to the HTTP
+  backend when a proxy, no-proxy list, custom CA certificate or rate limit is
+  configured; the configured connect and read timeouts do apply to Xet.
+  Download URLs are rebuilt from the current endpoint at run time, so changing
+  `HF_ENDPOINT` also applies to existing tasks.
 
 ### Queue and automation
 
@@ -426,6 +429,7 @@ dht = true
 trackers = true
 listen = true
 persistence = true
+upload = false
 # peer_limit = 50
 # initial_peers = ["1.2.3.4:6881"]
 
@@ -493,8 +497,9 @@ redacts sensitive headers and removes query strings from HTTP task views.
 - `--output` is for single-file direct HTTP/FTP/HLS/DASH/ED2K links. Use
   `--dir` for Hub repositories and BitTorrent; those backends reject
   `--output`.
-- BitTorrent is leech-only: uploads are served while downloading, then the
-  torrent is paused after completion. Existing destination files are refused
+- BitTorrent is leech-only by default: piece uploads are disabled, and the
+  torrent is paused after completion. Set `bt.upload = true` to serve pieces
+  while downloading. Existing destination files are refused
   unless `--force` is passed; librqbit's persisted state normally handles
   resume.
 - Upgrading from 2.x: Hub and BitTorrent resources no longer use dedicated
