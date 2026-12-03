@@ -7,7 +7,8 @@
 
 [shaul](https://crates.io/crates/shaul) 的 FTP 后端。
 
-该 crate 提供可选的 `ftp://` parser，以及单流、可续传的 FTP backend。它使用
+该 crate 提供可选的 `ftp://` parser，以及单流、可续传的 FTP backend；以 `/`
+结尾的 URL 会递归下载目录。它使用
 [`suppaftp`](https://crates.io/crates/suppaftp)，并在服务器支持时使用
 `SIZE`、`MDTM` 与 `REST`。FTP 没有 Range 请求，因此下载不分片。
 

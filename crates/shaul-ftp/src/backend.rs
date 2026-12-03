@@ -1,4 +1,6 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -10,16 +12,23 @@ use shaul_core::{
     Auth, BackendCapabilities, ByteRange, ContentCache, DownloadBackend, DownloadOutcome,
     DownloadRequest, Error, EventKind, EventSink, FileOutcome, FileResume, Resource, ResourceFile,
     ResourceKind, Result, TaskResume, Validator, VerifyMode, metrics, part_path,
+    sanitize_file_name,
 };
 use suppaftp::tokio::{AsyncRustlsConnector, AsyncRustlsFtpStream};
 use suppaftp::types::FileType;
 use suppaftp::{FtpError, Status};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 use tokio_util::sync::CancellationToken;
+use url::Url;
 
-use crate::parser::FTP_PROTOCOL;
+use crate::parser::{FTP_PROTOCOL, META_DIRECTORY, META_DIRECTORY_URL};
 
 const READ_BUFFER_SIZE: usize = 64 * 1024;
+
+/// Maximum directory nesting followed by an FTP directory download.
+const MAX_DIRECTORY_DEPTH: usize = 8;
+/// Maximum number of files accepted from one FTP directory download.
+const MAX_DIRECTORY_FILES: usize = 10_000;
 
 /// Single-stream, resumable FTP backend.
 pub struct FtpBackend {
@@ -41,6 +50,205 @@ impl FtpBackend {
         self.ca_certificate = Some(path.into());
         self
     }
+
+    async fn download_directory(&self, request: DownloadRequest) -> Result<DownloadOutcome> {
+        let url_text = request
+            .resource
+            .metadata
+            .get(META_DIRECTORY_URL)
+            .ok_or_else(|| Error::Backend("FTP directory resource has no URL".to_string()))?;
+        let url = Url::parse(url_text)
+            .map_err(|error| Error::Backend(format!("invalid FTP directory URL: {error}")))?;
+        let implicit = url.scheme().eq_ignore_ascii_case("ftpsi");
+        let secure = implicit || url.scheme().eq_ignore_ascii_case("ftps");
+        if !url.scheme().eq_ignore_ascii_case("ftp") && !secure {
+            return Err(Error::Backend(
+                "FTP backend received a non-ftp directory URL".to_string(),
+            ));
+        }
+        let host = url
+            .host_str()
+            .ok_or_else(|| Error::Backend("FTP URL has no host".to_string()))?
+            .to_string();
+        let port = url.port().unwrap_or(if implicit { 990 } else { 21 });
+        let remote_root = percent_decode_str(url.path())
+            .decode_utf8()
+            .map_err(|_| Error::Backend("FTP path is not valid UTF-8".to_string()))?
+            .into_owned();
+
+        let mut stream = connect_stream(
+            &request,
+            self.ca_certificate.as_deref(),
+            secure,
+            implicit,
+            &host,
+            port,
+        )
+        .await?;
+        login_stream(&request, &mut stream).await?;
+        let entries = collect_directory_entries(&mut stream, &request, &url, &remote_root).await?;
+        let _ = tokio::time::timeout(Duration::from_secs(2), stream.quit()).await;
+
+        if entries.is_empty() {
+            return Err(Error::Backend(
+                "FTP directory contains no files".to_string(),
+            ));
+        }
+        let mut files = Vec::new();
+        for entry in entries {
+            if request.cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let sub_request = directory_file_request(&request, &entry);
+            match self.download(sub_request).await? {
+                DownloadOutcome::Completed(mut outcomes) => files.append(&mut outcomes),
+                other => return Ok(other),
+            }
+        }
+        Ok(DownloadOutcome::Completed(files))
+    }
+}
+
+struct RemoteFile {
+    url: Url,
+    relative: String,
+}
+
+async fn collect_directory_entries(
+    stream: &mut AsyncRustlsFtpStream,
+    request: &DownloadRequest,
+    base: &Url,
+    remote_root: &str,
+) -> Result<Vec<RemoteFile>> {
+    let mut pending = vec![(
+        remote_root.to_string(),
+        String::new(),
+        String::new(),
+        0_usize,
+    )];
+    let mut files = Vec::new();
+    while let Some((directory, raw_prefix, local_prefix, depth)) = pending.pop() {
+        if depth > MAX_DIRECTORY_DEPTH {
+            return Err(Error::Backend(format!(
+                "FTP directory nesting exceeds {MAX_DIRECTORY_DEPTH} levels"
+            )));
+        }
+        if request.cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let lines = match stream.mlsd(Some(directory.as_str())).await {
+            Ok(lines) if !lines.is_empty() => lines,
+            _ => stream
+                .list(Some(directory.as_str()))
+                .await
+                .map_err(ftp_error)?,
+        };
+        for line in lines {
+            let Ok(entry) = suppaftp::list::File::from_str(&line) else {
+                continue;
+            };
+            let name = entry.name();
+            if !safe_listing_name(name) {
+                continue;
+            }
+            let local_name = sanitize_file_name(name);
+            if local_name.is_empty() {
+                continue;
+            }
+            let raw_relative = join_relative(&raw_prefix, name);
+            let local_relative = join_relative(&local_prefix, &local_name);
+            let remote = join_ftp_path(&directory, name);
+            if entry.is_directory() {
+                pending.push((remote, raw_relative, local_relative, depth + 1));
+            } else if entry.is_file() {
+                if files.len() >= MAX_DIRECTORY_FILES {
+                    return Err(Error::Backend(format!(
+                        "FTP directory contains more than {MAX_DIRECTORY_FILES} files"
+                    )));
+                }
+                files.push(RemoteFile {
+                    url: ftp_file_url(base, &raw_relative)?,
+                    relative: local_relative,
+                });
+            }
+        }
+    }
+    files.sort_by(|left, right| left.relative.cmp(&right.relative));
+    Ok(files)
+}
+
+fn directory_file_request(request: &DownloadRequest, entry: &RemoteFile) -> DownloadRequest {
+    let mut options = request.options.clone();
+    options.output = None;
+    DownloadRequest {
+        task_id: request.task_id,
+        resource: Resource {
+            kind: ResourceKind::Custom {
+                protocol: FTP_PROTOCOL.to_string(),
+            },
+            name: entry.relative.clone(),
+            files: vec![ResourceFile {
+                path: entry.relative.clone(),
+                url: entry.url.clone(),
+                size: None,
+                checksum: None,
+                headers: Vec::new(),
+                metadata: BTreeMap::new(),
+                use_response_filename: false,
+            }],
+            request: request.resource.request.clone(),
+            checksum: None,
+            revision: None,
+            metadata: BTreeMap::new(),
+        },
+        destination: request.destination.clone(),
+        options,
+        resume: request.resume.clone(),
+        cancel: request.cancel.clone(),
+        events: request.events.clone(),
+        checkpoint: request.checkpoint.clone(),
+    }
+}
+
+fn ftp_file_url(base: &Url, relative: &str) -> Result<Url> {
+    let mut url = base.clone();
+    {
+        let mut segments = url
+            .path_segments_mut()
+            .map_err(|_| Error::Backend("FTP directory URL cannot hold a path".to_string()))?;
+        segments.pop_if_empty();
+        for segment in relative.split('/') {
+            segments.push(segment);
+        }
+    }
+    Ok(url)
+}
+
+fn join_relative(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        name.to_string()
+    } else {
+        format!("{prefix}/{name}")
+    }
+}
+
+fn join_ftp_path(directory: &str, name: &str) -> String {
+    if directory.is_empty() {
+        format!("/{name}")
+    } else if directory.ends_with('/') {
+        format!("{directory}{name}")
+    } else {
+        format!("{directory}/{name}")
+    }
+}
+
+fn safe_listing_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
 }
 
 impl Default for FtpBackend {
@@ -67,6 +275,16 @@ impl DownloadBackend for FtpBackend {
     }
 
     async fn download(&self, request: DownloadRequest) -> Result<DownloadOutcome> {
+        if request.resource.files.is_empty()
+            && request
+                .resource
+                .metadata
+                .get(META_DIRECTORY)
+                .map(String::as_str)
+                == Some("true")
+        {
+            return self.download_directory(request).await;
+        }
         if request.resource.files.len() != 1 {
             return Err(Error::Backend(
                 "FTP resources must contain exactly one file".to_string(),
@@ -446,7 +664,29 @@ async fn connect_and_probe(
     port: u16,
     remote_path: &str,
 ) -> Result<(AsyncRustlsFtpStream, Option<u64>, Option<String>)> {
-    let (username, password) = ftp_auth(request)?;
+    let mut stream = connect_stream(request, ca_certificate, secure, implicit, host, port).await?;
+    login_stream(request, &mut stream).await?;
+    let size = tokio::time::timeout(request.options.timeout, stream.size(remote_path))
+        .await
+        .ok()
+        .and_then(|result| result.ok())
+        .map(|size| size as u64);
+    let last_modified = tokio::time::timeout(request.options.timeout, stream.mdtm(remote_path))
+        .await
+        .ok()
+        .and_then(|result| result.ok())
+        .map(|time| time.to_string());
+    Ok((stream, size, last_modified))
+}
+
+async fn connect_stream(
+    request: &DownloadRequest,
+    ca_certificate: Option<&Path>,
+    secure: bool,
+    implicit: bool,
+    host: &str,
+    port: u16,
+) -> Result<AsyncRustlsFtpStream> {
     let connect = async {
         let tcp = shaul_core::net::connect_tcp(
             host,
@@ -511,6 +751,11 @@ async fn connect_and_probe(
         .map_err(|_| Error::Backend("FTP TLS handshake timed out".to_string()))?
         .map_err(ftp_error)?;
     }
+    Ok(stream)
+}
+
+async fn login_stream(request: &DownloadRequest, stream: &mut AsyncRustlsFtpStream) -> Result<()> {
+    let (username, password) = ftp_auth(request)?;
     tokio::time::timeout(request.options.timeout, async {
         stream.login(username, password).await?;
         stream.transfer_type(FileType::Binary).await?;
@@ -518,19 +763,7 @@ async fn connect_and_probe(
     })
     .await
     .map_err(|_| Error::Backend("FTP login timed out".to_string()))?
-    .map_err(ftp_error)?;
-
-    let size = tokio::time::timeout(request.options.timeout, stream.size(remote_path))
-        .await
-        .ok()
-        .and_then(|result| result.ok())
-        .map(|size| size as u64);
-    let last_modified = tokio::time::timeout(request.options.timeout, stream.mdtm(remote_path))
-        .await
-        .ok()
-        .and_then(|result| result.ok())
-        .map(|time| time.to_string());
-    Ok((stream, size, last_modified))
+    .map_err(ftp_error)
 }
 
 /// Builds a rustls connector from the operating-system trust store plus any
@@ -776,7 +1009,6 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
     use tokio_rustls::TlsAcceptor;
     use tokio_rustls::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
-    use tokio_rustls::server::TlsStream;
 
     use super::*;
 
@@ -789,21 +1021,141 @@ mod tests {
         }
     }
 
-    type SecureControl = BufReader<TlsStream<TcpStream>>;
-
-    async fn read_command(control: &mut SecureControl) -> String {
+    async fn read_command<R: AsyncBufReadExt + Unpin>(control: &mut R) -> String {
         let mut line = String::new();
         control.read_line(&mut line).await.unwrap();
         line.trim().to_string()
     }
 
-    async fn reply(control: &mut SecureControl, line: &str) {
+    async fn reply<W: AsyncWriteExt + Unpin>(control: &mut W, line: &str) {
         control
-            .get_mut()
             .write_all(format!("{line}\r\n").as_bytes())
             .await
             .unwrap();
-        control.get_mut().flush().await.unwrap();
+        control.flush().await.unwrap();
+    }
+
+    struct MockTreeEntry {
+        path: String,
+        body: Option<Vec<u8>>,
+    }
+
+    async fn spawn_directory_server(
+        entries: Vec<MockTreeEntry>,
+        connections: usize,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            for _ in 0..connections {
+                let (socket, _) = listener.accept().await.unwrap();
+                serve_directory_connection(socket, &entries).await;
+            }
+        });
+        (address, handle)
+    }
+
+    async fn serve_directory_connection(mut socket: TcpStream, entries: &[MockTreeEntry]) {
+        socket.write_all(b"220 shaul-test ready\r\n").await.unwrap();
+        let mut control = BufReader::new(socket);
+        let mut data_listener = None;
+        loop {
+            let command = read_command(&mut control).await;
+            let upper = command.to_uppercase();
+            if upper.starts_with("USER ") {
+                reply(&mut control, "331 password required").await;
+            } else if upper.starts_with("PASS ") {
+                reply(&mut control, "230 logged in").await;
+            } else if upper == "TYPE I" {
+                reply(&mut control, "200 binary").await;
+            } else if upper.starts_with("SIZE ") {
+                let path = command[5..].trim();
+                if let Some(entry) = entries
+                    .iter()
+                    .find(|entry| entry.path == path && entry.body.is_some())
+                {
+                    reply(
+                        &mut control,
+                        &format!("213 {}", entry.body.as_ref().unwrap().len()),
+                    )
+                    .await;
+                } else {
+                    reply(&mut control, "550 not found").await;
+                }
+            } else if upper.starts_with("MDTM ") {
+                reply(&mut control, "213 20240101000000").await;
+            } else if upper.starts_with("PASV") {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                reply(
+                    &mut control,
+                    &format!(
+                        "227 Entering Passive Mode (127,0,0,1,{},{})",
+                        port / 256,
+                        port % 256
+                    ),
+                )
+                .await;
+                data_listener = Some(listener);
+            } else if upper.starts_with("MLSD") || upper.starts_with("LIST") {
+                let directory = command
+                    .split_once(' ')
+                    .map(|(_, path)| path.trim())
+                    .unwrap_or("/");
+                let lines = directory_listing(entries, directory);
+                let listener = data_listener.take().expect("PASV before listing");
+                reply(&mut control, "150 opening data connection").await;
+                let (mut data, _) = listener.accept().await.unwrap();
+                if !lines.is_empty() {
+                    data.write_all(lines.join("\r\n").as_bytes()).await.unwrap();
+                    data.write_all(b"\r\n").await.unwrap();
+                }
+                data.shutdown().await.unwrap();
+                reply(&mut control, "226 transfer complete").await;
+            } else if upper.starts_with("RETR ") {
+                let path = command[5..].trim();
+                let body = entries
+                    .iter()
+                    .find(|entry| entry.path == path)
+                    .and_then(|entry| entry.body.clone())
+                    .expect("known RETR path");
+                let listener = data_listener.take().expect("PASV before RETR");
+                reply(&mut control, "150 opening data connection").await;
+                let (mut data, _) = listener.accept().await.unwrap();
+                data.write_all(&body).await.unwrap();
+                data.shutdown().await.unwrap();
+                reply(&mut control, "226 transfer complete").await;
+            } else if upper.starts_with("REST ") {
+                reply(&mut control, "350 restart accepted").await;
+            } else if upper.starts_with("QUIT") {
+                reply(&mut control, "221 bye").await;
+                break;
+            } else {
+                reply(&mut control, "502 not implemented").await;
+            }
+        }
+    }
+
+    fn directory_listing(entries: &[MockTreeEntry], directory: &str) -> Vec<String> {
+        let directory = directory.trim_end_matches('/');
+        let directory = if directory.is_empty() { "/" } else { directory };
+        entries
+            .iter()
+            .filter_map(|entry| {
+                let (parent, name) = entry.path.rsplit_once('/')?;
+                let parent = if parent.is_empty() { "/" } else { parent };
+                if parent != directory {
+                    return None;
+                }
+                match &entry.body {
+                    Some(body) => Some(format!(
+                        "type=file;size={};modify=20240101000000; {name}",
+                        body.len()
+                    )),
+                    None => Some(format!("type=dir;modify=20240101000000; {name}")),
+                }
+            })
+            .collect()
     }
 
     async fn spawn_ftps_server(
@@ -1108,6 +1460,80 @@ mod tests {
             panic!("expected a completed download");
         };
         assert_eq!(std::fs::read(&files[0].path).unwrap(), body);
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn rejects_unsafe_listing_names() {
+        assert!(safe_listing_name("file.bin"));
+        assert!(safe_listing_name("dir with spaces"));
+        assert!(!safe_listing_name(""));
+        assert!(!safe_listing_name("."));
+        assert!(!safe_listing_name(".."));
+        assert!(!safe_listing_name("a/b"));
+        assert!(!safe_listing_name("a\\b"));
+    }
+
+    #[tokio::test]
+    async fn downloads_a_directory_recursively() {
+        let entries = vec![
+            MockTreeEntry {
+                path: "/pub/readme.txt".to_string(),
+                body: Some(b"readme".to_vec()),
+            },
+            MockTreeEntry {
+                path: "/pub/sub".to_string(),
+                body: None,
+            },
+            MockTreeEntry {
+                path: "/pub/sub/data.bin".to_string(),
+                body: Some(b"data".to_vec()),
+            },
+        ];
+        let (address, server) = spawn_directory_server(entries, 3).await;
+        let backend = FtpBackend::new();
+        let dir = tempfile::tempdir().unwrap();
+        let core = CoreConfig::default();
+        let options = core.resolve(dir.path(), &TaskOptions::default()).unwrap();
+        let url = format!("ftp://127.0.0.1:{}/pub/", address.port());
+        let mut metadata = BTreeMap::new();
+        metadata.insert(META_DIRECTORY.to_string(), "true".to_string());
+        metadata.insert(META_DIRECTORY_URL.to_string(), url);
+        let resource = Resource {
+            kind: ResourceKind::Custom {
+                protocol: FTP_PROTOCOL.to_string(),
+            },
+            name: "pub".to_string(),
+            files: Vec::new(),
+            request: RequestOptions::default(),
+            checksum: None,
+            revision: None,
+            metadata,
+        };
+        let request = DownloadRequest {
+            task_id: TaskId::nil(),
+            resource,
+            destination: dir.path().to_path_buf(),
+            options,
+            resume: None,
+            cancel: CancellationToken::new(),
+            events: EventSink::default(),
+            checkpoint: Arc::new(NoopCheckpoint),
+        };
+
+        let outcome = backend.download(request).await.unwrap();
+        let DownloadOutcome::Completed(files) = outcome else {
+            panic!("expected a completed directory download");
+        };
+        assert_eq!(files.len(), 2);
+        assert_eq!(
+            std::fs::read(dir.path().join("readme.txt")).unwrap(),
+            b"readme"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("sub").join("data.bin")).unwrap(),
+            b"data"
+        );
         server.await.unwrap();
     }
 }

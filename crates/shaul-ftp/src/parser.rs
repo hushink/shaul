@@ -11,6 +11,11 @@ use url::Url;
 /// Protocol identifier stored in [`ResourceKind::Custom`] for FTP resources.
 pub const FTP_PROTOCOL: &str = "ftp";
 
+/// Metadata key marking a resource as a recursive FTP directory.
+pub(crate) const META_DIRECTORY: &str = "ftp.directory";
+/// Metadata key carrying the credential-free URL of a directory resource.
+pub(crate) const META_DIRECTORY_URL: &str = "ftp.directory_url";
+
 fn is_ftp_scheme(scheme: &str) -> bool {
     scheme.eq_ignore_ascii_case(FTP_PROTOCOL)
         || scheme.eq_ignore_ascii_case("ftps")
@@ -47,16 +52,22 @@ impl LinkParser for FtpParser {
         let remote_path = percent_decode_str(url.path())
             .decode_utf8()
             .map_err(|_| Error::InvalidLink("FTP path is not valid UTF-8".to_string()))?;
-        if remote_path.is_empty() || remote_path.ends_with('/') {
-            return Err(Error::InvalidLink(
-                "FTP link must point to a file, not a directory".to_string(),
-            ));
-        }
-        let remote_name = remote_path
-            .rsplit('/')
-            .next()
-            .filter(|name| !name.is_empty())
-            .ok_or_else(|| Error::InvalidLink("FTP link has no file name".to_string()))?;
+        let is_directory = remote_path.is_empty() || remote_path.ends_with('/');
+        let remote_name = if is_directory {
+            remote_path
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .filter(|name| !name.is_empty())
+                .or_else(|| url.host_str())
+                .unwrap_or("ftp")
+        } else {
+            remote_path
+                .rsplit('/')
+                .next()
+                .filter(|name| !name.is_empty())
+                .ok_or_else(|| Error::InvalidLink("FTP link has no file name".to_string()))?
+        };
         let filename = sanitize_file_name(remote_name);
 
         let mut request = options.request.clone();
@@ -77,6 +88,23 @@ impl LinkParser for FtpParser {
             return Err(Error::InvalidLink(
                 "FTP link has a password without a username".to_string(),
             ));
+        }
+
+        if is_directory {
+            let mut metadata = BTreeMap::new();
+            metadata.insert(META_DIRECTORY.to_string(), "true".to_string());
+            metadata.insert(META_DIRECTORY_URL.to_string(), url.to_string());
+            return Ok(Resource {
+                kind: ResourceKind::Custom {
+                    protocol: FTP_PROTOCOL.to_string(),
+                },
+                name: filename,
+                files: Vec::new(),
+                request,
+                checksum: None,
+                revision: None,
+                metadata,
+            });
         }
 
         let checksum = options.checksum.clone();
@@ -143,10 +171,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_directory_links() {
-        let link = Link::new("ftp://example.com/pub/").unwrap();
-        let parser = FtpParser;
-        assert!(parser.parse(&link, &ParseOptions::default()).await.is_err());
+    async fn parses_directory_links_as_directory_resources() {
+        let link = Link::new("ftp://user:secret@example.com/pub/docs/").unwrap();
+        let resource = FtpParser
+            .parse(&link, &ParseOptions::default())
+            .await
+            .unwrap();
+        assert!(resource.files.is_empty());
+        assert_eq!(resource.name, "docs");
+        assert_eq!(
+            resource.metadata.get(META_DIRECTORY).map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            resource
+                .metadata
+                .get(META_DIRECTORY_URL)
+                .map(String::as_str),
+            Some("ftp://example.com/pub/docs/")
+        );
+        assert!(matches!(
+            &resource.request.auth,
+            Some(Auth::Basic { username, password })
+                if username == "user" && password == "secret"
+        ));
+    }
+
+    #[tokio::test]
+    async fn treats_the_root_path_as_a_directory() {
+        let resource = parse("ftp://example.com").await.unwrap();
+        assert!(resource.files.is_empty());
+        assert_eq!(resource.name, "example.com");
+        assert_eq!(
+            resource
+                .metadata
+                .get(META_DIRECTORY_URL)
+                .map(String::as_str),
+            Some("ftp://example.com/")
+        );
     }
 
     #[test]

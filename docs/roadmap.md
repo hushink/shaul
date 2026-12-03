@@ -128,8 +128,9 @@ pub struct ExtractorFinalizer { /* registry */ }
 - 认证使用 `Auth::Basic`；URL userinfo 会转成 Basic auth，并从 Resource URL 中剥离。
 - 本地 mock FTP server e2e：完整下载、Basic 认证、REST 续传。
 - 已支持显式 FTPS（`ftps://`，`AUTH TLS`）与隐式 FTPS（`ftpsi://`，默认
-  990 端口，`PBSZ 0`/`PROT P`），控制与数据连接均加密，均可经代理；目录
-  递归下载后续评估。
+  990 端口，`PBSZ 0`/`PROT P`），控制与数据连接均加密，均可经代理。
+- 已支持目录递归下载：`MLSD` 优先、`LIST` 回退，跳过符号链接，深度上限
+  8 层、文件数上限 10,000。
 
 ### 多文件并发
 

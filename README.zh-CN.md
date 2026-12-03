@@ -120,8 +120,9 @@ $ shaul download https://modelscope.cn/models/org/repo
 $ shaul download 'magnet:?xt=urn:btih:<info-hash>&dn=example'
 $ shaul download ./example.torrent --include '*.mkv' --dir ./media
 
-# FTP
+# FTP；以 / 结尾的 URL 会递归下载目录
 $ shaul download ftp://user:password@example.com/pub/file.bin --dir ./downloads
+$ shaul download ftp://user:password@example.com/pub/ --dir ./downloads
 
 # ED2K：先登记服务器，再下载 ed2k:// 文件链接
 $ shaul ed2k add-server 'ed2k://|server|1.2.3.4|4661|/'

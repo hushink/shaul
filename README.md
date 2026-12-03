@@ -125,8 +125,9 @@ $ shaul download https://modelscope.cn/models/org/repo
 $ shaul download 'magnet:?xt=urn:btih:<info-hash>&dn=example'
 $ shaul download ./example.torrent --include '*.mkv' --dir ./media
 
-# FTP
+# FTP; a URL ending in / downloads the directory recursively
 $ shaul download ftp://user:password@example.com/pub/file.bin --dir ./downloads
+$ shaul download ftp://user:password@example.com/pub/ --dir ./downloads
 
 # ED2K: register a server, then download an ed2k:// file link
 $ shaul ed2k add-server 'ed2k://|server|1.2.3.4|4661|/'
