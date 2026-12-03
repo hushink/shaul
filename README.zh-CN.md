@@ -269,8 +269,9 @@ DASH 链接用 `--include`/`--exclude` 选择变体或 Representation。
   应答。
 - 服务器来自 `[ed2k]` 配置（`servers` / `server_list`），不内置任何服务器。
   `shaul ed2k add-server` 与 `shaul ed2k update-serverlist` 显式管理列表。
-- 仅 IPv4 与出站连接：不能直连 LowID peer；暂不支持 Kad、UDP 源查询、混淆层、
-  文件数据传输压缩与 IPv6。
+- 仅 IPv4。配置可达监听端口时通过服务器回调连接 LowID peer；SX2 提供 peer
+  user hash 时支持 eMule CryptLayer 混淆。暂不支持 Kad、UDP 源查询、服务器连接
+  的 DH 混淆、文件数据传输压缩与 IPv6。
 
 ### 校验与后处理
 

@@ -46,6 +46,24 @@ const AICH_HASHSET_TIMEOUT_SECS: u64 = 5;
 /// discovered through source exchange.
 const MAX_ED2K_SOURCES: usize = 512;
 
+/// A directly dialable peer, optionally with the SX2 data needed to obfuscate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct DirectSource {
+    address: SocketAddrV4,
+    user_hash: Option<[u8; 16]>,
+    crypt_options: Option<u8>,
+}
+
+impl DirectSource {
+    fn plain(address: SocketAddrV4) -> Self {
+        Self {
+            address,
+            user_hash: None,
+            crypt_options: None,
+        }
+    }
+}
+
 /// A LowID source that can only be reached through a server callback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct LowIdSource {
@@ -111,6 +129,17 @@ impl Ed2kBackend {
         }
     }
 
+    /// Returns the peer's user hash when this source advertises CryptLayer
+    /// support and obfuscation is enabled.
+    fn obfuscation_hash(&self, source: &DirectSource) -> Option<[u8; 16]> {
+        if !self.config.obfuscation {
+            return None;
+        }
+        let hash = source.user_hash?;
+        let options = source.crypt_options?;
+        (options & 0x01 != 0).then_some(hash)
+    }
+
     fn configured_servers(&self) -> Vec<SocketAddrV4> {
         let mut servers = Vec::new();
         let mut seen = HashSet::new();
@@ -151,14 +180,14 @@ impl Ed2kBackend {
         metadata: &Ed2kMetadata,
         options: &ResolvedOptions,
         cancel: &CancellationToken,
-    ) -> Result<(Vec<SocketAddrV4>, Vec<LowIdSource>)> {
+    ) -> Result<(Vec<DirectSource>, Vec<LowIdSource>)> {
         let mut sources = Vec::new();
         let mut low_sources = Vec::new();
         let mut seen = HashSet::new();
         let mut seen_low = HashSet::new();
         for source in &metadata.sources {
             if seen.insert(*source) {
-                sources.push(*source);
+                sources.push(DirectSource::plain(*source));
             }
         }
 
@@ -175,7 +204,7 @@ impl Ed2kBackend {
             match self.query_server(server, metadata, options).await {
                 Ok((found, low)) => {
                     for source in found {
-                        if seen.insert(source) {
+                        if seen.insert(source.address) {
                             sources.push(source);
                         }
                     }
@@ -215,7 +244,7 @@ impl Ed2kBackend {
         server: SocketAddrV4,
         metadata: &Ed2kMetadata,
         options: &ResolvedOptions,
-    ) -> Result<(Vec<SocketAddrV4>, Vec<LowIdSource>)> {
+    ) -> Result<(Vec<DirectSource>, Vec<LowIdSource>)> {
         let mut session = ServerSession::connect_with_proxy(
             server,
             self.server_config(0),
@@ -237,7 +266,7 @@ impl Ed2kBackend {
         for entry in entries {
             if let Some(address) = entry.socket_addr() {
                 if address.port() != 0 {
-                    direct.push(address);
+                    direct.push(DirectSource::plain(address));
                 }
             } else {
                 low.push(LowIdSource {
@@ -252,7 +281,7 @@ impl Ed2kBackend {
     #[allow(clippy::too_many_arguments)]
     async fn download_from_peer(
         &self,
-        source: SocketAddrV4,
+        source: DirectSource,
         metadata: &Ed2kMetadata,
         request: &DownloadRequest,
         temp_file: &Path,
@@ -269,26 +298,33 @@ impl Ed2kBackend {
             .acquire_owned()
             .await
             .map_err(|_| backend_error("ED2K peer limiter is closed".to_string()))?;
+        let address = source.address;
         let mut session = PeerSession::connect_with_proxy(
-            source,
+            address,
             self.peer_config(0, 0),
             request.options.proxy.as_ref(),
             &request.options.no_proxy,
         )
         .await
-        .map_err(|error| backend_error(format!("peer {source}: {error}")))?;
+        .map_err(|error| backend_error(format!("peer {address}: {error}")))?;
+        if let Some(hash) = self.obfuscation_hash(&source) {
+            session
+                .enable_obfuscation(hash)
+                .await
+                .map_err(|error| backend_error(format!("peer {address}: {error}")))?;
+        }
         session.enable_source_exchange(*metadata.hash.as_bytes(), source_sink.clone());
         session
             .handshake()
             .await
-            .map_err(|error| backend_error(format!("peer {source}: {error}")))?;
+            .map_err(|error| backend_error(format!("peer {address}: {error}")))?;
         session
             .wait_for_upload_slot(*metadata.hash.as_bytes())
             .await
-            .map_err(|error| backend_error(format!("peer {source}: {error}")))?;
+            .map_err(|error| backend_error(format!("peer {address}: {error}")))?;
         self.download_from_session(
             &mut session,
-            &source.to_string(),
+            &address.to_string(),
             metadata,
             request,
             temp_file,
@@ -755,8 +791,9 @@ impl DownloadBackend for Ed2kBackend {
         let (direct_sources, low_sources) = self
             .collect_sources(&metadata, &request.options, &request.cancel)
             .await?;
-        let mut sources: VecDeque<SocketAddrV4> = direct_sources.into();
-        let mut known: HashSet<SocketAddrV4> = sources.iter().copied().collect();
+        let mut sources: VecDeque<DirectSource> = direct_sources.into();
+        let mut known: HashSet<SocketAddrV4> =
+            sources.iter().map(|source| source.address).collect();
         let mut low_sources: VecDeque<LowIdSource> = low_sources.into();
         let mut known_low: HashSet<LowIdSource> = low_sources.iter().copied().collect();
         let source_sink = SourceSink::default();
@@ -767,7 +804,7 @@ impl DownloadBackend for Ed2kBackend {
             .map(|rate| Arc::new(RateLimiter::new(rate)));
         let worker_limit = sources.len().min(self.peer_limit()).min(part_total);
         if worker_limit > 1 {
-            let parallel: Vec<SocketAddrV4> = sources.drain(..worker_limit).collect();
+            let parallel: Vec<DirectSource> = sources.drain(..worker_limit).collect();
             let mut chunks = vec![Vec::new(); worker_limit];
             for index in 0..part_total {
                 chunks[index % worker_limit].push(index);
@@ -871,18 +908,30 @@ impl DownloadBackend for Ed2kBackend {
                             )]));
                         }
                         Err(error) => {
-                            tracing::warn!(%source, %error, "ED2K AICH verification failed");
+                            tracing::warn!(
+                                peer = %source.address,
+                                %error,
+                                "ED2K AICH verification failed"
+                            );
                             last_error = Some(error);
                         }
                     },
                     Err(error) => {
-                        tracing::warn!(%source, %error, "ED2K file verification failed");
+                        tracing::warn!(
+                            peer = %source.address,
+                            %error,
+                            "ED2K file verification failed"
+                        );
                         last_error = Some(error);
                     }
                 },
                 Err(error) if error.is_cancelled() => return Err(error),
                 Err(error) => {
-                    tracing::warn!(%source, %error, "ED2K peer attempt failed");
+                    tracing::warn!(
+                        peer = %source.address,
+                        %error,
+                        "ED2K peer attempt failed"
+                    );
                     reuse_existing = true;
                     last_error = Some(error);
                 }
@@ -960,7 +1009,7 @@ impl DownloadBackend for Ed2kBackend {
 fn enqueue_discovered_sources(
     sink: &SourceSink,
     file_hash: &[u8; 16],
-    sources: &mut VecDeque<SocketAddrV4>,
+    sources: &mut VecDeque<DirectSource>,
     known: &mut HashSet<SocketAddrV4>,
     low_sources: &mut VecDeque<LowIdSource>,
     known_low: &mut HashSet<LowIdSource>,
@@ -979,7 +1028,11 @@ fn enqueue_discovered_sources(
                         %address,
                         "discovered an ED2K source through source exchange"
                     );
-                    sources.push_back(address);
+                    sources.push_back(DirectSource {
+                        address,
+                        user_hash: entry.user_hash,
+                        crypt_options: entry.crypt_options,
+                    });
                 }
                 continue;
             }
@@ -1693,6 +1746,36 @@ mod tests {
     }
 
     #[test]
+    fn only_obfuscates_sources_that_advertise_support() {
+        let source = DirectSource {
+            address: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4662),
+            user_hash: Some([0x42; 16]),
+            crypt_options: Some(0x03),
+        };
+        let backend = Ed2kBackend::new(&Ed2kConfig::default());
+        assert_eq!(backend.obfuscation_hash(&source), Some([0x42; 16]));
+
+        let unsupported = DirectSource {
+            crypt_options: Some(0x02),
+            ..source
+        };
+        assert_eq!(backend.obfuscation_hash(&unsupported), None);
+        let unknown = DirectSource {
+            crypt_options: None,
+            ..source
+        };
+        assert_eq!(backend.obfuscation_hash(&unknown), None);
+        let no_hash = DirectSource {
+            user_hash: None,
+            ..source
+        };
+        assert_eq!(backend.obfuscation_hash(&no_hash), None);
+
+        let disabled = Ed2kBackend::new(&Ed2kConfig::builder().obfuscation(false).build());
+        assert_eq!(disabled.obfuscation_hash(&source), None);
+    }
+
+    #[test]
     fn supports_only_ed2k_custom_resources() {
         let backend = Ed2kBackend::new(&Ed2kConfig::default());
         assert_eq!(backend.name(), "ed2k");
@@ -2006,6 +2089,89 @@ mod tests {
         (address, handle)
     }
 
+    async fn serve_obfuscated_peer(
+        stream: TcpStream,
+        data: Arc<Vec<u8>>,
+        hash: [u8; 16],
+        target_user_hash: [u8; 16],
+    ) {
+        let mut stream = crate::crypt::CryptStream::new(stream);
+        assert!(stream.accept_obfuscated(target_user_hash).await.unwrap());
+        let hello = stream.read_packet().await.unwrap();
+        assert_eq!(hello.opcode, opcode::HELLO);
+        stream
+            .write_packet(
+                &build_hello_answer(&HelloAnswer {
+                    user_hash: [3; 16],
+                    client_id: 0x0102_0304,
+                    tcp_port: 4662,
+                    tags: Vec::new(),
+                    server_ip: Ipv4Addr::LOCALHOST,
+                    server_port: 4661,
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let info = stream.read_packet().await.unwrap();
+        assert_eq!(info.opcode, opcode::EMULE_INFO);
+        stream.write_packet(&emule_answer()).await.unwrap();
+
+        let start = stream.read_packet().await.unwrap();
+        assert_eq!(start.opcode, opcode::START_UPLOAD_REQ);
+        stream
+            .write_packet(&Packet::new(
+                PROTOCOL_EDONKEY,
+                opcode::ACCEPT_UPLOAD_REQ,
+                Vec::new(),
+            ))
+            .await
+            .unwrap();
+
+        let hashset = stream.read_packet().await.unwrap();
+        assert_eq!(hashset.opcode, opcode::HASHSET_REQUEST);
+        let part_hashes: Vec<[u8; 16]> = (0..part_count(data.len() as u64))
+            .map(|index| {
+                let start = index as usize * PART_SIZE as usize;
+                let end = (start + PART_SIZE as usize).min(data.len());
+                *md4_bytes(&data[start..end]).as_bytes()
+            })
+            .collect();
+        let mut answer = Vec::from(hash);
+        answer.extend_from_slice(&(part_hashes.len() as u16).to_le_bytes());
+        for part in &part_hashes {
+            answer.extend_from_slice(part);
+        }
+        stream
+            .write_packet(&Packet::new(
+                PROTOCOL_EDONKEY,
+                opcode::HASHSET_ANSWER,
+                answer,
+            ))
+            .await
+            .unwrap();
+
+        while let Ok(request) = stream.read_packet().await {
+            if request.protocol == PROTOCOL_EDONKEY && request.opcode == opcode::REQUEST_PARTS {
+                let start =
+                    u32::from_le_bytes(request.payload[16..20].try_into().unwrap()) as usize;
+                let end = u32::from_le_bytes(request.payload[28..32].try_into().unwrap()) as usize;
+                let mut payload = Vec::from(hash);
+                payload.extend_from_slice(&(start as u32).to_le_bytes());
+                payload.extend_from_slice(&(end as u32).to_le_bytes());
+                payload.extend_from_slice(&data[start..end]);
+                stream
+                    .write_packet(&Packet::new(
+                        PROTOCOL_EDONKEY,
+                        opcode::SENDING_PART,
+                        payload,
+                    ))
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
     async fn serve_callback_peer(
         stream: &mut tokio::net::TcpStream,
         data: Arc<Vec<u8>>,
@@ -2114,6 +2280,57 @@ mod tests {
         assert_eq!(written.as_slice(), data.as_slice());
 
         server_handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn downloads_from_an_obfuscated_direct_source() {
+        let data: Vec<u8> = (0..200_000).map(|index| (index % 251) as u8).collect();
+        let data = Arc::new(data);
+        let hash = *hash_bytes(data.as_slice()).as_bytes();
+        let target_user_hash = [0x42; 16];
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = match listener.local_addr().unwrap() {
+            SocketAddr::V4(address) => address,
+            other => panic!("expected IPv4 listener, got {other}"),
+        };
+        let peer_data = Arc::clone(&data);
+        let mock = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            serve_obfuscated_peer(stream, peer_data, hash, target_user_hash).await;
+        });
+
+        let core = CoreConfig::default();
+        let backend = Ed2kBackend::new(&Ed2kConfig::default());
+        let dir = tempdir().unwrap();
+        let request = download_request(
+            &core,
+            dir.path(),
+            resource(data.as_slice()),
+            CancellationToken::new(),
+        );
+        let metadata = parse_metadata(&request.resource.metadata).unwrap();
+        let temp_file = dir.path().join("data.part");
+        backend
+            .download_from_peer(
+                DirectSource {
+                    address,
+                    user_hash: Some(target_user_hash),
+                    crypt_options: Some(0x01),
+                },
+                &metadata,
+                &request,
+                &temp_file,
+                "sample.bin",
+                false,
+                None,
+                None,
+                None,
+                &SourceSink::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&temp_file).unwrap(), data.as_slice());
+        mock.await.unwrap();
     }
 
     #[tokio::test]

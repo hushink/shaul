@@ -302,6 +302,9 @@ pub fn apply_env(config: &mut Config) -> Result<()> {
     if let Some(value) = env_parse::<u64>("SHAUL_ED2K_CALLBACK_TIMEOUT_SECS")? {
         config.ed2k.callback_timeout_secs = value;
     }
+    if let Some(value) = env_parse::<bool>("SHAUL_ED2K_OBFUSCATION")? {
+        config.ed2k.obfuscation = value;
+    }
     Ok(())
 }
 
@@ -397,6 +400,7 @@ pub fn get_value(config: &Config, key: &str) -> Result<String> {
         "ed2k.callback" => config.ed2k.callback.to_string(),
         "ed2k.listen_port" => config.ed2k.listen_port.to_string(),
         "ed2k.callback_timeout_secs" => config.ed2k.callback_timeout_secs.to_string(),
+        "ed2k.obfuscation" => config.ed2k.obfuscation.to_string(),
         "state_dir" => config
             .state_dir
             .as_ref()
@@ -570,6 +574,7 @@ pub fn set_value(config: &mut Config, key: &str, value: &str) -> Result<()> {
         "ed2k.callback" => config.ed2k.callback = parse_value(value)?,
         "ed2k.listen_port" => config.ed2k.listen_port = parse_value(value)?,
         "ed2k.callback_timeout_secs" => config.ed2k.callback_timeout_secs = parse_value(value)?,
+        "ed2k.obfuscation" => config.ed2k.obfuscation = parse_value(value)?,
         "state_dir" => {
             config.state_dir = if value.trim().is_empty() {
                 None
@@ -770,6 +775,8 @@ struct PartialEd2k {
     listen_port: Option<u16>,
     #[serde(default)]
     callback_timeout_secs: Option<u64>,
+    #[serde(default)]
+    obfuscation: Option<bool>,
 }
 
 impl PartialConfig {
@@ -940,6 +947,9 @@ impl PartialConfig {
             }
             if let Some(value) = ed2k.callback_timeout_secs {
                 config.ed2k.callback_timeout_secs = value;
+            }
+            if let Some(value) = ed2k.obfuscation {
+                config.ed2k.obfuscation = value;
             }
         }
         if let Some(value) = self.state_dir {
@@ -1180,6 +1190,14 @@ verify_aich = false
             get_value(&config, "ed2k.callback_timeout_secs").unwrap(),
             "90"
         );
+    }
+
+    #[test]
+    fn gets_and_sets_ed2k_obfuscation() {
+        let mut config = Config::default();
+        set_value(&mut config, "ed2k.obfuscation", "false").unwrap();
+        assert_eq!(get_value(&config, "ed2k.obfuscation").unwrap(), "false");
+        assert!(!config.ed2k.obfuscation);
     }
 
     #[test]

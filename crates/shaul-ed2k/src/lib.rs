@@ -3,7 +3,8 @@
 //! The backend is intentionally download-only: it never shares, seeds or
 //! serves file data, and refuses upload requests from peers. LowID peers are
 //! reached through server callbacks when the configured listener port is
-//! reachable from the internet.
+//! reachable from the internet. Peer TCP streams support eMule CryptLayer
+//! obfuscation when the source exchange entry carries the peer's user hash.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -16,6 +17,8 @@ pub mod backend;
 pub mod callback;
 /// ED2K backend configuration.
 pub mod config;
+/// eMule CryptLayer obfuscation for peer streams.
+pub mod crypt;
 /// ED2K hashing and AICH Base32 helpers.
 pub mod hash;
 /// Parsing of `ed2k://` file, server and server-list links.

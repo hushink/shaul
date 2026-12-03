@@ -31,6 +31,11 @@ server, and never sends source-exchange answers.
   inbound connection the LowID peer opens in response. Callbacks require a TCP
   port that is reachable from the internet; behind NAT without port forwarding
   the server assigns LowID and the callback attempt is skipped.
+- eMule CryptLayer obfuscation for peer TCP connections: when an SX2 source
+  carries the peer's user hash and advertises crypt support, the client
+  performs the RC4 handshake before `OP_HELLO`. Inbound obfuscated connections
+  (including callbacks) are detected and accepted, and peers that require
+  encryption are rejected on plain connections.
 
 ## Usage
 
@@ -65,7 +70,8 @@ CLI owns the `[ed2k]` table in `config.toml` and maps it to this type.
   `listen_port` (zero picks an ephemeral port) is reachable.
 - Server and peer TCP connections honor `network.proxy` / `no_proxy`
   (`http://` CONNECT or `socks5://`) and the global/task bandwidth limits.
-- Kad, UDP source queries, obfuscation, IPv6 and seeding are not implemented.
+- Kad, UDP source queries, IPv6, server-connection DH obfuscation and seeding
+  are not implemented.
 - Peers may send zlib-compressed file parts; both `OP_COMPRESSEDPART` variants
   are decompressed and verified. This client never sends compressed data.
 - Servers are never bundled or fetched automatically; use

@@ -290,9 +290,11 @@ HTTPS URLs also accept `/tree/<rev>`, `/blob/<rev>/<path>` and
 - Servers come from `[ed2k]` configuration (`servers` / `server_list`) and are
   never bundled. `shaul ed2k add-server` and `shaul ed2k update-serverlist`
   manage the list explicitly.
-- IPv4 and outbound connections only: LowID peers cannot be dialled directly,
-  and Kad, UDP source queries, obfuscation, compression of file data and IPv6
-  are not implemented.
+- IPv4 only. LowID peers are reached through server callbacks when a reachable
+  listen port is configured; peer TCP streams support eMule CryptLayer
+  obfuscation when SX2 supplies the peer's user hash. Kad, UDP source queries,
+  server-connection DH obfuscation, compression of file data and IPv6 are not
+  implemented.
 
 ### Integrity and post-processing
 

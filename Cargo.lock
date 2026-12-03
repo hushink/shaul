@@ -3933,6 +3933,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "hex",
+ "md-5",
  "md4",
  "percent-encoding",
  "serde",

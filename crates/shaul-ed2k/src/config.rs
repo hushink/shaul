@@ -34,6 +34,9 @@ pub struct Ed2kConfig {
     pub listen_port: u16,
     /// Seconds to wait for a called-back peer to connect.
     pub callback_timeout_secs: u64,
+    /// Whether to initiate CryptLayer obfuscation for peers whose source
+    /// exchange entry advertises support.
+    pub obfuscation: bool,
 }
 
 impl Default for Ed2kConfig {
@@ -50,6 +53,7 @@ impl Default for Ed2kConfig {
             callback: true,
             listen_port: 0,
             callback_timeout_secs: 30,
+            obfuscation: true,
         }
     }
 }
@@ -141,6 +145,12 @@ impl Ed2kConfigBuilder {
         self
     }
 
+    /// Enables or disables CryptLayer obfuscation for supported peers.
+    pub fn obfuscation(mut self, obfuscation: bool) -> Self {
+        self.config.obfuscation = obfuscation;
+        self
+    }
+
     /// Returns the configured value.
     pub fn build(self) -> Ed2kConfig {
         self.config
@@ -162,6 +172,12 @@ mod tests {
         assert_eq!(config.io_timeout_secs, 60);
         assert!(config.verify_aich);
         assert_eq!(config.client_name, None);
+    }
+
+    #[test]
+    fn obfuscation_defaults_on_and_builds() {
+        assert!(Ed2kConfig::default().obfuscation);
+        assert!(!Ed2kConfig::builder().obfuscation(false).build().obfuscation);
     }
 
     #[test]

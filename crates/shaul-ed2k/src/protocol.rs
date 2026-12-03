@@ -84,6 +84,54 @@ pub fn default_login_tags(client_name: &str) -> Vec<Tag> {
 pub mod emule_tag_id {
     /// Source-exchange protocol version.
     pub const SOURCE_EXCHANGE: u8 = 0x23;
+    /// Miscellaneous capability flags, including CryptLayer support.
+    pub const MISCOPTIONS2: u8 = 0xFE;
+}
+
+/// `MISCOPTIONS2` capability bits used by this crate.
+pub mod misc_options2 {
+    /// The client supports CryptLayer obfuscation.
+    pub const SUPPORTS_CRYPT_LAYER: u32 = 1 << 7;
+    /// The client prefers CryptLayer obfuscation.
+    pub const REQUESTS_CRYPT_LAYER: u32 = 1 << 8;
+    /// The client refuses unencrypted peer connections.
+    pub const REQUIRES_CRYPT_LAYER: u32 = 1 << 9;
+    /// The client supports source exchange version 2.
+    pub const SUPPORTS_SOURCE_EXCHANGE2: u32 = 1 << 10;
+}
+
+/// Capability flags advertised in `MISCOPTIONS2`.
+pub const DEFAULT_MISCOPTIONS2: u32 = misc_options2::SUPPORTS_CRYPT_LAYER
+    | misc_options2::REQUESTS_CRYPT_LAYER
+    | misc_options2::SUPPORTS_SOURCE_EXCHANGE2;
+
+/// CryptLayer capabilities reported by a peer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CryptOptions {
+    /// The peer supports obfuscation.
+    pub supports: bool,
+    /// The peer prefers obfuscation.
+    pub requests: bool,
+    /// The peer refuses unencrypted connections.
+    pub requires: bool,
+}
+
+/// Reads the peer's CryptLayer bits from its `MISCOPTIONS2` tag.
+pub fn parse_crypt_options(tags: &[Tag]) -> CryptOptions {
+    let mut options = CryptOptions::default();
+    for tag in tags {
+        if tag.name != TagName::Id(emule_tag_id::MISCOPTIONS2) {
+            continue;
+        }
+        let TagValue::U32(value) = &tag.value else {
+            continue;
+        };
+        options.supports = value & misc_options2::SUPPORTS_CRYPT_LAYER != 0;
+        options.requests = value & misc_options2::REQUESTS_CRYPT_LAYER != 0;
+        options.requires = value & misc_options2::REQUIRES_CRYPT_LAYER != 0;
+        break;
+    }
+    options
 }
 
 /// Source-exchange protocol version advertised to peers.
@@ -105,13 +153,19 @@ pub fn default_hello_tags(client_name: &str) -> Vec<Tag> {
 
 /// Tags sent with eMule info: only capabilities this crate implements.
 ///
-/// Compression, obfuscation, secure identification and credits are
-/// deliberately not advertised.
+/// Compression, secure identification and credits are deliberately not
+/// advertised.
 pub fn default_emule_tags() -> Vec<Tag> {
-    vec![Tag {
-        name: TagName::Id(emule_tag_id::SOURCE_EXCHANGE),
-        value: TagValue::U32(SOURCE_EXCHANGE_VERSION),
-    }]
+    vec![
+        Tag {
+            name: TagName::Id(emule_tag_id::SOURCE_EXCHANGE),
+            value: TagValue::U32(SOURCE_EXCHANGE_VERSION),
+        },
+        Tag {
+            name: TagName::Id(emule_tag_id::MISCOPTIONS2),
+            value: TagValue::U32(DEFAULT_MISCOPTIONS2),
+        },
+    ]
 }
 
 /// The client ID assigned by a server.
@@ -1930,6 +1984,37 @@ mod tests {
         assert!(parse_aich_answer(&root_entry, false).is_err());
 
         assert!(parse_aich_answer(&payload[..payload.len() - 1], true).is_err());
+    }
+
+    #[test]
+    fn advertises_and_parses_crypt_layer_capabilities() {
+        let tags = default_emule_tags();
+        let misc = tags
+            .iter()
+            .find(|tag| tag.name == TagName::Id(emule_tag_id::MISCOPTIONS2))
+            .expect("MISCOPTIONS2 tag");
+        assert!(matches!(
+            &misc.value,
+            TagValue::U32(value) if *value == DEFAULT_MISCOPTIONS2
+        ));
+        let options = parse_crypt_options(&tags);
+        assert!(options.supports);
+        assert!(options.requests);
+        assert!(!options.requires);
+
+        let requires = vec![Tag {
+            name: TagName::Id(emule_tag_id::MISCOPTIONS2),
+            value: TagValue::U32(misc_options2::REQUIRES_CRYPT_LAYER),
+        }];
+        assert_eq!(
+            parse_crypt_options(&requires),
+            CryptOptions {
+                supports: false,
+                requests: false,
+                requires: true,
+            }
+        );
+        assert_eq!(parse_crypt_options(&[]), CryptOptions::default());
     }
 
     #[test]

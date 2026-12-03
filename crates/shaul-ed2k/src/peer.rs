@@ -11,19 +11,20 @@ use thiserror::Error;
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
+use crate::crypt::CryptStream;
 use crate::hash::BLOCK_SIZE;
 use crate::protocol::{
-    AichAnswerParse, EmuleInfo, FileIdentifier, HashsetAnswer2, Hello, HelloAnswer, MessageError,
-    SOURCE_EXCHANGE2_MIN_VERSION, SourceExchangeAnswer, aich_request, build_emule_info,
-    build_hello, build_hello_answer, default_emule_tags, default_hello_tags, emule_tag_id,
-    file_req_ans_no_file, hashset_request, hashset_request2, parse_aich_answer,
-    parse_compressed_part_32, parse_compressed_part_64, parse_emule_info, parse_hashset_answer,
-    parse_hashset_answer2, parse_hello, parse_hello_answer, parse_sending_part_32,
-    parse_sending_part_64, parse_sources_answer2, request_parts_32, request_parts_64,
-    request_sources2, start_upload_request,
+    AichAnswerParse, CryptOptions, EmuleInfo, FileIdentifier, HashsetAnswer2, Hello, HelloAnswer,
+    MessageError, SOURCE_EXCHANGE2_MIN_VERSION, SourceExchangeAnswer, aich_request,
+    build_emule_info, build_hello, build_hello_answer, default_emule_tags, default_hello_tags,
+    emule_tag_id, file_req_ans_no_file, hashset_request, hashset_request2, parse_aich_answer,
+    parse_compressed_part_32, parse_compressed_part_64, parse_crypt_options, parse_emule_info,
+    parse_hashset_answer, parse_hashset_answer2, parse_hello, parse_hello_answer,
+    parse_sending_part_32, parse_sending_part_64, parse_sources_answer2, request_parts_32,
+    request_parts_64, request_sources2, start_upload_request,
 };
 use crate::tags::{TagName, TagValue};
-use crate::wire::{self, PROTOCOL_EDONKEY, PROTOCOL_EMULE, Packet, WireError, opcode};
+use crate::wire::{PROTOCOL_EDONKEY, PROTOCOL_EMULE, Packet, WireError, opcode};
 
 /// eMule protocol version byte sent in `OP_EMULEINFO`.
 const CLIENT_VERSION_BYTE: u8 = 1;
@@ -80,9 +81,10 @@ struct SourceExchangeState {
 
 /// An active TCP session with one peer.
 pub struct PeerSession {
-    stream: TcpStream,
+    stream: CryptStream,
     config: PeerSessionConfig,
     peer_source_exchange_version: Option<u32>,
+    peer_crypt_options: CryptOptions,
     source_exchange: Option<SourceExchangeState>,
 }
 
@@ -127,11 +129,35 @@ impl PeerSession {
         };
         let _ = stream.set_nodelay(true);
         Ok(Self {
-            stream,
+            stream: CryptStream::new(stream),
             config,
             peer_source_exchange_version: None,
+            peer_crypt_options: CryptOptions::default(),
             source_exchange: None,
         })
+    }
+
+    /// CryptLayer capabilities reported by the peer.
+    pub fn peer_crypt_options(&self) -> CryptOptions {
+        self.peer_crypt_options
+    }
+
+    /// Performs eMule's client-to-client obfuscation handshake before the ED2K
+    /// hello.
+    ///
+    /// Call this after connecting and before [`PeerSession::handshake`]. The
+    /// target hash is the peer's user hash, normally learned from SX2.
+    pub async fn enable_obfuscation(
+        &mut self,
+        target_user_hash: [u8; 16],
+    ) -> Result<(), PeerError> {
+        timeout(
+            self.config.connect_timeout,
+            self.stream.enable_outgoing(target_user_hash),
+        )
+        .await
+        .map_err(|_| PeerError::Timeout("performing the obfuscation handshake"))??;
+        Ok(())
     }
 
     /// Wraps a TCP stream accepted by a callback listener.
@@ -141,16 +167,19 @@ impl PeerSession {
     pub fn accept(stream: TcpStream, config: PeerSessionConfig) -> Self {
         let _ = stream.set_nodelay(true);
         Self {
-            stream,
+            stream: CryptStream::new(stream),
             config,
             peer_source_exchange_version: None,
+            peer_crypt_options: CryptOptions::default(),
             source_exchange: None,
         }
     }
 
-    /// Completes an inbound handshake: reads the peer's hello, then answers
-    /// with `OP_EMULEINFO` and `OP_HELLOANSWER`.
+    /// Completes an inbound handshake: detects optional CryptLayer
+    /// obfuscation, reads the peer's hello, then answers with `OP_EMULEINFO`
+    /// and `OP_HELLOANSWER`.
     pub async fn handshake_inbound(&mut self) -> Result<Hello, PeerError> {
+        self.stream.accept_obfuscated(self.config.user_hash).await?;
         let hello = loop {
             let packet = self.read().await?;
             if packet.protocol == PROTOCOL_EDONKEY && packet.opcode == opcode::HELLO {
@@ -371,17 +400,14 @@ impl PeerSession {
     }
 
     async fn send(&mut self, packet: &Packet) -> Result<(), PeerError> {
-        timeout(
-            self.config.io_timeout,
-            wire::write_packet(&mut self.stream, packet),
-        )
-        .await
-        .map_err(|_| PeerError::Timeout("writing to the peer"))??;
+        timeout(self.config.io_timeout, self.stream.write_packet(packet))
+            .await
+            .map_err(|_| PeerError::Timeout("writing to the peer"))??;
         Ok(())
     }
 
     async fn read(&mut self) -> Result<Packet, PeerError> {
-        timeout(self.config.io_timeout, wire::read_packet(&mut self.stream))
+        timeout(self.config.io_timeout, self.stream.read_packet())
             .await
             .map_err(|_| PeerError::Timeout("reading from the peer"))?
             .map_err(PeerError::Wire)
@@ -461,6 +487,10 @@ impl PeerSession {
                 self.peer_source_exchange_version = Some(version);
             }
         }
+        self.peer_crypt_options = parse_crypt_options(&info.tags);
+        if self.peer_crypt_options.requires && !self.stream.is_encrypted() {
+            return Err(PeerError::CryptRequired);
+        }
 
         let supported = self.supports_source_exchange2();
         let Some(state) = self.source_exchange.as_mut() else {
@@ -528,6 +558,9 @@ pub enum PeerError {
     /// A direct or proxied connection could not be established.
     #[error("connection error: {0}")]
     Connect(String),
+    /// The peer requires CryptLayer obfuscation on a plain connection.
+    #[error("the peer requires crypt layer obfuscation")]
+    CryptRequired,
     /// The peer sent data outside the requested range.
     #[error("unexpected part range {start}..{end}")]
     UnexpectedRange {
@@ -782,6 +815,111 @@ mod tests {
             .unwrap();
         assert_eq!(part, data);
         drop(session);
+        mock.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejects_a_peer_requiring_obfuscation_on_a_plain_stream() {
+        let (address, mock) = spawn_peer(|mut stream| async move {
+            let _hello = wire::read_packet(&mut stream).await.unwrap();
+            wire::write_packet(&mut stream, &build_hello_answer(&hello_answer()).unwrap())
+                .await
+                .unwrap();
+            let _info = wire::read_packet(&mut stream).await.unwrap();
+            let requires = build_emule_info(
+                &EmuleInfo {
+                    client_version: 1,
+                    protocol_version: 1,
+                    tags: vec![crate::tags::Tag {
+                        name: crate::tags::TagName::Id(crate::protocol::emule_tag_id::MISCOPTIONS2),
+                        value: crate::tags::TagValue::U32(
+                            crate::protocol::misc_options2::REQUIRES_CRYPT_LAYER,
+                        ),
+                    }],
+                },
+                true,
+            )
+            .unwrap();
+            wire::write_packet(&mut stream, &requires).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        })
+        .await;
+
+        let mut session = PeerSession::connect(address, config([1; 16]))
+            .await
+            .unwrap();
+        session.handshake().await.unwrap();
+        let error = session.wait_for_upload_slot(HASH).await.unwrap_err();
+        assert!(matches!(error, PeerError::CryptRequired));
+        drop(session);
+        mock.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn initiates_an_obfuscated_peer_handshake() {
+        let target_hash = [0x42; 16];
+        let (address, mock) = spawn_peer(move |stream| async move {
+            let mut stream = CryptStream::new(stream);
+            assert!(stream.accept_obfuscated(target_hash).await.unwrap());
+            let hello = stream.read_packet().await.unwrap();
+            assert_eq!(hello.opcode, opcode::HELLO);
+            stream
+                .write_packet(&build_hello_answer(&hello_answer()).unwrap())
+                .await
+                .unwrap();
+            let info = stream.read_packet().await.unwrap();
+            assert_eq!(info.protocol, PROTOCOL_EMULE);
+            assert_eq!(info.opcode, opcode::EMULE_INFO);
+            stream.write_packet(&emule_answer()).await.unwrap();
+        })
+        .await;
+
+        let mut session = PeerSession::connect(address, config([9; 16]))
+            .await
+            .unwrap();
+        session.enable_obfuscation(target_hash).await.unwrap();
+        assert!(session.stream.is_encrypted());
+        session.handshake().await.unwrap();
+        drop(session);
+        mock.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn accepts_an_obfuscated_inbound_peer_handshake() {
+        let own_hash = [7; 16];
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mock = tokio::spawn(async move {
+            let stream = TcpStream::connect(address).await.unwrap();
+            let mut stream = CryptStream::new(stream);
+            stream.enable_outgoing(own_hash).await.unwrap();
+            let hello = Hello {
+                user_hash: [4; 16],
+                client_id: 0x0012_3456,
+                tcp_port: 4662,
+                tags: vec![],
+                server_ip: Ipv4Addr::LOCALHOST,
+                server_port: 4661,
+            };
+            stream
+                .write_packet(&build_hello(&hello).unwrap())
+                .await
+                .unwrap();
+            let info = stream.read_packet().await.unwrap();
+            assert_eq!(info.protocol, PROTOCOL_EMULE);
+            assert_eq!(info.opcode, opcode::EMULE_INFO);
+            let answer = stream.read_packet().await.unwrap();
+            assert_eq!(answer.opcode, opcode::HELLO_ANSWER);
+            assert_eq!(parse_hello_answer(&answer.payload).unwrap().tcp_port, 45555);
+        });
+
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut config = config(own_hash);
+        config.tcp_port = 45555;
+        let mut session = PeerSession::accept(stream, config);
+        let hello = session.handshake_inbound().await.unwrap();
+        assert_eq!(hello.client_id, 0x0012_3456);
+        assert!(session.stream.is_encrypted());
         mock.await.unwrap();
     }
 
