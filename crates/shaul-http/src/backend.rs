@@ -1535,11 +1535,14 @@ impl HttpBackend {
                 .await
             {
                 Ok(()) => {
-                    let _guard = checkpoint_lock.lock().await;
                     // Make the bytes durable before the sidecar claims them.
+                    // sync_all only needs the file handle, so run it before
+                    // taking the checkpoint lock that serializes manifest
+                    // writes across segment workers.
                     part.sync_all()
                         .await
                         .map_err(|error| FetchError::Fatal(Error::Io(error)))?;
+                    let _guard = checkpoint_lock.lock().await;
                     let snapshot = {
                         let mut state = resume_state.lock().await;
                         if let Some(entry) = state.files.get_mut(key) {
