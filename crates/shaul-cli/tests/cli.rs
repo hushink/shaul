@@ -385,6 +385,44 @@ fn config_show_redacts_proxy_credentials() {
 }
 
 #[test]
+fn config_show_redacts_backend_credentials_and_custom_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_config(
+        &dir,
+        r#"[network]
+proxy = "http://user:network-secret@127.0.0.1:8080"
+[hub]
+hf_endpoint = "https://user:hub-secret@mirror.example"
+modelscope_endpoint = "https://user:ms-secret@ms.example/path?token=ms-query-secret"
+[bt]
+proxy = "socks5://user:bt-secret@127.0.0.1:1080"
+[ed2k]
+server_list_url = "https://user:ed2k-secret@ed2k.example/list.met?token=ed2k-query-secret"
+[headers]
+X-Company-Secret = "header-secret"
+Accept-Language = "en"
+"#,
+    );
+    let output = run(shaul().args(["--config", path.to_str().unwrap(), "config", "show"]));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for secret in [
+        "network-secret",
+        "hub-secret",
+        "ms-secret",
+        "ms-query-secret",
+        "bt-secret",
+        "ed2k-secret",
+        "ed2k-query-secret",
+        "header-secret",
+    ] {
+        assert!(!stdout.contains(secret), "{secret} leaked: {stdout}");
+    }
+    assert!(stdout.contains("redacted"), "{stdout}");
+    assert!(stdout.contains("Accept-Language"), "{stdout}");
+    assert!(stdout.contains("\"en\""), "{stdout}");
+}
+
+#[test]
 fn config_set_redacts_sensitive_values() {
     let dir = tempfile::tempdir().unwrap();
     let path = write_config(&dir, "");

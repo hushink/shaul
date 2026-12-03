@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use clap::{CommandFactory, Parser};
 use shaul::{
-    Config, DownloadEngine, Error, Link, Result, TaskId, TaskState, is_sensitive_header_name,
+    Config, DownloadEngine, Error, Link, Result, TaskId, TaskState, is_cross_origin_safe_header,
 };
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
@@ -538,32 +538,17 @@ fn command_config(config: &Config, path: &Path, args: ConfigArgs, json: bool) ->
         }
         ConfigCmd::Get { key } => {
             if let Some(name) = key.strip_prefix("headers.")
-                && is_sensitive_header_name(name)
+                && !is_cross_origin_safe_header(name)
             {
                 println!("<redacted>");
                 return Ok(());
             }
             let value = config::get_value(config, &key)?;
-            if key == "network.proxy" {
-                println!("{}", redact_proxy(&value));
-            } else {
-                println!("{value}");
-            }
+            println!("{}", redact_config_value(&key, &value));
         }
         ConfigCmd::Set { key, value } => {
             config_edit::set_value(path, &key, &value)?;
-            let shown = if let Some(name) = key.strip_prefix("headers.") {
-                if is_sensitive_header_name(name) {
-                    "<redacted>".to_string()
-                } else {
-                    value.clone()
-                }
-            } else if key == "network.proxy" {
-                redact_proxy(&value)
-            } else {
-                value.clone()
-            };
-            println!("{key} = {shown}");
+            println!("{key} = {}", redact_config_value(&key, &value));
         }
         ConfigCmd::Init { force } => {
             if path.exists() && !force {
@@ -674,11 +659,23 @@ fn redact_proxy(proxy: &str) -> String {
     if proxy.trim().is_empty() {
         return proxy.to_string();
     }
-    let Ok(mut url) = url::Url::parse(proxy) else {
+    let Ok(url) = url::Url::parse(proxy) else {
         return "<redacted>".to_string();
     };
-    if url.username().is_empty() && url.password().is_none() {
-        return proxy.to_string();
+    redact_url(url, proxy)
+}
+
+fn redact_endpoint(endpoint: &str) -> String {
+    let Ok(url) = url::Url::parse(endpoint.trim()) else {
+        return endpoint.to_string();
+    };
+    redact_url(url, endpoint)
+}
+
+fn redact_url(mut url: url::Url, original: &str) -> String {
+    let has_userinfo = !url.username().is_empty() || url.password().is_some();
+    if !has_userinfo && url.query().is_none() {
+        return original.to_string();
     }
     if !url.username().is_empty() {
         let _ = url.set_username("redacted");
@@ -686,16 +683,42 @@ fn redact_proxy(proxy: &str) -> String {
     if url.password().is_some() {
         let _ = url.set_password(Some("redacted"));
     }
+    if url.query().is_some() {
+        url.set_query(Some("redacted=1"));
+    }
     url.to_string()
+}
+
+fn redact_config_value(key: &str, value: &str) -> String {
+    match key {
+        "network.proxy" | "bt.proxy" => redact_proxy(value),
+        "hub.hf_endpoint" | "hub.modelscope_endpoint" | "ed2k.server_list_url" => {
+            redact_endpoint(value)
+        }
+        _ if key.starts_with("headers.") => {
+            if is_cross_origin_safe_header(key.trim_start_matches("headers.")) {
+                value.to_string()
+            } else {
+                "<redacted>".to_string()
+            }
+        }
+        _ => value.to_string(),
+    }
 }
 
 fn redacted_config(config: &Config) -> Config {
     let mut config = config.clone();
-    if let Some(proxy) = &config.network.proxy {
-        config.network.proxy = Some(redact_proxy(proxy));
-    }
+    config.network.proxy = config.network.proxy.as_deref().map(redact_proxy);
+    config.bt.proxy = config.bt.proxy.as_deref().map(redact_proxy);
+    config.hub.hf_endpoint = config.hub.hf_endpoint.as_deref().map(redact_endpoint);
+    config.hub.modelscope_endpoint = config
+        .hub
+        .modelscope_endpoint
+        .as_deref()
+        .map(redact_endpoint);
+    config.ed2k.server_list_url = config.ed2k.server_list_url.as_deref().map(redact_endpoint);
     for (name, value) in &mut config.headers {
-        if is_sensitive_header_name(name) {
+        if !is_cross_origin_safe_header(name) {
             *value = "<redacted>".to_string();
         }
     }
