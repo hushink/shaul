@@ -5,7 +5,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use thiserror::Error;
 
 use crate::tags::{self, Tag, TagError, TagName, TagValue};
-use crate::wire::{PROTOCOL_EDONKEY, PROTOCOL_EMULE, Packet, opcode};
+use crate::wire::{MAX_DECOMPRESSED_SIZE, PROTOCOL_EDONKEY, PROTOCOL_EMULE, Packet, opcode};
 
 /// eDonkey protocol version advertised at server login.
 pub const EDONKEY_VERSION: u32 = 0x3C;
@@ -621,6 +621,58 @@ pub fn parse_sending_part_64(payload: &[u8]) -> Result<SendingPart, MessageError
     parse_sending_part(payload, true)
 }
 
+/// Parses a zlib-compressed `OP_COMPRESSEDPART` payload.
+pub fn parse_compressed_part_32(payload: &[u8]) -> Result<SendingPart, MessageError> {
+    parse_compressed_part(payload, false)
+}
+
+/// Parses a zlib-compressed `OP_COMPRESSEDPART_I64` payload.
+pub fn parse_compressed_part_64(payload: &[u8]) -> Result<SendingPart, MessageError> {
+    parse_compressed_part(payload, true)
+}
+
+fn parse_compressed_part(payload: &[u8], wide: bool) -> Result<SendingPart, MessageError> {
+    use std::io::Read;
+
+    let mut reader = Reader::new(payload);
+    let hash = reader.hash16("file hash")?;
+    let start = if wide {
+        reader.u64("start offset")?
+    } else {
+        u64::from(reader.u32("start offset")?)
+    };
+    let size = reader.u32("part size")? as usize;
+    let compressed = reader.take(reader.remaining(), "compressed part data")?;
+    let mut decoder = flate2::read::ZlibDecoder::new(compressed);
+    let mut data = Vec::with_capacity(size.min(MAX_DECOMPRESSED_SIZE));
+    decoder
+        .by_ref()
+        .take(MAX_DECOMPRESSED_SIZE as u64 + 1)
+        .read_to_end(&mut data)
+        .map_err(|_| MessageError::InvalidCompressedPart("zlib decode failed"))?;
+    if data.len() > MAX_DECOMPRESSED_SIZE {
+        return Err(MessageError::InvalidCompressedPart(
+            "decompressed part is too large",
+        ));
+    }
+    let end = start
+        .checked_add(size as u64)
+        .ok_or(MessageError::InvalidCompressedPart("part range overflow"))?;
+    if data.len() != size {
+        return Err(MessageError::InvalidRange {
+            start,
+            end,
+            actual: data.len(),
+        });
+    }
+    Ok(SendingPart {
+        hash,
+        start,
+        end,
+        data,
+    })
+}
+
 fn parse_sending_part(payload: &[u8], wide: bool) -> Result<SendingPart, MessageError> {
     let mut reader = Reader::new(payload);
     let hash = reader.hash16("file hash")?;
@@ -1003,6 +1055,9 @@ pub enum MessageError {
     /// AICH recovery data was malformed.
     #[error("invalid AICH recovery data: {0}")]
     InvalidAichRecovery(&'static str),
+    /// A compressed file part could not be decoded.
+    #[error("invalid compressed part: {0}")]
+    InvalidCompressedPart(&'static str),
 }
 
 struct Reader<'a> {
@@ -1405,6 +1460,45 @@ mod tests {
             expected64.extend_from_slice(&end.to_le_bytes());
         }
         assert_eq!(packet64.payload, expected64);
+    }
+
+    #[test]
+    fn parses_zlib_compressed_parts() {
+        use std::io::Write;
+
+        let data = vec![0xAB; 1000];
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&data).unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        let mut payload = Vec::from(HASH);
+        payload.extend_from_slice(&100_u32.to_le_bytes());
+        payload.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&compressed);
+        let part = parse_compressed_part_32(&payload).unwrap();
+        assert_eq!((part.start, part.end), (100, 1100));
+        assert_eq!(part.data, data);
+
+        let mut payload = Vec::from(HASH);
+        payload.extend_from_slice(&5_000_000_000_u64.to_le_bytes());
+        payload.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&compressed);
+        let part = parse_compressed_part_64(&payload).unwrap();
+        assert_eq!((part.start, part.end), (5_000_000_000, 5_000_001_000));
+        assert_eq!(part.data, data);
+
+        let mut wrong_size = Vec::from(HASH);
+        wrong_size.extend_from_slice(&0_u32.to_le_bytes());
+        wrong_size.extend_from_slice(&1_u32.to_le_bytes());
+        wrong_size.extend_from_slice(&compressed);
+        assert!(parse_compressed_part_32(&wrong_size).is_err());
+
+        let mut corrupt = Vec::from(HASH);
+        corrupt.extend_from_slice(&0_u32.to_le_bytes());
+        corrupt.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        corrupt.extend_from_slice(b"not zlib");
+        assert!(parse_compressed_part_32(&corrupt).is_err());
     }
 
     #[test]

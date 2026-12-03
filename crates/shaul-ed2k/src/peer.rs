@@ -14,10 +14,10 @@ use crate::protocol::{
     AichAnswerParse, EmuleInfo, FileIdentifier, HashsetAnswer2, Hello, HelloAnswer, MessageError,
     SOURCE_EXCHANGE2_MIN_VERSION, SourceExchangeAnswer, aich_request, build_emule_info,
     build_hello, default_emule_tags, default_hello_tags, emule_tag_id, file_req_ans_no_file,
-    hashset_request, hashset_request2, parse_aich_answer, parse_emule_info, parse_hashset_answer,
-    parse_hashset_answer2, parse_hello_answer, parse_sending_part_32, parse_sending_part_64,
-    parse_sources_answer2, request_parts_32, request_parts_64, request_sources2,
-    start_upload_request,
+    hashset_request, hashset_request2, parse_aich_answer, parse_compressed_part_32,
+    parse_compressed_part_64, parse_emule_info, parse_hashset_answer, parse_hashset_answer2,
+    parse_hello_answer, parse_sending_part_32, parse_sending_part_64, parse_sources_answer2,
+    request_parts_32, request_parts_64, request_sources2, start_upload_request,
 };
 use crate::tags::{TagName, TagValue};
 use crate::wire::{self, PROTOCOL_EDONKEY, PROTOCOL_EMULE, Packet, WireError, opcode};
@@ -275,9 +275,8 @@ impl PeerSession {
             let part = match packet.opcode {
                 opcode::SENDING_PART => parse_sending_part_32(&packet.payload)?,
                 opcode::SENDING_PART_I64 => parse_sending_part_64(&packet.payload)?,
-                opcode::COMPRESSED_PART | opcode::COMPRESSED_PART_I64 => {
-                    return Err(PeerError::CompressedPartUnsupported);
-                }
+                opcode::COMPRESSED_PART => parse_compressed_part_32(&packet.payload)?,
+                opcode::COMPRESSED_PART_I64 => parse_compressed_part_64(&packet.payload)?,
                 opcode::FILE_REQ_ANS_NO_FILE => return Err(PeerError::NoFile),
                 opcode::CANCEL_TRANSFER | opcode::OUT_OF_PART_REQS => {
                     return Err(PeerError::ExchangeRefused(packet.opcode));
@@ -754,6 +753,63 @@ mod tests {
         assert_eq!(answer.recovery.len(), 1);
         assert_eq!(answer.recovery[0].identifier, 2);
         assert_eq!(answer.recovery[0].hash, [0xAA; 20]);
+        drop(session);
+        mock.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn decodes_compressed_parts_from_a_peer() {
+        use std::io::Write as _;
+
+        let data = b"compressed part payload".to_vec();
+        let peer_data = data.clone();
+        let (address, mock) = spawn_peer(move |mut stream| async move {
+            let _hello = wire::read_packet(&mut stream).await.unwrap();
+            wire::write_packet(&mut stream, &build_hello_answer(&hello_answer()).unwrap())
+                .await
+                .unwrap();
+            let _info = wire::read_packet(&mut stream).await.unwrap();
+            wire::write_packet(&mut stream, &emule_answer())
+                .await
+                .unwrap();
+            let start = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(start.opcode, opcode::START_UPLOAD_REQ);
+            wire::write_packet(
+                &mut stream,
+                &Packet::new(PROTOCOL_EDONKEY, opcode::ACCEPT_UPLOAD_REQ, Vec::new()),
+            )
+            .await
+            .unwrap();
+            let request = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(request.opcode, opcode::REQUEST_PARTS);
+
+            let mut encoder =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(&peer_data).unwrap();
+            let compressed = encoder.finish().unwrap();
+            let mut answer = Vec::from(HASH);
+            answer.extend_from_slice(&0_u32.to_le_bytes());
+            answer.extend_from_slice(&(peer_data.len() as u32).to_le_bytes());
+            answer.extend_from_slice(&compressed);
+            wire::write_packet(
+                &mut stream,
+                &Packet::new(PROTOCOL_EDONKEY, opcode::COMPRESSED_PART, answer),
+            )
+            .await
+            .unwrap();
+        })
+        .await;
+
+        let mut session = PeerSession::connect(address, config([1; 16]))
+            .await
+            .unwrap();
+        session.handshake().await.unwrap();
+        session.wait_for_upload_slot(HASH).await.unwrap();
+        let part = session
+            .download_range(HASH, 0, data.len() as u64)
+            .await
+            .unwrap();
+        assert_eq!(part, data);
         drop(session);
         mock.await.unwrap();
     }
