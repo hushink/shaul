@@ -5,15 +5,15 @@ members = ["crates/*"]
 [workspace.dependencies]
 aes = "0.9"
 async-trait = "0.1"
-shaul = { version = "3.0.0", path = "crates/shaul" }
-shaul-bt = { version = "3.0.0", path = "crates/shaul-bt" }
-shaul-core = { version = "3.0.0", path = "crates/shaul-core" }
-shaul-dash = { version = "3.0.0", path = "crates/shaul-dash" }
-shaul-ed2k = { version = "3.0.0", path = "crates/shaul-ed2k" }
-shaul-ftp = { version = "3.0.0", path = "crates/shaul-ftp" }
-shaul-hls = { version = "3.0.0", path = "crates/shaul-hls" }
-shaul-hub = { version = "3.0.0", path = "crates/shaul-hub" }
-shaul-http = { version = "3.0.0", path = "crates/shaul-http" }
+shaul = { version = "3.0.1", path = "crates/shaul" }
+shaul-bt = { version = "3.0.1", path = "crates/shaul-bt" }
+shaul-core = { version = "3.0.1", path = "crates/shaul-core" }
+shaul-dash = { version = "3.0.1", path = "crates/shaul-dash" }
+shaul-ed2k = { version = "3.0.1", path = "crates/shaul-ed2k" }
+shaul-ftp = { version = "3.0.1", path = "crates/shaul-ftp" }
+shaul-hls = { version = "3.0.1", path = "crates/shaul-hls" }
+shaul-hub = { version = "3.0.1", path = "crates/shaul-hub" }
+shaul-http = { version = "3.0.1", path = "crates/shaul-http" }
 base64 = "0.23"
 bytes = "1"
 cbc = { version = "0.2", features = ["alloc", "block-padding"] }
@@ -64,7 +64,7 @@ uuid = { version = "1", features = ["v4", "v7", "serde"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [workspace.package]
-version = "3.0.0"
+version = "3.0.1"
 edition = "2024"
 rust-version = "1.95"
 authors = ["weilanzhuan@gmail.com"]
