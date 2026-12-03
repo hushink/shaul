@@ -222,6 +222,9 @@ pub struct TaskOptions {
     /// Download DASH text tracks as separate sidecar files.
     #[serde(default)]
     pub subtitles: Option<bool>,
+    /// Download DASH image tracks as sidecar files.
+    #[serde(default)]
+    pub thumbnails: Option<bool>,
     /// Mux a separate HLS/DASH audio rendition into the video output with an
     /// external `ffmpeg`.
     #[serde(default)]

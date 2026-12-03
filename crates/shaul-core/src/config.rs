@@ -223,6 +223,8 @@ pub struct ResolvedOptions {
     pub remux_periods: bool,
     /// Whether DASH text tracks are downloaded as sidecar files.
     pub subtitles: bool,
+    /// Whether DASH image tracks are downloaded as sidecar files.
+    pub thumbnails: bool,
     /// Whether to mux a separate HLS/DASH audio rendition with ffmpeg.
     pub mux_audio: bool,
     /// Effective checksum verification policy.
@@ -393,6 +395,7 @@ impl CoreConfig {
             period: options.period.clone(),
             remux_periods: options.remux_periods.unwrap_or(false),
             subtitles: options.subtitles.unwrap_or(false),
+            thumbnails: options.thumbnails.unwrap_or(false),
             mux_audio: options.mux_audio.unwrap_or(false),
             verify: options.verify.unwrap_or(self.download.verify),
             checksum: options.checksum.clone(),
@@ -863,6 +866,22 @@ mod tests {
         };
         let resolved = config.resolve(Path::new("."), &options).unwrap();
         assert!(resolved.subtitles);
+    }
+
+    #[test]
+    fn resolves_thumbnail_sidecars_opt_in() {
+        let config = CoreConfig::default();
+        let resolved = config
+            .resolve(Path::new("."), &TaskOptions::default())
+            .unwrap();
+        assert!(!resolved.thumbnails);
+
+        let options = TaskOptions {
+            thumbnails: Some(true),
+            ..TaskOptions::default()
+        };
+        let resolved = config.resolve(Path::new("."), &options).unwrap();
+        assert!(resolved.thumbnails);
     }
 
     #[test]

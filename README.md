@@ -273,6 +273,9 @@ HTTPS URLs also accept `/tree/<rev>`, `/blob/<rev>/<path>` and
 - `--subtitles` downloads static text AdaptationSets as sidecar files named
   `<output>.<lang>.<ext>` (`vtt`, `ttml`, `srt`, ...), matched across Periods
   by AdaptationSet id or language.
+- `--thumbnails` downloads static image AdaptationSets into
+  `<output>.thumbnails/` as individual `NNNNN.jpg`/`.png`/`.webp` files;
+  multiple image tracks use `<output>.thumbnails.<label>/`.
 - Dynamic (live) manifests can be recorded with `--live-duration` or
   `--live-segments` when they use `SegmentTemplate` + `SegmentTimeline`, or a
   constant-duration `SegmentTemplate` with `availabilityStartTime`. The backend
@@ -281,9 +284,8 @@ HTTPS URLs also accept `/tree/<rev>`, `/blob/<rev>/<path>` and
   Constant-duration captures start at the live edge and use `publishTime` (or
   the local clock) to compute availability. Dynamic captures are not resumable.
 - DRM (`ContentProtection`), transcoding Period codecs that cannot be joined
-  with an ffmpeg stream copy, thumbnail (image) AdaptationSets,
-  `availabilityTimeOffset` and low-latency chunked delivery are not supported
-  yet.
+  with an ffmpeg stream copy, `availabilityTimeOffset` and low-latency chunked
+  delivery are not supported yet.
 
 ### ED2K
 

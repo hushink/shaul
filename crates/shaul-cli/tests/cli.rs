@@ -1266,6 +1266,33 @@ fn dash_subtitle_sidecars_run_through_the_cli() {
 }
 
 #[test]
+fn dash_thumbnail_sidecars_run_through_the_cli() {
+    let (url, _server) = spawn_thumbnail_dash_server();
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_config(&dir, "");
+
+    run(shaul().args([
+        "--config",
+        path.to_str().unwrap(),
+        "download",
+        &url,
+        "--thumbnails",
+    ]));
+
+    let downloads = dir.path().join("downloads");
+    assert_eq!(fs::read(downloads.join("thumbs.mp4")).unwrap(), b"VIV1V2");
+    assert_eq!(
+        fs::read(downloads.join("thumbs.thumbnails").join("00001.jpg")).unwrap(),
+        b"J1"
+    );
+    assert_eq!(
+        fs::read(downloads.join("thumbs.thumbnails").join("00002.jpg")).unwrap(),
+        b"J2"
+    );
+}
+
+#[test]
 fn clean_removes_failed_dash_live_temp_directories() {
     let (url, _server) = spawn_live_dash_server(Some("/seg-2000.m4s"));
 
@@ -2080,6 +2107,62 @@ fn spawn_subtitle_dash_server() -> (String, thread::JoinHandle<()>) {
         }
     });
     (format!("http://{address}/subs.mpd"), handle)
+}
+
+/// Serves a static DASH manifest with one image track.
+fn spawn_thumbnail_dash_server() -> (String, thread::JoinHandle<()>) {
+    const MANIFEST: &[u8] = br#"<MPD type="static"><Period>
+<AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+<SegmentTemplate media="v-$Number$.m4s" initialization="v-init.mp4" timescale="1000" startNumber="1">
+<SegmentTimeline><S t="0" d="2000" r="1"/></SegmentTimeline>
+</SegmentTemplate>
+</Representation></AdaptationSet>
+<AdaptationSet id="thumbs" contentType="image" mimeType="image/jpeg">
+<Representation id="t" bandwidth="1">
+<SegmentTemplate media="t-$Number$.jpg" timescale="1000" startNumber="1">
+<SegmentTimeline><S t="0" d="2000" r="1"/></SegmentTimeline>
+</SegmentTemplate>
+</Representation></AdaptationSet>
+</Period></MPD>"#;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                break;
+            };
+            thread::spawn(move || {
+                let mut request = [0_u8; 16 * 1024];
+                let _ = stream.read(&mut request);
+                let text = String::from_utf8_lossy(&request);
+                let path = text
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .split('?')
+                    .next()
+                    .unwrap_or("/");
+                let (body, content_type) = match path {
+                    "/thumbs.mpd" => (MANIFEST, "application/dash+xml"),
+                    "/v-init.mp4" => (&b"VI"[..], "video/mp4"),
+                    "/v-1.m4s" => (&b"V1"[..], "video/mp4"),
+                    "/v-2.m4s" => (&b"V2"[..], "video/mp4"),
+                    "/t-1.jpg" => (&b"J1"[..], "image/jpeg"),
+                    "/t-2.jpg" => (&b"J2"[..], "image/jpeg"),
+                    _ => (&b""[..], "application/octet-stream"),
+                };
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: {content_type}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(headers.as_bytes());
+                let _ = stream.write_all(body);
+                let _ = stream.flush();
+            });
+        }
+    });
+    (format!("http://{address}/thumbs.mpd"), handle)
 }
 
 /// Serves the body in chunks with a delay between writes so a non-terminal

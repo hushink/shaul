@@ -26,7 +26,7 @@ use url::Url;
 use crate::client::DashClient;
 use crate::mpd::{
     DashManifest, ManifestSelection, PeriodKey, SegmentRef, SegmentTiming, SelectedRepresentation,
-    SubtitleTrack, fingerprint,
+    SubtitleTrack, ThumbnailTrack, fingerprint,
 };
 use crate::parser::DASH_PROTOCOL;
 use crate::remux::{FfmpegRemuxer, Remuxer};
@@ -504,6 +504,93 @@ impl DashBackend {
         }
         Ok(outcomes)
     }
+
+    /// Downloads image tracks into sidecar directories next to the output.
+    async fn download_thumbnail_sidecars(
+        &self,
+        request: &DownloadRequest,
+        trust_origin: &Url,
+        tracks: &[ThumbnailTrack],
+        temp_dir: &Path,
+        final_path: &Path,
+    ) -> Result<Vec<FileOutcome>> {
+        let segment_events =
+            EventSink::default().with_telemetry(request.events.telemetry().clone());
+        let labels = thumbnail_labels(tracks);
+        let multiple = tracks.len() > 1;
+        let mut outcomes = Vec::new();
+        for (track_index, track) in tracks.iter().enumerate() {
+            let dir = temp_dir.join(format!("thumbnails-{track_index:05}"));
+            create_dir_all(&dir).await?;
+            let completed = scan_completed(&dir, track.segments.len()).await;
+            for (segment_index, segment) in track.segments.iter().enumerate() {
+                if completed.contains(&segment_index) {
+                    continue;
+                }
+                let options = options_for_origin(&request.options, trust_origin, &segment.url);
+                download_one(
+                    &self.http,
+                    request,
+                    &options,
+                    segment,
+                    &dir,
+                    &segment_name(segment_index),
+                    &segment_events,
+                )
+                .await?;
+            }
+
+            let output_dir = thumbnail_output_dir(final_path, &labels[track_index], multiple);
+            create_dir_all(&output_dir).await?;
+            for segment_index in 0..track.segments.len() {
+                let source = dir.join(segment_name(segment_index));
+                let target =
+                    output_dir.join(format!("{:05}.{}", segment_index + 1, track.extension));
+                remove_if_exists(&target).await?;
+                tokio::fs::rename(&source, &target).await?;
+                let size = tokio::fs::metadata(&target).await?.len();
+                let relative = relative_path(&request.destination, &target);
+                // Thumbnails are auxiliary outputs; a task-level checksum and
+                // the verify policy apply to the primary media file.
+                outcomes.push(FileOutcome::new(target, relative, size, None, true));
+            }
+        }
+        Ok(outcomes)
+    }
+}
+
+fn thumbnail_labels(tracks: &[ThumbnailTrack]) -> Vec<String> {
+    let mut used = BTreeSet::new();
+    tracks
+        .iter()
+        .enumerate()
+        .map(|(index, track)| {
+            let mut label = sanitize_file_name(&track.label);
+            if label.is_empty() || label == "." {
+                label = format!("track-{}", index + 1);
+            }
+            let mut candidate = label.clone();
+            let mut suffix = 2usize;
+            while !used.insert(candidate.clone()) {
+                candidate = format!("{label}-{suffix}");
+                suffix += 1;
+            }
+            candidate
+        })
+        .collect()
+}
+
+fn thumbnail_output_dir(final_path: &Path, label: &str, multiple: bool) -> PathBuf {
+    let stem = final_path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_string())
+        .unwrap_or_else(|| "stream".to_string());
+    let name = if multiple {
+        format!("{stem}.thumbnails.{label}")
+    } else {
+        format!("{stem}.thumbnails")
+    };
+    final_path.with_file_name(name)
 }
 
 fn subtitle_output_path(
@@ -664,6 +751,20 @@ impl DownloadBackend for DashBackend {
                 Vec::new()
             } else {
                 manifest.select_subtitles()?
+            }
+        } else {
+            Vec::new()
+        };
+        let thumbnail_tracks = if request.options.thumbnails {
+            if manifest.is_dynamic() {
+                request.events.emit(EventKind::Warning {
+                    task_id: Some(request.task_id),
+                    message: "DASH thumbnail sidecars are not supported for live captures"
+                        .to_string(),
+                });
+                Vec::new()
+            } else {
+                manifest.select_thumbnails()?
             }
         } else {
             Vec::new()
@@ -1016,6 +1117,18 @@ impl DownloadBackend for DashBackend {
             )
             .await?
         };
+        let thumbnail_outcomes = if thumbnail_tracks.is_empty() {
+            Vec::new()
+        } else {
+            self.download_thumbnail_sidecars(
+                &request,
+                &trust_origin,
+                &thumbnail_tracks,
+                &temp_dir,
+                &final_path,
+            )
+            .await?
+        };
 
         {
             let mut writer = writer.lock().await;
@@ -1037,6 +1150,7 @@ impl DownloadBackend for DashBackend {
             final_path, relative, written, checksum, false,
         ));
         outcomes.extend(subtitle_outcomes);
+        outcomes.extend(thumbnail_outcomes);
         Ok(DownloadOutcome::Completed(outcomes))
     }
 }
@@ -1638,6 +1752,24 @@ mod tests {
       </Period>
     </MPD>"#;
 
+    const THUMBNAIL_MANIFEST: &str = r#"<MPD type="static">
+      <Period>
+        <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+          <SegmentTemplate media="v-$Number$.m4s" initialization="v-init.mp4"
+              timescale="1000" startNumber="1">
+            <SegmentTimeline><S t="0" d="2000" r="1"/></SegmentTimeline>
+          </SegmentTemplate>
+        </Representation></AdaptationSet>
+        <AdaptationSet id="thumbs" contentType="image" mimeType="image/jpeg">
+          <Representation id="t" bandwidth="1">
+            <SegmentTemplate media="t-$Number$.jpg" timescale="1000" startNumber="1">
+              <SegmentTimeline><S t="0" d="2000" r="1"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#;
+
     struct NoopCheckpoint;
 
     #[async_trait]
@@ -1787,6 +1919,50 @@ mod tests {
                         "/en-2.vtt" => ("200 OK", "text/vtt", b"en2".to_vec()),
                         "/fr-1.vtt" => ("200 OK", "text/vtt", b"fr1".to_vec()),
                         "/fr-2.vtt" => ("200 OK", "text/vtt", b"fr2".to_vec()),
+                        _ => ("404 Not Found", "text/plain", Vec::new()),
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+        (origin, handle, requests)
+    }
+
+    async fn spawn_thumbnail_server()
+    -> (String, tokio::task::JoinHandle<()>, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let server_requests = requests.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let requests = server_requests.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 4096];
+                    let read = stream.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..read]);
+                    let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    requests.lock().await.push(path.clone());
+                    let (status, content_type, body): (&str, &str, Vec<u8>) = match path.as_str() {
+                        "/manifest.mpd" => (
+                            "200 OK",
+                            "application/dash+xml",
+                            THUMBNAIL_MANIFEST.as_bytes().to_vec(),
+                        ),
+                        "/v-init.mp4" => ("200 OK", "video/mp4", b"VI".to_vec()),
+                        "/v-1.m4s" => ("200 OK", "video/mp4", b"V1".to_vec()),
+                        "/v-2.m4s" => ("200 OK", "video/mp4", b"V2".to_vec()),
+                        "/t-1.jpg" => ("200 OK", "image/jpeg", b"J1".to_vec()),
+                        "/t-2.jpg" => ("200 OK", "image/jpeg", b"J2".to_vec()),
                         _ => ("404 Not Found", "text/plain", Vec::new()),
                     };
                     let response = format!(
@@ -2340,6 +2516,93 @@ mod tests {
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].relative_path, "out.mp4");
         assert!(!requests.iter().any(|path| path.ends_with(".vtt")));
+    }
+
+    async fn download_thumbnails(
+        options: TaskOptions,
+    ) -> (Vec<FileOutcome>, Vec<String>, tempfile::TempDir) {
+        let (origin, server, requests) = spawn_thumbnail_server().await;
+        let destination = tempfile::tempdir().unwrap();
+        let core = CoreConfig::default();
+        let client = Arc::new(DashClient::new(&core).unwrap());
+        let http = HttpBackend::new(&core).unwrap();
+        let backend = DashBackend::new(client, http);
+
+        let metadata = BTreeMap::from([(ORIGIN_KEY.to_string(), origin.clone())]);
+        let file = ResourceFile {
+            path: "out".to_string(),
+            url: format!("{origin}/manifest.mpd").parse().unwrap(),
+            size: None,
+            checksum: None,
+            headers: Vec::new(),
+            metadata: metadata.clone(),
+            use_response_filename: false,
+        };
+        let resource = Resource {
+            kind: ResourceKind::Custom {
+                protocol: DASH_PROTOCOL.to_string(),
+            },
+            name: "out".to_string(),
+            files: vec![file],
+            request: Default::default(),
+            checksum: None,
+            revision: None,
+            metadata,
+        };
+        let options = core.resolve(destination.path(), &options).unwrap();
+        let request = DownloadRequest {
+            task_id: TaskId::nil(),
+            resource,
+            destination: destination.path().to_path_buf(),
+            options,
+            resume: None,
+            cancel: CancellationToken::new(),
+            events: EventSink::default(),
+            checkpoint: Arc::new(NoopCheckpoint),
+        };
+
+        let outcome = backend.download(request).await.unwrap();
+        let DownloadOutcome::Completed(files) = outcome else {
+            panic!("expected a completed download");
+        };
+        let requested = std::mem::take(&mut *requests.lock().await);
+        server.abort();
+        (files, requested, destination)
+    }
+
+    #[tokio::test]
+    async fn downloads_thumbnail_sidecars() {
+        let (files, requests, _destination) = download_thumbnails(TaskOptions {
+            thumbnails: Some(true),
+            ..TaskOptions::default()
+        })
+        .await;
+        assert_eq!(files.len(), 3);
+        let find = |name: &str| {
+            files
+                .iter()
+                .find(|file| file.relative_path == name)
+                .unwrap_or_else(|| panic!("missing output {name}"))
+        };
+        assert_eq!(std::fs::read(&find("out.mp4").path).unwrap(), b"VIV1V2");
+        assert_eq!(
+            std::fs::read(&find("out.thumbnails/00001.jpg").path).unwrap(),
+            b"J1"
+        );
+        assert_eq!(
+            std::fs::read(&find("out.thumbnails/00002.jpg").path).unwrap(),
+            b"J2"
+        );
+        assert!(find("out.thumbnails/00001.jpg").checksum_verified);
+        assert!(requests.iter().any(|path| path == "/t-1.jpg"));
+    }
+
+    #[tokio::test]
+    async fn leaves_thumbnails_alone_by_default() {
+        let (files, requests, _destination) = download_thumbnails(TaskOptions::default()).await;
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].relative_path, "out.mp4");
+        assert!(!requests.iter().any(|path| path.ends_with(".jpg")));
     }
 
     #[test]

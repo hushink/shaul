@@ -117,6 +117,21 @@ pub struct SubtitleTrack {
     pub segments: Vec<SegmentRef>,
 }
 
+/// One image track selected for sidecar download.
+#[derive(Clone, Debug)]
+pub struct ThumbnailTrack {
+    /// Stable output label, preferring `lang`, then the AdaptationSet id.
+    pub label: String,
+    /// Declared language, when present.
+    pub lang: Option<String>,
+    /// Effective MIME type.
+    pub mime_type: Option<String>,
+    /// Image file extension (`jpg`, `png`, `webp`, ...).
+    pub extension: &'static str,
+    /// Image segments in Period order.
+    pub segments: Vec<SegmentRef>,
+}
+
 /// One Period's initialization and media segments within a selected
 /// representation.
 #[derive(Clone, Debug)]
@@ -563,6 +578,89 @@ impl DashManifest {
                 mime_type: track.mime_type,
                 extension: track.extension,
                 initialization: track.initialization,
+                segments: track.segments,
+            })
+            .collect())
+    }
+
+    /// Selects every image track in a static manifest for sidecar download.
+    ///
+    /// Tracks are matched across Periods by AdaptationSet id, then language.
+    /// Within one AdaptationSet the highest-bandwidth image Representation is
+    /// chosen. Each Period contributes its image segments in order.
+    pub fn select_thumbnails(&self) -> Result<Vec<ThumbnailTrack>> {
+        struct Track {
+            key: String,
+            label: String,
+            lang: Option<String>,
+            mime_type: Option<String>,
+            extension: &'static str,
+            segments: Vec<SegmentRef>,
+        }
+
+        if self.dynamic {
+            return Err(Error::Backend(
+                "DASH thumbnail sidecars require a static manifest".to_string(),
+            ));
+        }
+        let mut tracks: Vec<Track> = Vec::new();
+        for (period_index, period) in self.periods.iter().enumerate() {
+            let mut position = 0usize;
+            for set in &period.adaptation_sets {
+                let Some(representation) = best_image_representation(set) else {
+                    continue;
+                };
+                let resolved = resolve_selected(
+                    self,
+                    period,
+                    set,
+                    representation,
+                    self.period_total_duration(period_index),
+                )?;
+                let key = image_track_key(set, &resolved, position);
+                let label = resolved
+                    .lang
+                    .clone()
+                    .or_else(|| set.id.clone())
+                    .unwrap_or_else(|| format!("thumbnails-{}", position + 1));
+                let extension = image_extension(resolved.mime_type.as_deref());
+                position += 1;
+
+                if let Some(track) = tracks.iter_mut().find(|track| track.key == key) {
+                    if track.extension != extension {
+                        return Err(Error::Backend(
+                            "multi-period DASH thumbnail formats differ between Periods"
+                                .to_string(),
+                        ));
+                    }
+                    if let (Some(first), Some(next)) = (&track.mime_type, &resolved.mime_type)
+                        && first != next
+                    {
+                        return Err(Error::Backend(
+                            "multi-period DASH thumbnail MIME types differ between Periods"
+                                .to_string(),
+                        ));
+                    }
+                    track.segments.extend(resolved.segments);
+                } else {
+                    tracks.push(Track {
+                        key,
+                        label,
+                        lang: resolved.lang.clone(),
+                        mime_type: resolved.mime_type.clone(),
+                        extension,
+                        segments: resolved.segments,
+                    });
+                }
+            }
+        }
+        Ok(tracks
+            .into_iter()
+            .map(|track| ThumbnailTrack {
+                label: track.label,
+                lang: track.lang,
+                mime_type: track.mime_type,
+                extension: track.extension,
                 segments: track.segments,
             })
             .collect())
@@ -1433,6 +1531,59 @@ fn parse_u64_attr(node: &Node, name: &str) -> Result<Option<u64>> {
     node.attr(name)
         .map(|value| parse_u64(value, name))
         .transpose()
+}
+
+fn image_extension(mime: Option<&str>) -> &'static str {
+    let mime = mime.unwrap_or_default().to_ascii_lowercase();
+    if mime.contains("jpeg") || mime.contains("jpg") {
+        "jpg"
+    } else if mime.contains("png") {
+        "png"
+    } else if mime.contains("webp") {
+        "webp"
+    } else if mime.contains("gif") {
+        "gif"
+    } else {
+        "img"
+    }
+}
+
+fn is_image_track(set: &AdaptationSet, representation: &Representation) -> bool {
+    let mime = representation
+        .mime_type
+        .as_deref()
+        .or(set.mime_type.as_deref())
+        .unwrap_or("");
+    set.content_type.as_deref() == Some("image") || mime.starts_with("image/")
+}
+
+fn best_image_representation(set: &AdaptationSet) -> Option<&Representation> {
+    let mut best: Option<&Representation> = None;
+    for representation in &set.representations {
+        if !is_image_track(set, representation) {
+            continue;
+        }
+        let bandwidth = representation.bandwidth.unwrap_or(0);
+        match best {
+            Some(current) if current.bandwidth.unwrap_or(0) >= bandwidth => {}
+            _ => best = Some(representation),
+        }
+    }
+    best
+}
+
+fn image_track_key(
+    set: &AdaptationSet,
+    selected: &SelectedRepresentation,
+    position: usize,
+) -> String {
+    if let Some(id) = &set.id {
+        format!("id:{id}")
+    } else if let Some(lang) = &selected.lang {
+        format!("lang:{lang}")
+    } else {
+        format!("position:{position}")
+    }
 }
 
 fn subtitle_extension(mime: Option<&str>) -> &'static str {
@@ -2655,6 +2806,117 @@ mod tests {
         </Period></MPD>"#;
         let manifest = DashManifest::parse(&base(), text).unwrap();
         assert!(manifest.select_subtitles().is_err());
+    }
+
+    #[test]
+    fn selects_thumbnail_tracks_across_static_periods() {
+        let text = r#"<MPD type="static"><Period id="p1">
+          <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+            <SegmentTemplate media="v-$Number$.m4s" initialization="v.mp4"
+                timescale="1000" startNumber="1">
+              <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation></AdaptationSet>
+          <AdaptationSet id="thumbs" contentType="image" mimeType="image/jpeg">
+            <Representation id="t" bandwidth="1">
+              <SegmentTemplate media="p1-thumb-$Number$.jpg" timescale="1000" startNumber="1">
+                <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+          </AdaptationSet>
+        </Period><Period id="p2">
+          <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+            <SegmentTemplate media="v-$Number$.m4s" initialization="v.mp4"
+                timescale="1000" startNumber="1">
+              <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation></AdaptationSet>
+          <AdaptationSet id="thumbs" contentType="image" mimeType="image/jpeg">
+            <Representation id="t" bandwidth="1">
+              <SegmentTemplate media="p2-thumb-$Number$.jpg" timescale="1000" startNumber="1">
+                <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+          </AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        let tracks = manifest.select_thumbnails().unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].label, "thumbs");
+        assert_eq!(tracks[0].extension, "jpg");
+        assert_eq!(tracks[0].segments.len(), 2);
+        assert_eq!(
+            tracks[0].segments[0].url.as_str(),
+            "https://example.com/media/p1-thumb-1.jpg"
+        );
+        assert_eq!(
+            tracks[0].segments[1].url.as_str(),
+            "https://example.com/media/p2-thumb-1.jpg"
+        );
+    }
+
+    #[test]
+    fn selects_the_highest_bandwidth_thumbnail_representation() {
+        let text = r#"<MPD type="static"><Period>
+          <AdaptationSet id="thumbs" contentType="image" mimeType="image/webp">
+            <Representation id="low" bandwidth="1">
+              <SegmentTemplate media="low-$Number$.webp" timescale="1000" startNumber="1">
+                <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+            <Representation id="high" bandwidth="2">
+              <SegmentTemplate media="high-$Number$.webp" timescale="1000" startNumber="1">
+                <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+          </AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        let tracks = manifest.select_thumbnails().unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].extension, "webp");
+        assert_eq!(
+            tracks[0].segments[0].url.as_str(),
+            "https://example.com/media/high-1.webp"
+        );
+    }
+
+    #[test]
+    fn rejects_incompatible_thumbnail_formats_across_periods() {
+        let text = r#"<MPD type="static"><Period id="p1">
+          <AdaptationSet id="thumbs" contentType="image" mimeType="image/jpeg">
+            <Representation id="t" bandwidth="1">
+              <SegmentTemplate media="p1-$Number$.jpg" timescale="1000" startNumber="1">
+                <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+          </AdaptationSet>
+        </Period><Period id="p2">
+          <AdaptationSet id="thumbs" contentType="image" mimeType="image/png">
+            <Representation id="t" bandwidth="1">
+              <SegmentTemplate media="p2-$Number$.png" timescale="1000" startNumber="1">
+                <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+          </AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        assert!(manifest.select_thumbnails().is_err());
+    }
+
+    #[test]
+    fn rejects_thumbnail_selection_for_dynamic_manifests() {
+        let text = r#"<MPD type="dynamic" minimumUpdatePeriod="PT1S"><Period>
+          <AdaptationSet id="thumbs" contentType="image" mimeType="image/jpeg">
+            <Representation id="t" bandwidth="1">
+              <SegmentTemplate media="thumb-$Time$.jpg" timescale="1000">
+                <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+          </AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        assert!(manifest.select_thumbnails().is_err());
     }
 
     #[test]

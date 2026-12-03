@@ -63,6 +63,12 @@ Download static text tracks as sidecar files next to the output:
 $ shaul download https://example.com/video/manifest.mpd --subtitles
 ```
 
+Download static image tracks (thumbnails) into a sidecar directory:
+
+```console
+$ shaul download https://example.com/video/manifest.mpd --thumbnails
+```
+
 `DashParser` and `DashBackend` can also be registered in a custom router. The
 backend is protocol-isolated: `shaul-core` does not depend on DASH.
 
@@ -115,6 +121,11 @@ backend is protocol-isolated: `shaul-core` does not depend on DASH.
   across Periods by AdaptationSet id, then language; the highest-bandwidth
   Representation is chosen and duplicate labels get a numeric suffix. Live
   captures do not record subtitles
+- Optional thumbnail sidecars for static manifests with `--thumbnails` (or
+  `TaskOptions::thumbnails`): every image AdaptationSet is written to
+  `<output>.thumbnails/NNNNN.jpg` (`png`, `webp`, ...). Multiple image tracks
+  use `<output>.thumbnails.<label>/`. Image segments stay separate files and
+  are never concatenated. Live captures do not record thumbnails
 
 ## TODO / future work
 
@@ -127,7 +138,6 @@ roadmap:
 - `availabilityTimeOffset`, low-latency chunked delivery and DVR-window start
   selection
 - DRM (`ContentProtection`, CENC) and `xlink:href`
-- Thumbnail (image) AdaptationSets
 - `sidx` parsing and segment-internal byte-level resume
 - Content-addressed cache for the final output
 - `--mirror` support (currently ignored for DASH tasks)
@@ -148,6 +158,10 @@ The output extension is `.webm` for WebM representations, otherwise `.mp4`.
   `<output>.shaul.dash.parts/period-NNNNN/` (audio in
   `period-NNNNN.audio/`), materialized as `period-NNNNN.<ext>`, and joined by
   ffmpeg into the final output.
+- Thumbnail and subtitle segments are downloaded under the same
+  `<output>.shaul.dash.parts/` root and moved into their sidecar locations
+  after the primary output is written. Completed sidecar segments are reused
+  on resume.
 - Cross-origin manifest and segment URLs have sensitive headers stripped unless
   `allow_cross_origin_auth` is enabled.
 - A video-only representation will produce a video-only output when the

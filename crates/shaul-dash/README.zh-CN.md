@@ -59,6 +59,12 @@ $ shaul download https://example.com/video/manifest.mpd --remux-periods
 $ shaul download https://example.com/video/manifest.mpd --subtitles
 ```
 
+把静态图片轨（缩略图）下载到 sidecar 目录：
+
+```console
+$ shaul download https://example.com/video/manifest.mpd --thumbnails
+```
+
 `DashParser` 与 `DashBackend` 也可以注册到自定义 router。后端与协议解耦：
 `shaul-core` 不依赖 DASH。
 
@@ -101,6 +107,11 @@ $ shaul download https://example.com/video/manifest.mpd --subtitles
   `ttml`、`srt` 等）。跨 Period 按 AdaptationSet id、再按语言匹配；每个
   AdaptationSet 选择最高码率的 Representation，标签重复时追加数字后缀。
   直播录制不包含字幕
+- 静态清单可选缩略图 sidecar：`--thumbnails`（或
+  `TaskOptions::thumbnails`）会把每个图片 AdaptationSet 写入
+  `<output>.thumbnails/NNNNN.jpg`（`png`、`webp` 等）。多个图片轨使用
+  `<output>.thumbnails.<label>/`。图片分片保持独立文件，不做拼接。直播录制
+  不包含缩略图
 
 ## TODO / future work
 
@@ -111,7 +122,6 @@ $ shaul download https://example.com/video/manifest.mpd --subtitles
   `--remux-periods` 只做流拷贝，不转码）
 - `availabilityTimeOffset`、低延迟分块和显式从 DVR 窗口起点录制
 - DRM（`ContentProtection`、CENC）与 `xlink:href`
-- 缩略图（image）AdaptationSet
 - `sidx` 解析和分片内字节级续传
 - 最终输出的内容寻址缓存
 - `--mirror` 支持（当前 DASH 任务会忽略）
@@ -129,6 +139,8 @@ $ shaul download https://example.com/video/manifest.mpd --subtitles
   `<output>.shaul.dash.parts/period-NNNNN/`（音轨在
   `period-NNNNN.audio/`），生成 `period-NNNNN.<ext>`，最后由 ffmpeg 拼接为
   最终输出。
+- 缩略图与字幕分片同样下载到 `<output>.shaul.dash.parts/` 下，主输出写完后
+  移动到各自的 sidecar 位置。续传会复用已完成的 sidecar 分片。
 - 跨源清单和分片 URL 默认剥离敏感请求头，除非开启
   `allow_cross_origin_auth`。
 - 当清单使用独立音频 AdaptationSet 时，视频 Representation 会产出无音轨的
