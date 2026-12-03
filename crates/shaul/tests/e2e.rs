@@ -1945,7 +1945,7 @@ async fn backends_without_resume_start_from_scratch() {
     let config = Config::default();
     let store: Arc<dyn shaul::TaskStore> =
         Arc::new(shaul::SidecarStore::new(dir.path().join("state")).unwrap());
-    let engine = shaul::DownloadEngine::new(Arc::new(router), store, config);
+    let engine = shaul::DownloadEngine::new(Arc::new(router), store, config.core);
     let task = engine
         .add(
             Link::new("demo://file.bin").unwrap(),

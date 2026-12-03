@@ -16,6 +16,7 @@ futures-util.workspace = true
 hex.workspace = true
 md4.workspace = true
 percent-encoding.workspace = true
+serde.workspace = true
 sha1.workspace = true
 shaul-core.workspace = true
 shaul-http.workspace = true

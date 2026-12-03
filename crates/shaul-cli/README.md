@@ -127,6 +127,8 @@ globally.
 
 ## Configuration
 
+The CLI exclusively owns the config directory, `config.toml` and environment
+layering; the `shaul` library facade exposes programmatic configuration only.
 Precedence is **CLI flags > config file > environment variables > defaults**.
 
 `shaul config path` prints the resolved config path. `--config PATH` or

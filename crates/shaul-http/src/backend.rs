@@ -13,7 +13,7 @@ use reqwest::header::{
 use reqwest::redirect::Policy;
 use reqwest::{Client, Method, Response, StatusCode};
 use shaul_core::{
-    BackendCapabilities, ByteRange, Checksum, ChecksumAlgorithm, Config, ContentCache,
+    BackendCapabilities, ByteRange, Checksum, ChecksumAlgorithm, ContentCache, CoreConfig,
     DownloadBackend, DownloadOutcome, DownloadRequest, Error, EventKind, EventSink, FileOutcome,
     FileResume, Header, ProxySetting, ResolvedOptions, Resource, ResourceFile, ResourceKind,
     Result, ResumeCheckpoint, TaskId, TaskResume, Telemetry, Validator, VerifyMode,
@@ -76,7 +76,7 @@ pub struct HttpBackend {
 impl HttpBackend {
     /// Build a backend using the connection, proxy and user-agent settings
     /// from `config`.
-    pub fn new(config: &Config) -> Result<Self> {
+    pub fn new(config: &CoreConfig) -> Result<Self> {
         let mut builder = Client::builder()
             .redirect(Policy::none())
             .connect_timeout(Duration::from_secs(
@@ -2441,7 +2441,7 @@ async fn sleep_or_cancel(duration: Duration, cancel: &CancellationToken) -> Resu
     }
 }
 
-fn proxy_from_config(config: &Config) -> Result<Option<reqwest::Proxy>> {
+fn proxy_from_config(config: &CoreConfig) -> Result<Option<reqwest::Proxy>> {
     let ProxySetting::Url(url) = config.proxy_setting() else {
         return Ok(None);
     };
@@ -2788,7 +2788,7 @@ mod tests {
         let (url, count) = spawn_counting_server(body.clone()).await;
         let url = url::Url::parse(&url).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let config = Config::default();
+        let config = CoreConfig::default();
         let backend = HttpBackend::new(&config).unwrap();
         let options = config
             .resolve(dir.path(), &shaul_core::TaskOptions::default())
@@ -2882,7 +2882,7 @@ mod tests {
 
     async fn download_from_tls(url: &str, ca_certificate: Option<&std::path::Path>) -> Result<u64> {
         let dir = tempfile::tempdir().unwrap();
-        let mut config = Config::default();
+        let mut config = CoreConfig::default();
         config.network.retries = 0;
         config.network.timeout_secs = 5;
         config.network.ca_certificate = ca_certificate.map(std::path::Path::to_path_buf);
@@ -2961,7 +2961,7 @@ mod tests {
         ca_certificate: Option<&std::path::Path>,
     ) -> Result<u64> {
         let dir = tempfile::tempdir().unwrap();
-        let mut config = Config::default();
+        let mut config = CoreConfig::default();
         config.network.retries = 0;
         config.network.timeout_secs = 5;
         config.network.proxy = Some(proxy.to_string());
@@ -3134,7 +3134,7 @@ mod tests {
 
     #[test]
     fn proxy_configuration_distinguishes_disabled_and_ambient() {
-        let mut config = Config::default();
+        let mut config = CoreConfig::default();
         assert!(proxy_from_config(&config).unwrap().is_none());
 
         config.network.proxy = Some(String::new());

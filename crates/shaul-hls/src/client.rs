@@ -3,7 +3,7 @@ use std::time::Duration;
 use reqwest::header::{AUTHORIZATION, COOKIE, LOCATION};
 use reqwest::redirect::Policy;
 use reqwest::{Client, StatusCode};
-use shaul_core::{Config, Error, ProxySetting, RequestOptions, Result};
+use shaul_core::{CoreConfig, Error, ProxySetting, RequestOptions, Result};
 use shaul_http::client::{build_headers, proxy_from_config, same_origin};
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -28,7 +28,7 @@ pub struct HlsClient {
 impl HlsClient {
     /// Build a client from the proxy, timeout and user-agent settings in
     /// `config`.
-    pub fn new(config: &Config) -> Result<Self> {
+    pub fn new(config: &CoreConfig) -> Result<Self> {
         let mut builder = Client::builder()
             .redirect(Policy::none())
             .connect_timeout(Duration::from_secs(
@@ -319,7 +319,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_oversized_metadata_before_buffering_it() {
         let url = spawn_oversized_server().await;
-        let mut config = Config::default();
+        let mut config = CoreConfig::default();
         config.network.timeout_secs = 1;
         config.network.retries = 0;
         let client = HlsClient::new(&config).unwrap();

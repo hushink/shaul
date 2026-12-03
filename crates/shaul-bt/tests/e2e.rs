@@ -6,9 +6,9 @@ use librqbit::{
     AddTorrent, AddTorrentOptions, CreateTorrentOptions, ListenerOptions, ManagedTorrent, Session,
     SessionOptions, create_torrent,
 };
-use shaul_bt::{BtBackend, TorrentParser};
+use shaul_bt::{BtBackend, BtConfig, TorrentParser};
 use shaul_core::{
-    Config, DownloadBackend, DownloadEngine, Link, ParserRegistry, Router, SidecarStore,
+    CoreConfig, DownloadBackend, DownloadEngine, Link, ParserRegistry, Router, SidecarStore,
     TaskOptions, TaskState, TaskStore, backend_arc, parser_arc,
 };
 
@@ -94,21 +94,23 @@ async fn downloads_a_local_torrent_from_a_local_peer() {
 
     let download_dir = base.path().join("downloads");
     let state_dir = base.path().join("state");
-    let mut config = Config::default();
-    config.download.dir = download_dir.clone();
-    config.state_dir = Some(state_dir.clone());
-    config.bt.dht = false;
-    config.bt.trackers = false;
-    config.bt.listen = false;
-    config.bt.persistence = false;
-    config.bt.initial_peers = vec![seeder_addr.to_string()];
+    let mut core = CoreConfig::default();
+    core.download.dir = download_dir.clone();
+    core.state_dir = Some(state_dir.clone());
+    let bt = BtConfig::builder()
+        .dht(false)
+        .trackers(false)
+        .listen(false)
+        .persistence(false)
+        .initial_peers([seeder_addr.to_string()])
+        .build();
 
     let parsers = ParserRegistry::new().with(parser_arc(TorrentParser));
     let backends: Vec<Arc<dyn DownloadBackend>> =
-        vec![backend_arc(BtBackend::new(&config).unwrap())];
+        vec![backend_arc(BtBackend::new(&core, &bt).unwrap())];
     let router = Router::new(parsers, backends);
     let store: Arc<dyn TaskStore> = Arc::new(SidecarStore::new(state_dir).unwrap());
-    let engine = DownloadEngine::new(Arc::new(router), store, config.clone());
+    let engine = DownloadEngine::new(Arc::new(router), store, core.clone());
 
     let output_task = engine
         .add(
@@ -214,21 +216,23 @@ async fn refuses_to_overwrite_existing_files_without_force() {
     tokio::fs::write(&conflict, b"keep me").await.unwrap();
 
     let state_dir = base.path().join("state");
-    let mut config = Config::default();
-    config.download.dir = download_dir.clone();
-    config.state_dir = Some(state_dir.clone());
-    config.bt.dht = false;
-    config.bt.trackers = false;
-    config.bt.listen = false;
-    config.bt.persistence = false;
-    config.bt.initial_peers = vec![seeder_addr.to_string()];
+    let mut core = CoreConfig::default();
+    core.download.dir = download_dir.clone();
+    core.state_dir = Some(state_dir.clone());
+    let bt = BtConfig::builder()
+        .dht(false)
+        .trackers(false)
+        .listen(false)
+        .persistence(false)
+        .initial_peers([seeder_addr.to_string()])
+        .build();
 
     let parsers = ParserRegistry::new().with(parser_arc(TorrentParser));
     let backends: Vec<Arc<dyn DownloadBackend>> =
-        vec![backend_arc(BtBackend::new(&config).unwrap())];
+        vec![backend_arc(BtBackend::new(&core, &bt).unwrap())];
     let router = Router::new(parsers, backends);
     let store: Arc<dyn TaskStore> = Arc::new(SidecarStore::new(state_dir).unwrap());
-    let engine = DownloadEngine::new(Arc::new(router), store, config.clone());
+    let engine = DownloadEngine::new(Arc::new(router), store, core.clone());
 
     let task = engine
         .add(
@@ -316,21 +320,23 @@ async fn selects_files_from_a_multi_file_torrent() {
 
     let download_dir = base.path().join("downloads");
     let state_dir = base.path().join("state");
-    let mut config = Config::default();
-    config.download.dir = download_dir.clone();
-    config.state_dir = Some(state_dir.clone());
-    config.bt.dht = false;
-    config.bt.trackers = false;
-    config.bt.listen = false;
-    config.bt.persistence = false;
-    config.bt.initial_peers = vec![seeder_addr.to_string()];
+    let mut core = CoreConfig::default();
+    core.download.dir = download_dir.clone();
+    core.state_dir = Some(state_dir.clone());
+    let bt = BtConfig::builder()
+        .dht(false)
+        .trackers(false)
+        .listen(false)
+        .persistence(false)
+        .initial_peers([seeder_addr.to_string()])
+        .build();
 
     let parsers = ParserRegistry::new().with(parser_arc(TorrentParser));
     let backends: Vec<Arc<dyn DownloadBackend>> =
-        vec![backend_arc(BtBackend::new(&config).unwrap())];
+        vec![backend_arc(BtBackend::new(&core, &bt).unwrap())];
     let router = Router::new(parsers, backends);
     let store: Arc<dyn TaskStore> = Arc::new(SidecarStore::new(state_dir).unwrap());
-    let engine = DownloadEngine::new(Arc::new(router), store, config.clone());
+    let engine = DownloadEngine::new(Arc::new(router), store, core.clone());
 
     let options = TaskOptions {
         include: vec!["a.bin".to_string()],

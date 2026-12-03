@@ -8,11 +8,14 @@ use reqwest::{Client, Response};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use shaul_core::{
-    Auth, Checksum, ChecksumAlgorithm, Config, Error, Header, HubProvider, HubRepoType,
-    ProxySetting, RequestOptions, Result, expand_env, sanitize_file_name, validate_relative_path,
+    Auth, Checksum, ChecksumAlgorithm, CoreConfig, Error, Header, ProxySetting, RequestOptions,
+    Result, expand_env, sanitize_file_name, validate_relative_path,
 };
 use shaul_http::client::proxy_from_config;
 use url::Url;
+
+use crate::config::HubConfig;
+use crate::resource::{HubProvider, HubRepoType};
 
 /// A file discovered through a provider's metadata API.
 #[derive(Clone, Debug)]
@@ -42,34 +45,34 @@ pub struct HubClient {
 }
 
 impl HubClient {
-    /// Build a client from global configuration.
-    pub fn new(config: &Config) -> Result<Self> {
+    /// Build a client from shared and Hub-specific configuration.
+    pub fn new(core: &CoreConfig, hub: &HubConfig) -> Result<Self> {
         let mut builder = Client::builder()
             // Redirects are followed manually so credential headers can be
             // stripped when a hop crosses origins.
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(
-                config.network.connect_timeout_secs.max(1),
+                core.network.connect_timeout_secs.max(1),
             ))
-            .user_agent(config.network.user_agent.clone());
-        if let Some(proxy) = proxy_from_config(config)? {
+            .user_agent(core.network.user_agent.clone());
+        if let Some(proxy) = proxy_from_config(core)? {
             builder = builder.proxy(proxy);
-        } else if matches!(config.proxy_setting(), ProxySetting::Disabled) {
+        } else if matches!(core.proxy_setting(), ProxySetting::Disabled) {
             builder = builder.no_proxy();
         }
-        builder = shaul_http::configure_tls(builder, config)?;
+        builder = shaul_http::configure_tls(builder, core)?;
         let client = builder
             .build()
             .map_err(|error| Error::Backend(format!("failed to build Hub client: {error}")))?;
         Ok(Self {
             client,
-            hf_endpoint: parse_endpoint(&config.hf_endpoint())?,
-            ms_endpoint: parse_endpoint(&config.modelscope_endpoint())?,
-            hf_cache: config.hf_cache_dir()?,
-            ms_cache: config.modelscope_cache_dir()?,
-            global_headers: config.header_defaults()?,
-            user_agent: config.network.user_agent.clone(),
-            timeout: Duration::from_secs(config.network.timeout_secs.max(1)),
+            hf_endpoint: parse_endpoint(&hub.hf_endpoint())?,
+            ms_endpoint: parse_endpoint(&hub.modelscope_endpoint())?,
+            hf_cache: hub.hf_cache_dir()?,
+            ms_cache: hub.modelscope_cache_dir()?,
+            global_headers: core.header_defaults()?,
+            user_agent: core.network.user_agent.clone(),
+            timeout: Duration::from_secs(core.network.timeout_secs.max(1)),
         })
     }
 
@@ -147,17 +150,12 @@ impl HubClient {
                     }
                 }
             }
-            _ => {}
         }
         let endpoint = match provider {
-            HubProvider::HuggingFace => Some(&self.hf_endpoint),
-            HubProvider::ModelScope => Some(&self.ms_endpoint),
-            _ => None,
+            HubProvider::HuggingFace => &self.hf_endpoint,
+            HubProvider::ModelScope => &self.ms_endpoint,
         };
-        if credentials_added
-            && let Some(endpoint) = endpoint
-            && endpoint.scheme() == "http"
-        {
+        if credentials_added && endpoint.scheme() == "http" {
             tracing::warn!(
                 endpoint = %endpoint,
                 "provider credentials are being sent over plaintext HTTP"
@@ -183,11 +181,6 @@ impl HubClient {
                 HubRepoType::Model => {}
                 HubRepoType::Dataset => {
                     segments.push("datasets");
-                }
-                _ => {
-                    return Err(Error::Backend(
-                        "unsupported Hugging Face repository type".to_string(),
-                    ));
                 }
             }
             push_repo(&mut segments, repo);
@@ -216,9 +209,6 @@ impl HubClient {
             let repo_segment = match repo_type {
                 HubRepoType::Model => "models",
                 HubRepoType::Dataset => "datasets",
-                _ => {
-                    return Err(Error::Backend("unsupported repository type".to_string()));
-                }
             };
             segments.push(repo_segment);
             push_repo(&mut segments, repo);
@@ -240,7 +230,6 @@ impl HubClient {
         let prefix = match repo_type {
             HubRepoType::Model => "models",
             HubRepoType::Dataset => "datasets",
-            _ => "repositories",
         };
         let repo = repo
             .split('/')
@@ -250,7 +239,6 @@ impl HubClient {
         let root = match provider {
             HubProvider::HuggingFace => &self.hf_cache,
             HubProvider::ModelScope => &self.ms_cache,
-            _ => &self.hf_cache,
         };
         root.join(format!("{prefix}--{repo}"))
     }
@@ -272,9 +260,6 @@ impl HubClient {
             let repo_segment = match repo_type {
                 HubRepoType::Model => "models",
                 HubRepoType::Dataset => "datasets",
-                _ => {
-                    return Err(Error::Backend("unsupported repository type".to_string()));
-                }
             };
             segments.push(repo_segment);
             push_repo(&mut segments, repo);
@@ -342,9 +327,6 @@ impl HubClient {
             let repo_segment = match repo_type {
                 HubRepoType::Model => "models",
                 HubRepoType::Dataset => "datasets",
-                _ => {
-                    return Err(Error::Backend("unsupported repository type".to_string()));
-                }
             };
             segments.push(repo_segment);
             push_repo(&mut segments, repo);
@@ -818,15 +800,15 @@ mod tests {
 
     #[test]
     fn proxy_configuration_supports_disabling_ambient_proxies() {
-        let mut config = Config::default();
-        assert!(proxy_from_config(&config).unwrap().is_none());
+        let mut core = CoreConfig::default();
+        assert!(proxy_from_config(&core).unwrap().is_none());
 
-        config.network.proxy = Some(String::new());
-        assert_eq!(config.proxy_setting(), ProxySetting::Disabled);
-        assert!(proxy_from_config(&config).unwrap().is_none());
+        core.network.proxy = Some(String::new());
+        assert_eq!(core.proxy_setting(), ProxySetting::Disabled);
+        assert!(proxy_from_config(&core).unwrap().is_none());
 
-        config.network.proxy = Some("http://127.0.0.1:8080".to_string());
-        assert!(proxy_from_config(&config).unwrap().is_some());
+        core.network.proxy = Some("http://127.0.0.1:8080".to_string());
+        assert!(proxy_from_config(&core).unwrap().is_some());
     }
 
     #[test]
@@ -904,9 +886,9 @@ mod tests {
     #[tokio::test]
     async fn rejects_oversized_metadata_before_buffering_it() {
         let url = spawn_oversized_server().await;
-        let mut config = Config::default();
-        config.network.timeout_secs = 1;
-        let client = HubClient::new(&config).unwrap();
+        let mut core = CoreConfig::default();
+        core.network.timeout_secs = 1;
+        let client = HubClient::new(&core, &HubConfig::default()).unwrap();
         let error = client
             .get_json_limited::<serde_json::Value>(url, &RequestOptions::default(), 64)
             .await
@@ -919,9 +901,10 @@ mod tests {
 
     #[test]
     fn builds_cache_dirs() {
-        let mut config = Config::default();
-        config.hub.hf_cache = Some(PathBuf::from("cache"));
-        let client = HubClient::new(&config).unwrap();
+        let hub = HubConfig::builder()
+            .hf_cache(PathBuf::from("cache"))
+            .build();
+        let client = HubClient::new(&CoreConfig::default(), &hub).unwrap();
         assert_eq!(
             client.cache_repo_dir(HubProvider::HuggingFace, "org/repo", HubRepoType::Model),
             PathBuf::from("cache").join("models--org--repo")

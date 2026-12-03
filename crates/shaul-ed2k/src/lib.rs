@@ -10,6 +10,8 @@
 pub mod aich;
 /// ED2K download backend for shaul.
 pub mod backend;
+/// ED2K backend configuration.
+pub mod config;
 /// ED2K hashing and AICH Base32 helpers.
 pub mod hash;
 /// Parsing of `ed2k://` file, server and server-list links.
@@ -32,4 +34,5 @@ pub mod tags;
 pub mod wire;
 
 pub use backend::Ed2kBackend;
+pub use config::{Ed2kConfig, Ed2kConfigBuilder};
 pub use parser::Ed2kParser;

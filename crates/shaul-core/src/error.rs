@@ -59,18 +59,6 @@ pub enum Error {
     Other(String),
 }
 
-impl From<toml::de::Error> for Error {
-    fn from(value: toml::de::Error) -> Self {
-        Error::Toml(value.to_string())
-    }
-}
-
-impl From<toml::ser::Error> for Error {
-    fn from(value: toml::ser::Error) -> Self {
-        Error::Toml(value.to_string())
-    }
-}
-
 impl Error {
     /// Returns `true` if this error represents a cancellation.
     pub fn is_cancelled(&self) -> bool {

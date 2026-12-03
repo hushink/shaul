@@ -10,6 +10,18 @@
 本文只记录**对外承诺**和**已知风险**，不重复 README 的功能说明。CLI 参数与
 `config.toml` 的兼容性也在承诺范围内，但以行为兼容为主，不承诺内部字段顺序。
 
+## 3.0 配置与协议类型所有权（breaking）
+
+- core 配置改名为 `CoreConfig`；`HubConfig`/`BtConfig`/`Ed2kConfig` 迁入各自
+  后端 crate，并各自提供 fluent builder。
+- 门面 `shaul::Config` 只支持代码配置/反序列化；配置路径、文件、环境变量和
+  `config get/set` 全部归 CLI。
+- `ResourceKind::Hub`/`BitTorrent` 移除，统一为
+  `ResourceKind::Custom` + protocol metadata；`HubProvider`、`HubRepoType`、
+  `BitTorrentSource` 迁出 core。
+- 旧 sidecar 的 `hub` / `bit_torrent` kind 直接失效（见第 3 节例外）。
+- 详见 [ADR-0021](adr/0021-config-and-protocol-ownership.md)。
+
 ## 1. 公开面清单
 
 | crate | 稳定公开面 | 备注 |
@@ -39,7 +51,8 @@
 `DownloadRequest`、`DownloadOutcome`、`FileOutcome`、`BackendCapabilities`、
 `DownloadEngine`、`BlockingEngine`、`Task`、`TaskOptions`、`TaskState`、
 `FileItem`、`FileState`、`TaskResume`、`FileResume`、`Validator`、
-`Config` 及其子配置、`RequestOptions`、`Auth`、`Header`、
+`CoreConfig`、门面 `Config`、`HubConfig`、`BtConfig`、`Ed2kConfig` 及各自
+builder、`RequestOptions`、`Auth`、`Header`、
 `FtpBackend`/`FtpParser`（启用 `ftp` 时）、
 `EventKind`/`DownloadEvent`/`EventSink`、`Checksum`/`ChecksumAlgorithm`、
 `Error`/`Result`、`TaskStore`/`SidecarStore`、`Finalizer` 管线、
@@ -75,6 +88,10 @@ sidecar 的**语义**仍受保护：`TASK_SCHEMA_VERSION = 1`、`TaskResume.vers
 `SidecarStore` 把 resume 清单存放在独立的 `<task-id>.resume.json`，任务 JSON
 不再内联 `resume`；旧的内联清单在下次保存时迁移，两者都保持 schema version 1。
 
+例外（3.0）：Hub 与 BitTorrent 的 `ResourceKind` 专属变体已移除，旧 sidecar
+中 `kind` 为 `hub` / `bit_torrent` 的任务按明确决策直接失效，不提供迁移层；
+升级说明要求重新添加这些任务。其余 `Custom`/`Http` 任务的 sidecar 不受影响。
+
 ## 3. 已应用的兼容性加固
 
 1. **`#[non_exhaustive]`**
@@ -84,18 +101,19 @@ sidecar 的**语义**仍受保护：`TASK_SCHEMA_VERSION = 1`、`TaskResume.vers
      `ChecksumAlgorithm`、`ArchiveKind`。
    - 输出/持久化结构：`Task`、`FileItem`、`TaskResume`、
      `BackendCapabilities`、`FileOutcome`。
-   - 配置：`Config`、`DownloadConfig`、`NetworkConfig`、`HubConfig`、
-     `BtConfig`、`ResolvedOptions`。
+   - 配置：`CoreConfig`、`DownloadConfig`、`NetworkConfig`、`HubConfig`、
+     `BtConfig`、`Ed2kConfig`、门面 `Config`、`ResolvedOptions`。
 2. **构造函数补位**
    - `FileOutcome::new(path, relative_path, size, checksum, checksum_verified)`。
    - `BackendCapabilities::new(segmented, resume, multi_file)`。
-   - `Config::default()` + 字段赋值是配置结构的受支持构造方式。
+   - 每个配置类型提供手写 fluent builder（`XxxConfig::builder()`）；builder
+     与 `Default` + 字段赋值都是受支持的构造方式。
 3. **跨 crate 匹配回退**
-   - `shaul-hub` 对未知 `HubProvider`/`HubRepoType` 返回明确错误或使用中性的
-     cache 前缀，而不是让新增变体导致编译失败。
-   - `shaul-bt` 对未知 `BitTorrentSource` 返回 `Error::InvalidLink`。
+   - `HubProvider`/`HubRepoType` 归 `shaul-hub`，`BitTorrentSource` 归
+     `shaul-bt`；core 不再持有这些协议类型。
+   - 后端通过 `ResourceKind::Custom` 的 protocol 字符串匹配资源。
 4. **`#![forbid(unsafe_code)]`**
-   - 七个 crate 的根模块全部启用；不安全代码只能来自依赖。
+   - 所有 crate 的根模块全部启用；不安全代码只能来自依赖。
 5. **公开面收缩**
    - `shaul-core::util`、`shaul-hub::cache`、`shaul-http::filename` 改为私有，
      避免把内部 helper 变成 1.0 承诺。

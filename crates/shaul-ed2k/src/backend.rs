@@ -10,9 +10,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use shaul_core::{
-    BackendCapabilities, CancellationToken, Config, DownloadBackend, DownloadOutcome,
-    DownloadRequest, Ed2kConfig, Error, EventKind, FileOutcome, Resource, ResourceKind, Result,
-    validate_relative_path,
+    BackendCapabilities, CancellationToken, DownloadBackend, DownloadOutcome, DownloadRequest,
+    Error, EventKind, FileOutcome, Resource, ResourceKind, Result, validate_relative_path,
 };
 use shaul_http::segment::{
     apply_conflict_policy, create_dir_all, ensure_parent, relative_path, remove_dir_all_if_exists,
@@ -20,6 +19,7 @@ use shaul_http::segment::{
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Semaphore;
 
+use crate::config::Ed2kConfig;
 use crate::hash::{BLOCK_SIZE, Ed2kHash, PART_SIZE, hash_file, md4_bytes, part_count};
 use crate::link::PROTOCOL;
 use crate::metadata::{Ed2kMetadata, parse_metadata};
@@ -48,10 +48,10 @@ pub struct Ed2kBackend {
 
 impl Ed2kBackend {
     /// Creates a backend from the global shaul configuration.
-    pub fn new(config: &Config) -> Self {
-        let peer_limit = config.ed2k.peer_limit.unwrap_or(8).max(1);
+    pub fn new(config: &Ed2kConfig) -> Self {
+        let peer_limit = config.peer_limit.unwrap_or(8).max(1);
         Self {
-            config: config.ed2k.clone(),
+            config: config.clone(),
             user_hash: random_user_hash(),
             peer_slots: Arc::new(Semaphore::new(peer_limit)),
         }
@@ -831,8 +831,9 @@ mod tests {
 
     use async_trait::async_trait;
     use shaul_core::{
-        CancellationToken, Config, DownloadBackend, DownloadOutcome, DownloadRequest, EventSink,
-        RequestOptions, Resource, ResourceKind, ResumeCheckpoint, TaskOptions, TaskResume,
+        CancellationToken, CoreConfig, DownloadBackend, DownloadOutcome, DownloadRequest,
+        EventSink, RequestOptions, Resource, ResourceKind, ResumeCheckpoint, TaskOptions,
+        TaskResume,
     };
     use tempfile::tempdir;
     use tokio::net::TcpListener;
@@ -854,12 +855,14 @@ mod tests {
         }
     }
 
-    fn config_for(server: SocketAddrV4) -> Config {
-        let mut config = Config::default();
-        config.ed2k.servers = vec![server.to_string()];
-        config.ed2k.connect_timeout_secs = 2;
-        config.ed2k.io_timeout_secs = 2;
-        config
+    fn config_for(server: SocketAddrV4) -> (CoreConfig, Ed2kConfig) {
+        let core = CoreConfig::default();
+        let ed2k = Ed2kConfig::builder()
+            .servers([server.to_string()])
+            .connect_timeout_secs(2)
+            .io_timeout_secs(2)
+            .build();
+        (core, ed2k)
     }
 
     fn resource(data: &[u8]) -> Resource {
@@ -881,7 +884,7 @@ mod tests {
     }
 
     fn download_request(
-        config: &Config,
+        config: &CoreConfig,
         destination: &std::path::Path,
         resource: Resource,
         cancel: CancellationToken,
@@ -1345,7 +1348,7 @@ mod tests {
 
     #[test]
     fn supports_only_ed2k_custom_resources() {
-        let backend = Ed2kBackend::new(&Config::default());
+        let backend = Ed2kBackend::new(&Ed2kConfig::default());
         assert_eq!(backend.name(), "ed2k");
         let capabilities = backend.capabilities();
         assert!(!capabilities.segmented);
@@ -1362,8 +1365,8 @@ mod tests {
 
     #[tokio::test]
     async fn canceled_requests_return_cancelled() {
-        let config = Config::default();
-        let backend = Ed2kBackend::new(&config);
+        let config = CoreConfig::default();
+        let backend = Ed2kBackend::new(&Ed2kConfig::default());
         let dir = tempdir().unwrap();
         let cancel = CancellationToken::new();
         cancel.cancel();
@@ -1382,8 +1385,8 @@ mod tests {
     #[tokio::test]
     async fn resumes_a_complete_temp_file_without_network() {
         let data: Vec<u8> = (0..200_000).map(|index| (index % 251) as u8).collect();
-        let config = Config::default();
-        let backend = Ed2kBackend::new(&config);
+        let config = CoreConfig::default();
+        let backend = Ed2kBackend::new(&Ed2kConfig::default());
         let dir = tempdir().unwrap();
 
         let temp_dir = dir.path().join("sample.bin.shaul.ed2k.parts");
@@ -1421,8 +1424,8 @@ mod tests {
         let (peer, peer_handle) = spawn_peer(Arc::clone(&data), hash, false, None).await;
         let (server, server_handle) = spawn_server(peer, hash).await;
 
-        let config = config_for(server);
-        let backend = Ed2kBackend::new(&config);
+        let (config, ed2k) = config_for(server);
+        let backend = Ed2kBackend::new(&ed2k);
         let dir = tempdir().unwrap();
         let temp_dir = dir.path().join("sample.bin.shaul.ed2k.parts");
         std::fs::create_dir_all(&temp_dir).unwrap();
@@ -1472,8 +1475,8 @@ mod tests {
         let (peer, peer_handle) = spawn_peer(Arc::clone(&data), hash, true, Some(root)).await;
         let (server, server_handle) = spawn_server(peer, hash).await;
 
-        let config = config_for(server);
-        let backend = Ed2kBackend::new(&config);
+        let (config, ed2k) = config_for(server);
+        let backend = Ed2kBackend::new(&ed2k);
         let dir = tempdir().unwrap();
         let outcome = backend
             .download(download_request(
@@ -1503,8 +1506,8 @@ mod tests {
         let (peer, peer_handle) = spawn_peer(Arc::clone(&data), hash, true, Some([0xFF; 20])).await;
         let (server, server_handle) = spawn_server(peer, hash).await;
 
-        let config = config_for(server);
-        let backend = Ed2kBackend::new(&config);
+        let (config, ed2k) = config_for(server);
+        let backend = Ed2kBackend::new(&ed2k);
         let dir = tempdir().unwrap();
         let error = backend
             .download(download_request(
@@ -1529,8 +1532,8 @@ mod tests {
         let (peer, peer_handle) = spawn_peer(Arc::clone(&data), hash, true, None).await;
         let (server, server_handle) = spawn_server(peer, hash).await;
 
-        let config = config_for(server);
-        let backend = Ed2kBackend::new(&config);
+        let (config, ed2k) = config_for(server);
+        let backend = Ed2kBackend::new(&ed2k);
         let dir = tempdir().unwrap();
         let outcome = backend
             .download(download_request(
@@ -1566,8 +1569,8 @@ mod tests {
         let (primary, primary_handle) = spawn_source_exchange_peer(hash, secondary).await;
         let (server, server_handle) = spawn_server(primary, hash).await;
 
-        let config = config_for(server);
-        let backend = Ed2kBackend::new(&config);
+        let (config, ed2k) = config_for(server);
+        let backend = Ed2kBackend::new(&ed2k);
         let dir = tempdir().unwrap();
         let outcome = backend
             .download(download_request(
@@ -1792,8 +1795,8 @@ mod tests {
         let (peer, peer_handle) = spawn_repairing_peer(Arc::clone(&data), hash, root).await;
         let (server, server_handle) = spawn_server(peer, hash).await;
 
-        let config = config_for(server);
-        let backend = Ed2kBackend::new(&config);
+        let (config, ed2k) = config_for(server);
+        let backend = Ed2kBackend::new(&ed2k);
         let dir = tempdir().unwrap();
         let outcome = backend
             .download(download_request(
@@ -1825,8 +1828,8 @@ mod tests {
         let (peer, peer_handle) = spawn_peer(Arc::clone(&data), hash, true, Some(root)).await;
         let (server, server_handle) = spawn_server(peer, hash).await;
 
-        let config = config_for(server);
-        let backend = Ed2kBackend::new(&config);
+        let (config, ed2k) = config_for(server);
+        let backend = Ed2kBackend::new(&ed2k);
         let dir = tempdir().unwrap();
         let outcome = backend
             .download(download_request(
@@ -1863,9 +1866,9 @@ mod tests {
             spawn_serving_peer(Arc::clone(&data), hash, root, counter_b.clone()).await;
         let (server, server_handle) = spawn_server_multi(vec![peer_a, peer_b], hash).await;
 
-        let mut config = config_for(server);
-        config.ed2k.peer_limit = Some(2);
-        let backend = Ed2kBackend::new(&config);
+        let (config, mut ed2k) = config_for(server);
+        ed2k.peer_limit = Some(2);
+        let backend = Ed2kBackend::new(&ed2k);
         let dir = tempdir().unwrap();
         let outcome = backend
             .download(download_request(

@@ -26,6 +26,7 @@ fn shaul() -> Command {
         "SHAUL_FILE_JOBS",
         "SHAUL_CONTENT_CACHE",
         "SHAUL_CONTENT_CACHE_DIR",
+        "SHAUL_DISK_SPACE_CHECK",
         "SHAUL_SEGMENT_SIZE",
         "SHAUL_RESUME",
         "SHAUL_VERIFY",
@@ -39,6 +40,33 @@ fn shaul() -> Command {
         "SHAUL_USER_AGENT",
         "SHAUL_PROXY",
         "SHAUL_NO_PROXY",
+        "SHAUL_ALLOW_CROSS_ORIGIN_AUTH",
+        "SHAUL_CA_CERTIFICATE",
+        "SHAUL_HF_CACHE",
+        "SHAUL_HF_ENDPOINT",
+        "SHAUL_MODELSCOPE_CACHE",
+        "SHAUL_MODELSCOPE_ENDPOINT",
+        "SHAUL_HUB_USE_CACHE",
+        "SHAUL_BT_DHT",
+        "SHAUL_BT_TRACKERS",
+        "SHAUL_BT_LISTEN",
+        "SHAUL_BT_PERSISTENCE",
+        "SHAUL_BT_PEER_LIMIT",
+        "SHAUL_BT_INITIAL_PEERS",
+        "SHAUL_ED2K_SERVERS",
+        "SHAUL_ED2K_SERVER_LIST",
+        "SHAUL_ED2K_SERVER_LIST_URL",
+        "SHAUL_ED2K_PEER_LIMIT",
+        "SHAUL_ED2K_CONNECT_TIMEOUT_SECS",
+        "SHAUL_ED2K_IO_TIMEOUT_SECS",
+        "SHAUL_ED2K_VERIFY_AICH",
+        "SHAUL_ED2K_CLIENT_NAME",
+        "HF_HOME",
+        "HF_HUB_CACHE",
+        "HF_ENDPOINT",
+        "MODELSCOPE_CACHE",
+        "MODELSCOPE_ENDPOINT",
+        "MODELSCOPE_DOMAIN",
         "HTTP_PROXY",
         "HTTPS_PROXY",
         "ALL_PROXY",
@@ -106,7 +134,7 @@ fn reports_version_and_config_path() {
 fn default_config_path_uses_home_dot_shaul() {
     let output = run(shaul().args(["config", "path"]));
     let printed = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let expected = shaul::Config::default_config_path().unwrap();
+    let expected = shaul::shaul_home().unwrap().join("config.toml");
     assert_eq!(printed, expected.to_string_lossy());
     assert!(
         expected.ends_with(std::path::Path::new(".shaul").join("config.toml")),
@@ -206,6 +234,51 @@ fn config_file_wins_over_environment() {
         ])
         .env("SHAUL_PER_HOST", "33"));
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "33");
+}
+
+#[test]
+fn backend_environment_variables_apply() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_config(&dir, "");
+
+    let output = run(shaul()
+        .args([
+            "--config",
+            path.to_str().unwrap(),
+            "config",
+            "get",
+            "ed2k.servers",
+        ])
+        .env("SHAUL_ED2K_SERVERS", "1.2.3.4:4661"));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "1.2.3.4:4661"
+    );
+
+    let output = run(shaul()
+        .args([
+            "--config",
+            path.to_str().unwrap(),
+            "config",
+            "get",
+            "bt.initial_peers",
+        ])
+        .env("SHAUL_BT_INITIAL_PEERS", "5.6.7.8:6881"));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "5.6.7.8:6881"
+    );
+
+    let output = run(shaul()
+        .args([
+            "--config",
+            path.to_str().unwrap(),
+            "config",
+            "get",
+            "hub.use_cache",
+        ])
+        .env("SHAUL_HUB_USE_CACHE", "true"));
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "true");
 }
 
 #[test]

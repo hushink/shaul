@@ -339,8 +339,8 @@ Yes in the 1.1 line:
 - `network.no_proxy` / `--no-proxy` is a comma-separated bypass list.
 - `network.ca_certificate` / `--cacert` adds PEM root certificates for
   private or corporate HTTPS endpoints.
-- `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` are read by
-  `Config::load`; explicit config and CLI values win.
+- `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` are read by the CLI
+  configuration layering; explicit config and CLI values win.
 - `download.rate_limit` sets a global bytes-per-second cap.
 - `download.per_host_rate_limit` / `--per-host-limit` adds a cap shared by all
   transfers to one host.
@@ -354,8 +354,9 @@ Yes in the 1.1 line:
 
 The proxy covers HTTP/Hub metadata and file transfers. FTP and BitTorrent
 traffic are not proxied, and BitTorrent rate limiting is not part of this
-slice. The library does not read environment variables unless the caller uses
-`Config::load`; `Config::default()` requires the caller to fill these fields.
+slice. The library facade does not read config files or environment variables;
+only the CLI does. Library callers fill the fields they need with the config
+builders or their own deserialization.
 
 ## What do the JSON outputs contain?
 

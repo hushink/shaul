@@ -7,9 +7,9 @@ use async_trait::async_trait;
 #[cfg(feature = "xet")]
 use base64::Engine;
 use shaul_core::{
-    BackendCapabilities, Config, ContentCache, DownloadBackend, DownloadOutcome, DownloadRequest,
-    Error, EventKind, FileOutcome, HubProvider, HubRepoType, Resource, ResourceFile, ResourceKind,
-    Result, ResumeCheckpoint, TaskResume, compute_file_checksum, metrics, sanitize_file_name,
+    BackendCapabilities, ContentCache, CoreConfig, DownloadBackend, DownloadOutcome,
+    DownloadRequest, Error, EventKind, FileOutcome, Resource, ResourceFile, ResourceKind, Result,
+    ResumeCheckpoint, TaskResume, compute_file_checksum, metrics, sanitize_file_name,
     validate_relative_path,
 };
 #[cfg(feature = "xet")]
@@ -19,6 +19,8 @@ use tokio::sync::Mutex;
 
 use crate::cache;
 use crate::client::HubClient;
+use crate::config::HubConfig;
+use crate::resource::{HUB_PROTOCOL, HubProvider, HubRepoType, HubResourceSpec};
 
 #[cfg(feature = "xet")]
 use xet::xet_session::{HeaderMap, HeaderValue, XetFileInfo, XetSession, XetSessionBuilder};
@@ -28,6 +30,7 @@ use xet::xet_session::{HeaderMap, HeaderValue, XetFileInfo, XetSession, XetSessi
 pub struct HubBackend {
     client: Arc<HubClient>,
     http: HttpBackend,
+    use_cache: bool,
     #[cfg(feature = "xet")]
     xet: Arc<std::sync::OnceLock<Option<XetSession>>>,
 }
@@ -107,10 +110,11 @@ fn insert_xet_header(headers: &mut HeaderMap, name: &str, value: &str) -> Result
 impl HubBackend {
     /// Build a Hub backend, reusing the shared segmented HTTP backend for file
     /// transfers.
-    pub fn new(client: Arc<HubClient>, config: &Config) -> Result<Self> {
+    pub fn new(client: Arc<HubClient>, core: &CoreConfig, hub: &HubConfig) -> Result<Self> {
         Ok(Self {
             client,
-            http: HttpBackend::new(config)?,
+            http: HttpBackend::new(core)?,
+            use_cache: hub.use_cache,
             #[cfg(feature = "xet")]
             xet: Arc::new(std::sync::OnceLock::new()),
         })
@@ -123,6 +127,7 @@ impl HubBackend {
         Self {
             client,
             http,
+            use_cache: false,
             #[cfg(feature = "xet")]
             xet: Arc::new(std::sync::OnceLock::new()),
         }
@@ -134,32 +139,28 @@ impl HubBackend {
         Self::with_http(client, http)
     }
 
+    /// Sets the provider-cache default used when a task does not override it.
+    pub fn with_provider_cache(mut self, use_cache: bool) -> Self {
+        self.use_cache = use_cache;
+        self
+    }
+
     #[cfg(feature = "xet")]
     fn xet_token_url(&self, resource: &Resource) -> Result<String> {
-        let ResourceKind::Hub {
-            provider: HubProvider::HuggingFace,
-            repo,
-            repo_type,
-            revision,
-        } = &resource.kind
-        else {
+        let spec = HubResourceSpec::from_resource(resource)?;
+        if spec.provider != HubProvider::HuggingFace {
             return Err(Error::Backend(
                 "Xet is only available for Hugging Face Hub resources".to_string(),
             ));
-        };
-        let repo_segment = match repo_type {
+        }
+        let repo_segment = match spec.repo_type {
             HubRepoType::Model => "models",
             HubRepoType::Dataset => "datasets",
-            _ => {
-                return Err(Error::Backend(
-                    "unsupported Hugging Face repository type for Xet".to_string(),
-                ));
-            }
         };
-        let revision = if revision.trim().is_empty() {
+        let revision = if spec.revision.trim().is_empty() {
             "main"
         } else {
-            revision.as_str()
+            spec.revision.as_str()
         };
         let mut url = self.client.hf_endpoint().clone();
         {
@@ -167,7 +168,7 @@ impl HubBackend {
                 .path_segments_mut()
                 .map_err(|_| Error::Backend("invalid Hugging Face endpoint".to_string()))?;
             segments.push("api").push(repo_segment);
-            for part in repo.split('/').filter(|part| !part.is_empty()) {
+            for part in spec.repo.split('/').filter(|part| !part.is_empty()) {
                 segments.push(part);
             }
             segments.push("xet-read-token").push(revision);
@@ -754,7 +755,10 @@ impl DownloadBackend for HubBackend {
     }
 
     fn supports(&self, resource: &Resource) -> bool {
-        matches!(&resource.kind, ResourceKind::Hub { .. })
+        matches!(
+            &resource.kind,
+            ResourceKind::Custom { protocol } if protocol == HUB_PROTOCOL
+        )
     }
 
     #[tracing::instrument(
@@ -769,19 +773,12 @@ impl DownloadBackend for HubBackend {
                 "--output is not supported for Hub downloads; use --dir".to_string(),
             ));
         }
-        let (provider, repo, repo_type, revision) = match &request.resource.kind {
-            ResourceKind::Hub {
-                provider,
-                repo,
-                repo_type,
-                revision,
-            } => (*provider, repo.clone(), *repo_type, revision.clone()),
-            _ => {
-                return Err(Error::NoBackend(
-                    "HubBackend received a non-Hub resource".to_string(),
-                ));
-            }
-        };
+        let HubResourceSpec {
+            provider,
+            repo,
+            repo_type,
+            revision,
+        } = HubResourceSpec::from_resource(&request.resource)?;
         if request.options.file_jobs > 1 && request.resource.files.len() > 1 {
             self.download_concurrent(&request, provider, &repo, repo_type, &revision)
                 .await
@@ -803,13 +800,14 @@ impl HubBackend {
     ) -> Result<DownloadOutcome> {
         let mut task_resume = request.resume.clone().unwrap_or_default();
         let mut outcomes = Vec::new();
+        let use_cache = request.options.cache.unwrap_or(self.use_cache);
         let repo_name = sanitize_file_name(repo.rsplit('/').next().unwrap_or("repo"));
         for file in &request.resource.files {
             if request.cancel.is_cancelled() {
                 return Err(Error::Cancelled);
             }
             let relative = hub_relative_path(&repo_name, file)?;
-            let outcome = if request.options.cache {
+            let outcome = if use_cache {
                 self.download_with_cache(
                     request,
                     &mut task_resume,
@@ -844,6 +842,7 @@ impl HubBackend {
         let semaphore = Arc::new(tokio::sync::Semaphore::new(
             request.options.file_jobs.max(1),
         ));
+        let use_cache = request.options.cache.unwrap_or(self.use_cache);
         let repo_name = sanitize_file_name(repo.rsplit('/').next().unwrap_or("repo"));
         let mut tasks = tokio::task::JoinSet::new();
         for (index, file) in request.resource.files.iter().cloned().enumerate() {
@@ -870,7 +869,7 @@ impl HubBackend {
                     .await
                     .map_err(|_| Error::Other("file job semaphore closed".to_string()))?;
                 let mut local = local;
-                let outcome = if file_request.options.cache {
+                let outcome = if use_cache {
                     backend
                         .download_with_cache(
                             &file_request,

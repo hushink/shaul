@@ -363,7 +363,7 @@ pub async fn command_clean(config: &Config, args: CleanArgs, json: bool) -> Resu
     let max_bytes = args
         .cache_max_size
         .as_deref()
-        .map(shaul::config::parse_bytes)
+        .map(shaul::parse_bytes)
         .transpose()?;
     let mut removed_cache_entries = 0u64;
     let mut removed_cache_bytes = 0u64;

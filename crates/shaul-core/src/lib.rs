@@ -63,8 +63,9 @@ pub use blocking::BlockingEngine;
 pub use cache::{CachePruneReport, CacheStats, ContentCache};
 pub use checksum::{Checksum, ChecksumAlgorithm, compute_file_checksum};
 pub use config::{
-    BtConfig, Config, DownloadConfig, Ed2kConfig, HubConfig, NetworkConfig, ProxySetting,
-    ResolvedOptions,
+    CoreConfig, CoreConfigBuilder, DownloadConfig, DownloadConfigBuilder, NetworkConfig,
+    NetworkConfigBuilder, ProxySetting, ResolvedOptions, parse_bytes, parse_verify_mode,
+    shaul_home, verify_mode_str,
 };
 pub use disk::ensure_free_space;
 pub use engine::DownloadEngine;
@@ -79,9 +80,7 @@ pub use link::Link;
 pub use parser::{LinkParser, ParseOptions, ParserRegistry};
 pub use path::{safe_join, sanitize_file_name, sanitize_relative_path, validate_relative_path};
 pub use range::{ByteRange, completed_bytes, merge_ranges, missing_ranges, split_range};
-pub use resource::{
-    BitTorrentSource, HubProvider, HubRepoType, Resource, ResourceFile, ResourceKind,
-};
+pub use resource::{Resource, ResourceFile, ResourceKind};
 pub use router::{RoutedResource, Router, backend_arc, parser_arc};
 pub use store::{RunLockGuard, SidecarStore, TaskStore, TaskUpdate};
 pub use task::{

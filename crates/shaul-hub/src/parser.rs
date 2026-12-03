@@ -1,15 +1,19 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use percent_encoding::percent_decode_str;
 use shaul_core::{
-    Error, HubProvider, HubRepoType, Link, LinkParser, ParseOptions, Resource, ResourceFile,
-    ResourceKind, Result, sanitize_file_name, validate_relative_path,
+    Error, Link, LinkParser, ParseOptions, Resource, ResourceFile, ResourceKind, Result,
+    sanitize_file_name, validate_relative_path,
 };
 use url::Url;
 
 use crate::client::{HubClient, HubEntry};
+use crate::resource::{
+    HUB_PROTOCOL, HubProvider, HubRepoType, META_PROVIDER, META_REPO, META_REPO_TYPE, META_REVISION,
+};
 
 #[derive(Clone, Debug)]
 struct HubSpec {
@@ -72,11 +76,8 @@ impl LinkParser for HuggingFaceParser {
                 self.client
                     .hf_resolve_url(&spec.repo, spec.repo_type, &spec.revision, path)?;
             return Ok(Resource {
-                kind: ResourceKind::Hub {
-                    provider: HubProvider::HuggingFace,
-                    repo: spec.repo.clone(),
-                    repo_type: spec.repo_type,
-                    revision: spec.revision.clone(),
+                kind: ResourceKind::Custom {
+                    protocol: HUB_PROTOCOL.to_string(),
                 },
                 name: repo_name(&spec.repo),
                 files: vec![ResourceFile {
@@ -90,8 +91,13 @@ impl LinkParser for HuggingFaceParser {
                 }],
                 request,
                 checksum: options.checksum.clone(),
-                revision: Some(spec.revision),
-                metadata: Default::default(),
+                revision: Some(spec.revision.clone()),
+                metadata: hub_metadata(
+                    HubProvider::HuggingFace,
+                    &spec.repo,
+                    spec.repo_type,
+                    &spec.revision,
+                ),
             });
         }
 
@@ -140,18 +146,20 @@ impl LinkParser for HuggingFaceParser {
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(Resource {
-            kind: ResourceKind::Hub {
-                provider: HubProvider::HuggingFace,
-                repo: spec.repo.clone(),
-                repo_type: spec.repo_type,
-                revision: spec.revision.clone(),
+            kind: ResourceKind::Custom {
+                protocol: HUB_PROTOCOL.to_string(),
             },
             name: repo_name(&spec.repo),
             files,
             request,
             checksum: None,
-            revision: Some(spec.revision),
-            metadata: Default::default(),
+            revision: Some(spec.revision.clone()),
+            metadata: hub_metadata(
+                HubProvider::HuggingFace,
+                &spec.repo,
+                spec.repo_type,
+                &spec.revision,
+            ),
         })
     }
 }
@@ -217,20 +225,36 @@ impl LinkParser for ModelScopeParser {
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(Resource {
-            kind: ResourceKind::Hub {
-                provider: HubProvider::ModelScope,
-                repo: spec.repo.clone(),
-                repo_type: spec.repo_type,
-                revision: spec.revision.clone(),
+            kind: ResourceKind::Custom {
+                protocol: HUB_PROTOCOL.to_string(),
             },
             name: repo_name(&spec.repo),
             files,
             request,
             checksum: None,
-            revision: Some(spec.revision),
-            metadata: Default::default(),
+            revision: Some(spec.revision.clone()),
+            metadata: hub_metadata(
+                HubProvider::ModelScope,
+                &spec.repo,
+                spec.repo_type,
+                &spec.revision,
+            ),
         })
     }
+}
+
+fn hub_metadata(
+    provider: HubProvider,
+    repo: &str,
+    repo_type: HubRepoType,
+    revision: &str,
+) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        (META_PROVIDER.to_string(), provider.as_str().to_string()),
+        (META_REPO.to_string(), repo.to_string()),
+        (META_REPO_TYPE.to_string(), repo_type.as_str().to_string()),
+        (META_REVISION.to_string(), revision.to_string()),
+    ])
 }
 
 fn parse_hf_link(

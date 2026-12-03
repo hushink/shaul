@@ -4,6 +4,7 @@
 #![warn(missing_docs)]
 
 mod args;
+mod config;
 mod config_edit;
 mod maintenance;
 mod render;
@@ -60,7 +61,7 @@ async fn run(cli: Cli) -> Result<()> {
         cacert,
         command,
     } = cli;
-    let (mut config, config_path) = Config::load(config_arg.as_deref())?;
+    let (mut config, config_path) = config::load(config_arg.as_deref())?;
     if let Some(proxy) = proxy {
         config.network.proxy = Some(proxy);
     }
@@ -74,7 +75,7 @@ async fn run(cli: Cli) -> Result<()> {
         config.download.per_host_active = per_host.max(1);
     }
     if let Some(limit) = per_host_limit {
-        let rate = shaul::config::parse_bytes(&limit)?;
+        let rate = shaul::parse_bytes(&limit)?;
         config.download.per_host_rate_limit = (rate > 0).then_some(rate);
     }
     if let Some(retries) = retries {
@@ -260,7 +261,7 @@ async fn command_add(config: &mut Config, args: DownloadArgs, json: bool) -> Res
 
 async fn command_run(config: &mut Config, args: RunArgs, json: bool, quiet: bool) -> Result<()> {
     if let Some(limit) = &args.limit {
-        let rate = shaul::config::parse_bytes(limit)?;
+        let rate = shaul::parse_bytes(limit)?;
         config.download.rate_limit = (rate > 0).then_some(rate);
     }
     if let Some(file_jobs) = args.file_jobs {
@@ -523,9 +524,12 @@ fn command_config(config: &Config, path: &Path, args: ConfigArgs, json: bool) ->
         ConfigCmd::Show => {
             let display = redacted_config(config);
             if json {
-                println!("{}", serde_json::to_string_pretty(&display)?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&config::config_view(&display))?
+                );
             } else {
-                println!("{}", toml::to_string_pretty(&display)?);
+                println!("{}", config::to_toml(&display)?);
             }
         }
         ConfigCmd::Get { key } => {
@@ -535,7 +539,7 @@ fn command_config(config: &Config, path: &Path, args: ConfigArgs, json: bool) ->
                 println!("<redacted>");
                 return Ok(());
             }
-            let value = config.get_value(&key)?;
+            let value = config::get_value(config, &key)?;
             if key == "network.proxy" {
                 println!("{}", redact_proxy(&value));
             } else {
@@ -564,12 +568,12 @@ fn command_config(config: &Config, path: &Path, args: ConfigArgs, json: bool) ->
                     path.display()
                 )));
             }
-            Config::default().save(path)?;
+            config::save(&Config::default(), path)?;
             println!("{}", path.display());
         }
         ConfigCmd::Edit => {
             if !path.exists() {
-                Config::default().save(path)?;
+                config::save(&Config::default(), path)?;
             }
             open_editor(path)?;
         }

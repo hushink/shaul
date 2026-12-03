@@ -126,8 +126,9 @@ mod tests {
 
     #[test]
     fn supports_only_http_mpd_links() {
-        let client =
-            Arc::new(DashClient::new(&shaul_core::Config::default()).expect("client should build"));
+        let client = Arc::new(
+            DashClient::new(&shaul_core::CoreConfig::default()).expect("client should build"),
+        );
         let parser = DashParser::new(client);
         assert!(parser.supports(&Link::new("https://example.com/a.mpd").unwrap()));
         assert!(parser.supports(&Link::new("https://example.com/a.MPD?x=1").unwrap()));

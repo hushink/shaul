@@ -36,15 +36,22 @@ $ shaul ed2k add-server 'ed2k://|server|1.2.3.4|4661|/'
 $ shaul download 'ed2k://|file|example.bin|123456789|<ed2k-hash>|/'
 ```
 
-Library users opt in with `features = ["ed2k"]` and configure servers through
-`Config::ed2k`:
+Library users opt in with `features = ["ed2k"]` and configure the backend with
+`Ed2kConfig::builder()`; the facade aggregates it through `Config::builder()`:
 
-```toml
-[ed2k]
-servers = ["1.2.3.4:4661"]
-server_list = "~/.config/shaul/server.met"   # optional
-peer_limit = 8
+```rust
+use shaul::{Config, Ed2kConfig};
+
+let ed2k = Ed2kConfig::builder()
+    .servers(["1.2.3.4:4661"])
+    .server_list("~/.config/shaul/server.met") // optional
+    .peer_limit(8)
+    .build();
+let config = Config::builder().ed2k(ed2k).build();
 ```
+
+Direct consumers of `shaul-ed2k` pass `&Ed2kConfig` to `Ed2kBackend::new`. The
+CLI owns the `[ed2k]` table in `config.toml` and maps it to this type.
 
 ## Limits
 

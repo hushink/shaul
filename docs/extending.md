@@ -133,8 +133,9 @@ truncate any partial output before writing. If `resume` is true, honor both the
 request manifest and `options.resume`; see [resume.md](resume.md).
 
 Third-party protocols should use `ResourceKind::Custom { protocol }` and put
-their data in `Resource::metadata` / `ResourceFile::metadata`. The complete
-parser + backend + telemetry example is
+their data in `Resource::metadata` / `ResourceFile::metadata`. Built-in Hub and
+BitTorrent resources use the same representation with `hub` and `bittorrent`
+protocol identifiers. The complete parser + backend + telemetry example is
 [`crates/shaul/examples/custom_protocol.rs`](../crates/shaul/examples/custom_protocol.rs).
 
 ## Routing order

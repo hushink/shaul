@@ -178,7 +178,7 @@ impl TaskState {
 }
 
 /// Per-task overrides captured when a task is added. Unset fields fall back to
-/// the corresponding [`Config`](crate::config::Config) defaults.
+/// the corresponding [`CoreConfig`](crate::config::CoreConfig) defaults.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TaskOptions {
     /// Output file or directory override for a single-file direct link.

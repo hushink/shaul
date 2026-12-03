@@ -78,22 +78,25 @@ async fn main() -> shaul::Result<()> {
 }
 ```
 
-`Config::default()` is inert: it reads no config file and no environment
-variables. Use `Config::load` when you want the CLI's layering
-(files, `SHAUL_*`, provider environment variables).
+`Config::default()` is inert: the facade does not read config files or
+environment variables. Build configuration with the fluent builders, or
+deserialize `shaul::Config` yourself. Configuration files and environment
+layering belong to the `shaul` CLI.
 
 ## Configuration
 
 ```rust,no_run
-use shaul::Config;
+use shaul::{Config, NetworkConfig};
 
 fn build() -> shaul::Result<()> {
-    // defaults -> environment -> config file (or $SHAUL_CONFIG / an explicit path)
-    let (config, path) = Config::load(None)?;
-    println!("config: {}", path.display());
-
-    // Apply application flags here so your precedence stays:
-    // flags > config file > environment > defaults.
+    let config = Config::builder()
+        .network(
+            NetworkConfig::builder()
+                .proxy("socks5://127.0.0.1:1080")
+                .no_proxy("localhost,127.0.0.1")
+                .build(),
+        )
+        .build();
     let (engine, _store) = shaul::default_engine(config)?;
     let _ = engine;
     Ok(())
@@ -103,21 +106,29 @@ fn build() -> shaul::Result<()> {
 Useful switches:
 
 ```rust,no_run
-use shaul::{Config, TaskOptions};
+use shaul::{Config, DownloadConfig, NetworkConfig, TaskOptions};
 
 fn configure() -> shaul::Result<(Config, TaskOptions)> {
-    let mut config = Config::default();
-    config.network.proxy = Some("socks5://127.0.0.1:1080".to_string());
-    config.network.no_proxy = Some("localhost,127.0.0.1".to_string());
-    // An empty proxy string disables ambient HTTP(S)_PROXY settings:
-    // config.network.proxy = Some(String::new());
-
-    config.download.rate_limit = Some(8 * 1024 * 1024); // global bytes/sec
-    config.download.per_host_rate_limit = Some(2 * 1024 * 1024);
-    config.download.file_jobs = 4; // files inside one multi-file task
-    config.download.global = 32; // active HTTP transfers across tasks
-    config.download.per_host_active = 8; // active HTTP transfers per host
-    config.download.content_cache = true;
+    let config = Config::builder()
+        .network(
+            NetworkConfig::builder()
+                .proxy("socks5://127.0.0.1:1080")
+                .no_proxy("localhost,127.0.0.1")
+                // An empty proxy string disables ambient HTTP(S)_PROXY:
+                // .proxy("")
+                .build(),
+        )
+        .download(
+            DownloadConfig::builder()
+                .rate_limit(8 * 1024 * 1024) // global bytes/sec
+                .per_host_rate_limit(2 * 1024 * 1024)
+                .file_jobs(4) // files inside one multi-file task
+                .global(32) // active HTTP transfers across tasks
+                .per_host_active(8) // active HTTP transfers per host
+                .content_cache(true)
+                .build(),
+        )
+        .build();
 
     let options = TaskOptions {
         rate_limit: Some(1024 * 1024), // additional per-task cap

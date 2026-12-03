@@ -6,18 +6,21 @@
 
 use std::path::Path;
 
-use shaul::{Config, Error, Result};
+use shaul::{Error, Result};
+
+use crate::config;
 
 /// Validates and sets `key` in the config file at `path`, preserving comments
 /// and unrelated formatting.
 pub fn set_value(path: &Path, key: &str, value: &str) -> Result<()> {
-    let mut config = Config::load_file_only(path)?;
-    config.set_value(key, value)?;
+    let mut config = config::load_file_only(path)?;
+    config::set_value(&mut config, key, value)?;
 
     // Use the typed, validated config as the source of the new TOML value so
     // booleans, integers and arrays keep their native types.
-    let serialized = toml::to_string(&config)?;
-    let full: toml::Value = toml::from_str(&serialized)?;
+    let serialized = config::to_toml(&config)?;
+    let full: toml::Value =
+        toml::from_str(&serialized).map_err(|error| Error::Toml(error.to_string()))?;
     let new_value = lookup(&full, key);
 
     let text = if path.exists() {
@@ -33,7 +36,7 @@ pub fn set_value(path: &Path, key: &str, value: &str) -> Result<()> {
     let text = doc.to_string();
     toml::from_str::<toml::Value>(&text)
         .map_err(|error| Error::Config(format!("generated config is invalid: {error}")))?;
-    Config::save_text(path, &text)
+    config::save_text(path, &text)
 }
 
 fn lookup<'a>(full: &'a toml::Value, key: &str) -> Option<&'a toml::Value> {
@@ -173,6 +176,6 @@ mod tests {
         assert!(text.contains("hf_endpoint = \"https://hf-mirror.com\""));
         assert!(text.contains("state_dir = \"new\""));
         assert!(text.contains("# top comment"));
-        Config::load_file_only(&path).unwrap();
+        config::load_file_only(&path).unwrap();
     }
 }

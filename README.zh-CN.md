@@ -312,6 +312,9 @@ size 的文件可以从内容寻址缓存复用。命中会再次校验；只有
 CLI 参数 > 配置文件 > 环境变量 > 默认值
 ```
 
+配置文件与目录归 CLI 所有。库用户通过 `Config::builder()` 构造
+`shaul::Config`，或自行反序列化；门面不读取文件或环境变量。
+
 `shaul config path` 打印实际路径；`--config PATH` 或 `SHAUL_CONFIG` 可覆盖。
 默认路径为 `~/.shaul/config.toml`，任务状态默认保存在 `~/.shaul/tasks`，
 缓存默认位于 `~/.shaul/cache`。`shaul config init|show|get|set|edit` 管理配置。
@@ -413,6 +416,8 @@ provider token 在运行时解析，不会写入任务 sidecar。Unix 上 sideca
 - BitTorrent 只做 leech：下载期间响应上传，完成后暂停，不常驻做种。目标位置
   已有文件时默认拒绝覆盖，需显式 `--force`；正常情况下续传由 librqbit 的
   持久化状态负责。
+- 从 2.x 升级：Hub 与 BitTorrent 资源不再使用专属 `ResourceKind` 变体，旧
+  sidecar 中 `kind` 为 `hub` 或 `bit_torrent` 的任务无法读取，需要重新添加。
 - ED2K 严格只下载，且只使用配置中的服务器列表：拒绝 peer 上传请求、从不发布
   文件，临时 part 写入 `<output>.shaul.ed2k.parts/`，完成后校验 Red ED2K
   哈希，链接带 AICH 根时同时校验 AICH。`--mirror` 与内容缓存不适用。

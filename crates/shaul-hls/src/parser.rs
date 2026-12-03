@@ -185,8 +185,9 @@ mod tests {
 
     #[test]
     fn supports_only_http_m3u8_links() {
-        let client =
-            Arc::new(HlsClient::new(&shaul_core::Config::default()).expect("client should build"));
+        let client = Arc::new(
+            HlsClient::new(&shaul_core::CoreConfig::default()).expect("client should build"),
+        );
         let parser = HlsParser::new(client);
         assert!(parser.supports(&Link::new("https://example.com/a.m3u8").unwrap()));
         assert!(parser.supports(&Link::new("https://example.com/a.M3U8?x=1").unwrap()));

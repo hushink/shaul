@@ -76,22 +76,24 @@ async fn main() -> shaul::Result<()> {
 }
 ```
 
-`Config::default()` 是“惰性”的：不读配置文件，也不读环境变量。若需要 CLI
-同款的配置分层（配置文件、`SHAUL_*`、provider 环境变量），使用
-`Config::load`。
+`Config::default()` 是“惰性”的：门面不读取配置文件，也不读取环境变量。
+配置通过 fluent builder 构造，或由调用方自行反序列化 `shaul::Config`。
+配置文件与环境变量分层归 `shaul` CLI 所有。
 
 ## 配置
 
 ```rust,no_run
-use shaul::Config;
+use shaul::{Config, NetworkConfig};
 
 fn build() -> shaul::Result<()> {
-    // 默认值 -> 环境变量 -> 配置文件（或 $SHAUL_CONFIG / 显式路径）
-    let (config, path) = Config::load(None)?;
-    println!("config: {}", path.display());
-
-    // 在这里叠加应用自身的命令行参数，保持优先级：
-    // 命令行 > 配置文件 > 环境变量 > 默认值。
+    let config = Config::builder()
+        .network(
+            NetworkConfig::builder()
+                .proxy("socks5://127.0.0.1:1080")
+                .no_proxy("localhost,127.0.0.1")
+                .build(),
+        )
+        .build();
     let (engine, _store) = shaul::default_engine(config)?;
     let _ = engine;
     Ok(())
@@ -101,21 +103,29 @@ fn build() -> shaul::Result<()> {
 常用开关：
 
 ```rust,no_run
-use shaul::{Config, TaskOptions};
+use shaul::{Config, DownloadConfig, NetworkConfig, TaskOptions};
 
 fn configure() -> shaul::Result<(Config, TaskOptions)> {
-    let mut config = Config::default();
-    config.network.proxy = Some("socks5://127.0.0.1:1080".to_string());
-    config.network.no_proxy = Some("localhost,127.0.0.1".to_string());
-    // 将 proxy 设为空字符串可禁用环境变量 HTTP(S)_PROXY：
-    // config.network.proxy = Some(String::new());
-
-    config.download.rate_limit = Some(8 * 1024 * 1024); // 全局字节/秒
-    config.download.per_host_rate_limit = Some(2 * 1024 * 1024);
-    config.download.file_jobs = 4; // 单个多文件任务内的并发文件数
-    config.download.global = 32; // 所有任务的活动 HTTP 传输上限
-    config.download.per_host_active = 8; // 每个主机的活动传输上限
-    config.download.content_cache = true;
+    let config = Config::builder()
+        .network(
+            NetworkConfig::builder()
+                .proxy("socks5://127.0.0.1:1080")
+                .no_proxy("localhost,127.0.0.1")
+                // 将 proxy 设为空字符串可禁用环境变量 HTTP(S)_PROXY：
+                // .proxy("")
+                .build(),
+        )
+        .download(
+            DownloadConfig::builder()
+                .rate_limit(8 * 1024 * 1024) // 全局字节/秒
+                .per_host_rate_limit(2 * 1024 * 1024)
+                .file_jobs(4) // 单个多文件任务内的并发文件数
+                .global(32) // 所有任务的活动 HTTP 传输上限
+                .per_host_active(8) // 每个主机的活动传输上限
+                .content_cache(true)
+                .build(),
+        )
+        .build();
 
     let options = TaskOptions {
         rate_limit: Some(1024 * 1024), // 额外的单任务限速

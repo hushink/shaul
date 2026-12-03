@@ -18,10 +18,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use shaul_core::{
-    CancellationToken, Config, DownloadBackend, DownloadOutcome, DownloadRequest, EventSink, Link,
-    LinkParser, ParseOptions, ResumeCheckpoint, TaskOptions, TaskResume,
+    CancellationToken, CoreConfig, DownloadBackend, DownloadOutcome, DownloadRequest, EventSink,
+    Link, LinkParser, ParseOptions, ResumeCheckpoint, TaskOptions, TaskResume,
 };
-use shaul_ed2k::{Ed2kBackend, Ed2kParser};
+use shaul_ed2k::{Ed2kBackend, Ed2kConfig, Ed2kParser};
 use tempfile::tempdir;
 use uuid::Uuid;
 
@@ -40,19 +40,20 @@ async fn downloads_from_the_live_ed2k_network() {
     let link_text = std::env::var("SHAUL_ED2K_TEST_LINK")
         .expect("set SHAUL_ED2K_TEST_LINK to an ed2k:// file link you may download");
 
-    let mut config = Config::default();
+    let core = CoreConfig::default();
+    let mut ed2k = Ed2kConfig::default();
     if let Ok(server) = std::env::var("SHAUL_ED2K_TEST_SERVER") {
-        config.ed2k.servers = vec![server];
+        ed2k.servers = vec![server];
     }
     if let Ok(path) = std::env::var("SHAUL_ED2K_TEST_SERVER_LIST") {
-        config.ed2k.server_list = Some(PathBuf::from(path));
+        ed2k.server_list = Some(PathBuf::from(path));
     }
     assert!(
-        !config.ed2k.servers.is_empty() || config.ed2k.server_list.is_some(),
+        !ed2k.servers.is_empty() || ed2k.server_list.is_some(),
         "set SHAUL_ED2K_TEST_SERVER or SHAUL_ED2K_TEST_SERVER_LIST"
     );
-    config.ed2k.connect_timeout_secs = 30;
-    config.ed2k.io_timeout_secs = 60;
+    ed2k.connect_timeout_secs = 30;
+    ed2k.io_timeout_secs = 60;
 
     let link = Link::new(link_text).unwrap();
     let resource = Ed2kParser
@@ -70,9 +71,7 @@ async fn downloads_from_the_live_ed2k_network() {
         .map(|dir| dir.path().to_path_buf())
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("SHAUL_ED2K_TEST_DEST").unwrap()));
 
-    let options = config
-        .resolve(&destination, &TaskOptions::default())
-        .unwrap();
+    let options = core.resolve(&destination, &TaskOptions::default()).unwrap();
     let request = DownloadRequest {
         task_id: Uuid::new_v4(),
         resource,
@@ -84,7 +83,7 @@ async fn downloads_from_the_live_ed2k_network() {
         checkpoint: Arc::new(NoopCheckpoint),
     };
 
-    let backend = Ed2kBackend::new(&config);
+    let backend = Ed2kBackend::new(&ed2k);
     let outcome = backend
         .download(request)
         .await

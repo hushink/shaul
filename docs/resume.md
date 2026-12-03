@@ -5,6 +5,11 @@ is conservative by default: when a backend or server cannot prove that
 partial bytes still belong to the same object, shaul restarts the file instead
 of appending to stale data.
 
+> **3.0 sidecar note:** Hub and BitTorrent resources now use
+> `ResourceKind::Custom` with protocol metadata. Sidecars whose `kind` is the
+> old `hub` or `bit_torrent` value cannot be deserialized; re-add those tasks.
+> HTTP, Custom (HLS/DASH/ED2K/FTP) and other existing tasks keep working.
+
 ## Controls
 
 - `download.resume` / `TaskOptions.resume` enable or disable resume.

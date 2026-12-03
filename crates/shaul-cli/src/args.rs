@@ -498,11 +498,7 @@ impl DownloadArgs {
         } else {
             None
         };
-        let rate_limit = self
-            .limit
-            .as_deref()
-            .map(shaul::config::parse_bytes)
-            .transpose()?;
+        let rate_limit = self.limit.as_deref().map(shaul::parse_bytes).transpose()?;
         let mirrors = self
             .mirror
             .iter()

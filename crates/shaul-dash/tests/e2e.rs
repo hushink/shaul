@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use shaul_core::{Config, DownloadEngine, Link, SidecarStore, TaskOptions, TaskState};
+use shaul_core::{CoreConfig, DownloadEngine, Link, SidecarStore, TaskOptions, TaskState};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -309,8 +309,8 @@ async fn respond(socket: &mut TcpStream, status: &str, body: &[u8]) {
     let _ = socket.shutdown().await;
 }
 
-fn test_config(dir: &Path) -> Config {
-    let mut config = Config::default();
+fn test_config(dir: &Path) -> CoreConfig {
+    let mut config = CoreConfig::default();
     config.state_dir = Some(dir.join("state"));
     config.download.dir = dir.join("downloads");
     config.download.connections = 2;
@@ -321,7 +321,7 @@ fn test_config(dir: &Path) -> Config {
     config
 }
 
-fn engine(config: &Config) -> DownloadEngine {
+fn engine(config: &CoreConfig) -> DownloadEngine {
     let router = shaul_dash::default_router(config).unwrap();
     let store = Arc::new(SidecarStore::new(config.state_dir().unwrap()).unwrap());
     DownloadEngine::new(Arc::new(router), store, config.clone())
@@ -329,7 +329,7 @@ fn engine(config: &Config) -> DownloadEngine {
 
 async fn download(
     engine: &DownloadEngine,
-    config: &Config,
+    config: &CoreConfig,
     url: String,
     options: TaskOptions,
 ) -> shaul_core::Task {

@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 use crate::backend::{
     DownloadBackend, DownloadOutcome, DownloadRequest, FileOutcome, ResumeCheckpoint,
 };
-use crate::config::{Config, ResolvedOptions};
+use crate::config::{CoreConfig, ResolvedOptions};
 use crate::disk::ensure_free_space;
 use crate::error::{Error, Result};
 use crate::event::{EventKind, EventSink};
@@ -32,7 +32,7 @@ use crate::telemetry::{NoopTelemetry, Telemetry, metrics};
 pub struct DownloadEngine {
     router: Arc<Router>,
     store: Arc<dyn TaskStore>,
-    config: Config,
+    config: CoreConfig,
     events: EventSink,
     running: Arc<Mutex<HashMap<TaskId, CancellationToken>>>,
     finalizers: FinalizerPipeline,
@@ -43,7 +43,7 @@ impl DownloadEngine {
     /// Creates an engine over the given router, task store and configuration.
     /// Subscribe with [`DownloadEngine::subscribe`] before adding tasks to
     /// observe their events.
-    pub fn new(router: Arc<Router>, store: Arc<dyn TaskStore>, config: Config) -> Self {
+    pub fn new(router: Arc<Router>, store: Arc<dyn TaskStore>, config: CoreConfig) -> Self {
         let (events, _) = EventSink::channel(4096);
         Self {
             router,
@@ -94,7 +94,7 @@ impl DownloadEngine {
     }
 
     /// Returns the configuration used to resolve task options.
-    pub fn config(&self) -> &Config {
+    pub fn config(&self) -> &CoreConfig {
         &self.config
     }
 
@@ -912,7 +912,7 @@ mod tests {
     fn engine_with_store(dir: &std::path::Path) -> (DownloadEngine, Arc<SidecarStore>) {
         let store = Arc::new(SidecarStore::new(dir).unwrap());
         let router = Router::new(ParserRegistry::new(), Vec::new());
-        let engine = DownloadEngine::new(Arc::new(router), store.clone(), Config::default());
+        let engine = DownloadEngine::new(Arc::new(router), store.clone(), CoreConfig::default());
         (engine, store)
     }
 
@@ -1205,7 +1205,7 @@ mod tests {
         store.save(&task).await.unwrap();
 
         let router = Router::new(ParserRegistry::new(), Vec::new());
-        let engine = DownloadEngine::new(Arc::new(router), store.clone(), Config::default());
+        let engine = DownloadEngine::new(Arc::new(router), store.clone(), CoreConfig::default());
         let requeued = engine.requeue_stale().await.unwrap();
         assert!(requeued.is_empty());
         assert_eq!(store.load(task.id).await.unwrap().state, TaskState::Running);
@@ -1272,7 +1272,8 @@ mod tests {
                 ParserRegistry::new().with(Arc::new(SingleFileParser)),
                 vec![backend],
             );
-            let engine = DownloadEngine::new(Arc::new(router), store.clone(), Config::default());
+            let engine =
+                DownloadEngine::new(Arc::new(router), store.clone(), CoreConfig::default());
             (engine, store)
         };
         let task = engine
@@ -1308,7 +1309,7 @@ mod tests {
             ParserRegistry::new().with(Arc::new(SingleFileParser)),
             vec![backend],
         );
-        let engine = DownloadEngine::new(Arc::new(router), store.clone(), Config::default());
+        let engine = DownloadEngine::new(Arc::new(router), store.clone(), CoreConfig::default());
         let task = engine
             .add(
                 Link::new("https://example.com/file.bin").unwrap(),
@@ -1386,7 +1387,7 @@ mod tests {
         task.state = TaskState::Running;
         store.save(&task).await.unwrap();
 
-        let options = Config::default()
+        let options = CoreConfig::default()
             .resolve(&task.destination, &task.options)
             .unwrap();
         let resource = Resource::http_file(
@@ -1471,7 +1472,7 @@ mod tests {
         task.state = TaskState::Running;
         store.save(&task).await.unwrap();
 
-        let mut options = Config::default()
+        let mut options = CoreConfig::default()
             .resolve(&task.destination, &task.options)
             .unwrap();
         options.verify = VerifyMode::Require;

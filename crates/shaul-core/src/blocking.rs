@@ -4,7 +4,7 @@ use std::sync::Arc;
 use tokio::runtime::{Builder, Runtime};
 use tokio_util::sync::CancellationToken;
 
-use crate::config::Config;
+use crate::config::CoreConfig;
 use crate::engine::DownloadEngine;
 use crate::error::{Error, Result};
 use crate::event::DownloadEvent;
@@ -22,7 +22,7 @@ pub struct BlockingEngine {
 
 impl BlockingEngine {
     /// Creates an engine backed by a dedicated multi-threaded Tokio runtime.
-    pub fn new(router: Router, store: Arc<dyn TaskStore>, config: Config) -> Result<Self> {
+    pub fn new(router: Router, store: Arc<dyn TaskStore>, config: CoreConfig) -> Result<Self> {
         let runtime = Builder::new_multi_thread()
             .enable_all()
             .build()

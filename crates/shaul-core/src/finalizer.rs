@@ -315,7 +315,7 @@ async fn run_extraction(
 mod tests {
     use super::*;
     use crate::archive::{ArchiveExtractor, ExtractReport, ExtractorRequest};
-    use crate::config::Config;
+    use crate::config::CoreConfig;
     use crate::task::TaskOptions;
 
     struct DemoExtractor;
@@ -353,7 +353,7 @@ mod tests {
             extract: Some(true),
             ..TaskOptions::default()
         };
-        let options = Config::default()
+        let options = CoreConfig::default()
             .resolve(&destination, &task_options)
             .unwrap();
         let (events, _receiver) = EventSink::channel(16);

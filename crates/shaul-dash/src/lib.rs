@@ -38,10 +38,10 @@ pub use parser::{DASH_PROTOCOL, DashParser};
 
 use std::sync::Arc;
 
-use shaul_core::{Config, ParserRegistry, Result, Router, backend_arc, parser_arc};
+use shaul_core::{CoreConfig, ParserRegistry, Result, Router, backend_arc, parser_arc};
 
 /// Build a router containing only the DASH parser and backend.
-pub fn default_router(config: &Config) -> Result<Router> {
+pub fn default_router(config: &CoreConfig) -> Result<Router> {
     let client = Arc::new(DashClient::new(config)?);
     let http = shaul_http::HttpBackend::new(config)?;
     let parsers = ParserRegistry::new().with(parser_arc(DashParser::new(client.clone())));

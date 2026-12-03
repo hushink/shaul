@@ -37,10 +37,10 @@ The easiest entry point is the [`shaul`](https://crates.io/crates/shaul)
 facade. To embed only the HTTP stack:
 
 ```rust,no_run
-use shaul_core::Config;
+use shaul_core::CoreConfig;
 
 fn main() -> shaul_core::Result<()> {
-    let config = Config::default();
+    let config = CoreConfig::builder().build();
     let router = shaul_http::default_router(&config)?;
     let _ = router;
     Ok(())

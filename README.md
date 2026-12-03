@@ -337,6 +337,10 @@ Precedence is:
 CLI flags > config file > environment variables > defaults
 ```
 
+The configuration file belongs to the CLI. Library users build
+`shaul::Config` with `Config::builder()` or deserialize it in their own code;
+the facade does not read files or environment variables.
+
 `shaul config path` prints the resolved config path. `--config PATH` or
 `SHAUL_CONFIG` overrides it. The default is `~/.shaul/config.toml`; task state
 defaults to `~/.shaul/tasks` and caches to `~/.shaul/cache`.
@@ -456,6 +460,9 @@ redacts sensitive headers and removes query strings from HTTP task views.
   torrent is paused after completion. Existing destination files are refused
   unless `--force` is passed; librqbit's persisted state normally handles
   resume.
+- Upgrading from 2.x: Hub and BitTorrent resources no longer use dedicated
+  `ResourceKind` variants, so sidecars whose `kind` is `hub` or `bit_torrent`
+  are not readable. Re-add those tasks after upgrading.
 - ED2K is strictly download-only and uses only the configured server list. It
   refuses peer upload requests, never publishes files, stages parts under
   `<output>.shaul.ed2k.parts/`, and verifies the final Red ED2K hash plus AICH

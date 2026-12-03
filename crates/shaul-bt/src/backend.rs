@@ -12,10 +12,15 @@ use librqbit::{
     SessionPersistenceConfig, TorrentStatsState,
 };
 use shaul_core::{
-    BackendCapabilities, BitTorrentSource, Config, DownloadBackend, DownloadOutcome,
-    DownloadRequest, Error, EventKind, FileOutcome, ResourceKind, Result,
+    BackendCapabilities, CoreConfig, DownloadBackend, DownloadOutcome, DownloadRequest, Error,
+    EventKind, FileOutcome, ResourceKind, Result,
 };
 use tokio::sync::OnceCell;
+
+use crate::config::BtConfig;
+use crate::resource::{
+    BT_PROTOCOL, BitTorrentSource, META_MAGNET, META_TORRENT_PATH, source_from_resource,
+};
 
 /// BitTorrent download backend. The librqbit session starts lazily on the
 /// first task; completed torrents are paused and never seeded.
@@ -39,24 +44,24 @@ struct BtOptions {
 }
 
 impl BtBackend {
-    /// Create a backend using the BitTorrent settings from `config`.
+    /// Create a backend from shared and BitTorrent-specific configuration.
     ///
     /// Construction does not create directories or validate BT-only settings,
     /// so commands such as `shaul list` have no BT-related side effects.
-    pub fn new(config: &Config) -> Result<Self> {
-        let state_dir = config.state_dir()?.join("bt");
-        let output_root = absolute_path(&config.download.dir);
+    pub fn new(core: &CoreConfig, bt: &BtConfig) -> Result<Self> {
+        let state_dir = core.state_dir()?.join("bt");
+        let output_root = absolute_path(&core.download.dir);
         Ok(Self {
             session: Arc::new(OnceCell::new()),
             output_root,
             state_dir,
             options: BtOptions {
-                dht: config.bt.dht,
-                trackers: config.bt.trackers,
-                listen: config.bt.listen,
-                persistence: config.bt.persistence,
-                peer_limit: config.bt.peer_limit,
-                initial_peers: config.bt.initial_peers.clone(),
+                dht: bt.dht,
+                trackers: bt.trackers,
+                listen: bt.listen,
+                persistence: bt.persistence,
+                peer_limit: bt.peer_limit,
+                initial_peers: bt.initial_peers.clone(),
                 client_name: format!("shaul/{}", env!("CARGO_PKG_VERSION")),
             },
         })
@@ -98,18 +103,11 @@ impl BtBackend {
                 "--output is not supported for BitTorrent; use --dir".to_string(),
             ));
         }
-        let source = match &request.resource.kind {
-            ResourceKind::BitTorrent { source, .. } => *source,
-            _ => {
-                return Err(Error::NoBackend(
-                    "BtBackend received a non-BitTorrent resource".to_string(),
-                ));
-            }
-        };
+        let source = source_from_resource(&request.resource)?;
         let add = match source {
             BitTorrentSource::Magnet => {
                 let magnet =
-                    request.resource.metadata.get("bt.magnet").ok_or_else(|| {
+                    request.resource.metadata.get(META_MAGNET).ok_or_else(|| {
                         Error::InvalidLink("magnet resource is missing".to_string())
                     })?;
                 AddTorrent::from_url(magnet.clone())
@@ -118,17 +116,12 @@ impl BtBackend {
                 let path = request
                     .resource
                     .metadata
-                    .get("bt.torrent_path")
+                    .get(META_TORRENT_PATH)
                     .ok_or_else(|| Error::InvalidLink("torrent path is missing".to_string()))?;
                 let bytes = tokio::fs::read(path).await.map_err(|error| {
                     Error::Backend(format!("cannot read torrent file {path}: {error}"))
                 })?;
                 AddTorrent::from_bytes(bytes)
-            }
-            _ => {
-                return Err(Error::InvalidLink(
-                    "unsupported BitTorrent source".to_string(),
-                ));
             }
         };
 
@@ -311,7 +304,10 @@ impl DownloadBackend for BtBackend {
     }
 
     fn supports(&self, resource: &shaul_core::Resource) -> bool {
-        matches!(&resource.kind, ResourceKind::BitTorrent { .. })
+        matches!(
+            &resource.kind,
+            ResourceKind::Custom { protocol } if protocol == BT_PROTOCOL
+        )
     }
 
     #[tracing::instrument(
@@ -385,14 +381,16 @@ mod tests {
     #[test]
     fn construction_does_not_create_directories() {
         let base = tempfile::tempdir().unwrap();
-        let mut config = Config::default();
-        config.download.dir = base.path().join("downloads");
-        config.state_dir = Some(base.path().join("state"));
-        config.bt.initial_peers = vec!["not-an-address".to_string()];
+        let mut core = CoreConfig::default();
+        core.download.dir = base.path().join("downloads");
+        core.state_dir = Some(base.path().join("state"));
+        let bt = BtConfig::builder()
+            .initial_peers(["not-an-address"])
+            .build();
 
-        let backend = BtBackend::new(&config).unwrap();
+        let backend = BtBackend::new(&core, &bt).unwrap();
         drop(backend);
-        assert!(!config.download.dir.exists());
-        assert!(!config.state_dir.as_ref().unwrap().join("bt").exists());
+        assert!(!core.download.dir.exists());
+        assert!(!core.state_dir.as_ref().unwrap().join("bt").exists());
     }
 }
