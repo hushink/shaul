@@ -113,17 +113,21 @@ async fn http_connect(stream: &mut TcpStream, host: &str, port: u16, proxy: &Url
         .map_err(Error::Io)?;
     stream.flush().await.map_err(Error::Io)?;
 
+    // Read exactly one byte at a time: a chunked read can consume the first
+    // bytes the tunneled server sends (for example an FTP greeting) if the
+    // proxy coalesces them with the CONNECT response, and those bytes would
+    // be lost. CONNECT responses are small, so the extra syscalls are cheap.
     let mut response = Vec::new();
-    let mut chunk = [0_u8; 1024];
+    let mut byte = [0_u8; 1];
     loop {
-        let read = stream.read(&mut chunk).await.map_err(Error::Io)?;
+        let read = stream.read(&mut byte).await.map_err(Error::Io)?;
         if read == 0 {
             return Err(Error::Backend(
                 "proxy closed the connection during CONNECT".to_string(),
             ));
         }
-        response.extend_from_slice(&chunk[..read]);
-        if response.windows(4).any(|window| window == b"\r\n\r\n") {
+        response.push(byte[0]);
+        if response.ends_with(b"\r\n\r\n") {
             break;
         }
         if response.len() > CONNECT_RESPONSE_LIMIT {
@@ -395,6 +399,51 @@ mod tests {
         stream.read_exact(&mut reply).await.unwrap();
         assert_eq!(&reply, b"ping");
         proxy_handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn preserves_bytes_after_the_proxy_connect_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 256];
+            loop {
+                let read = stream.read(&mut chunk).await.unwrap();
+                if read == 0 {
+                    return;
+                }
+                request.extend_from_slice(&chunk[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            // A proxy may coalesce the CONNECT response with the first bytes
+            // the tunneled server sends, so the CONNECT reader must not consume
+            // anything past the response header.
+            stream
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n220 ready\r\n")
+                .await
+                .unwrap();
+            let read = stream.read(&mut chunk).await.unwrap();
+            stream.write_all(&chunk[..read]).await.unwrap();
+        });
+        let proxy = Url::parse(&format!("http://{address}")).unwrap();
+        let mut stream = connect_tcp("127.0.0.1", 21, Some(&proxy), &[], Duration::from_secs(2))
+            .await
+            .unwrap();
+        let mut banner = [0_u8; 11];
+        tokio::time::timeout(Duration::from_millis(500), stream.read_exact(&mut banner))
+            .await
+            .expect("the tunneled greeting must survive the proxy CONNECT response")
+            .unwrap();
+        assert_eq!(&banner, b"220 ready\r\n");
+        stream.write_all(b"ping").await.unwrap();
+        let mut reply = [0_u8; 4];
+        stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"ping");
+        handle.await.unwrap();
     }
 
     #[tokio::test]
