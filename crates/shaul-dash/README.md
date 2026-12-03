@@ -57,6 +57,12 @@ external `ffmpeg` stream copy:
 $ shaul download https://example.com/video/manifest.mpd --remux-periods
 ```
 
+Download static text tracks as sidecar files next to the output:
+
+```console
+$ shaul download https://example.com/video/manifest.mpd --subtitles
+```
+
 `DashParser` and `DashBackend` can also be registered in a custom router. The
 backend is protocol-isolated: `shaul-core` does not depend on DASH.
 
@@ -103,6 +109,12 @@ backend is protocol-isolated: `shaul-core` does not depend on DASH.
   `--audio-include` / `--audio-exclude` globs select audio by representation id,
   adaptation id, MIME, codecs, language, resolution or bandwidth. Live captures
   record audio and video windows together and remux when the capture stops
+- Optional subtitle sidecars for static manifests with `--subtitles` (or
+  `TaskOptions::subtitles`): every text AdaptationSet becomes
+  `<output>.<lang>.<ext>` (`vtt`, `ttml`, `srt`, ...). Tracks are matched
+  across Periods by AdaptationSet id, then language; the highest-bandwidth
+  Representation is chosen and duplicate labels get a numeric suffix. Live
+  captures do not record subtitles
 
 ## TODO / future work
 
@@ -115,7 +127,7 @@ roadmap:
 - `availabilityTimeOffset`, low-latency chunked delivery and DVR-window start
   selection
 - DRM (`ContentProtection`, CENC) and `xlink:href`
-- Subtitles and thumbnails
+- Thumbnail (image) AdaptationSets
 - `sidx` parsing and segment-internal byte-level resume
 - Content-addressed cache for the final output
 - `--mirror` support (currently ignored for DASH tasks)

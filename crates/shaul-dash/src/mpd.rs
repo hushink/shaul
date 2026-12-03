@@ -100,6 +100,23 @@ pub struct ManifestSelection {
     pub requires_remux: bool,
 }
 
+/// One text track selected for sidecar download.
+#[derive(Clone, Debug)]
+pub struct SubtitleTrack {
+    /// Stable output label, preferring `lang`, then the AdaptationSet id.
+    pub label: String,
+    /// Declared language, when present.
+    pub lang: Option<String>,
+    /// Effective MIME type.
+    pub mime_type: Option<String>,
+    /// Sidecar file extension (`vtt`, `ttml`, `srt`, `txt`, ...).
+    pub extension: &'static str,
+    /// Optional initialization segment, written once.
+    pub initialization: Option<SegmentRef>,
+    /// Media segments in Period order.
+    pub segments: Vec<SegmentRef>,
+}
+
 /// One Period's initialization and media segments within a selected
 /// representation.
 #[derive(Clone, Debug)]
@@ -456,6 +473,99 @@ impl DashManifest {
         }
         self.select_with_category(include, exclude, Some(1), allow_remux)
             .map(Some)
+    }
+
+    /// Selects every text track in a static manifest for sidecar download.
+    ///
+    /// Tracks are matched across Periods by AdaptationSet id, then language.
+    /// Within one AdaptationSet the highest-bandwidth text Representation is
+    /// chosen. A track's Period segments must share the same format and
+    /// initialization segment.
+    pub fn select_subtitles(&self) -> Result<Vec<SubtitleTrack>> {
+        struct Track {
+            key: String,
+            label: String,
+            lang: Option<String>,
+            mime_type: Option<String>,
+            extension: &'static str,
+            initialization: Option<SegmentRef>,
+            segments: Vec<SegmentRef>,
+        }
+
+        if self.dynamic {
+            return Err(Error::Backend(
+                "DASH subtitle sidecars require a static manifest".to_string(),
+            ));
+        }
+        let mut tracks: Vec<Track> = Vec::new();
+        for (period_index, period) in self.periods.iter().enumerate() {
+            let mut position = 0usize;
+            for set in &period.adaptation_sets {
+                let Some(representation) = best_text_representation(set) else {
+                    continue;
+                };
+                let resolved = resolve_selected(
+                    self,
+                    period,
+                    set,
+                    representation,
+                    self.period_total_duration(period_index),
+                )?;
+                let key = subtitle_track_key(set, &resolved, position);
+                let label = resolved
+                    .lang
+                    .clone()
+                    .or_else(|| set.id.clone())
+                    .unwrap_or_else(|| format!("track-{}", position + 1));
+                let extension = subtitle_extension(resolved.mime_type.as_deref());
+                position += 1;
+
+                if let Some(track) = tracks.iter_mut().find(|track| track.key == key) {
+                    if track.extension != extension {
+                        return Err(Error::Backend(
+                            "multi-period DASH subtitle formats differ between Periods".to_string(),
+                        ));
+                    }
+                    if let (Some(first), Some(next)) = (&track.mime_type, &resolved.mime_type)
+                        && first != next
+                    {
+                        return Err(Error::Backend(
+                            "multi-period DASH subtitle MIME types differ between Periods"
+                                .to_string(),
+                        ));
+                    }
+                    if track.initialization != resolved.initialization {
+                        return Err(Error::Backend(
+                            "multi-period DASH subtitles require identical initialization segments \
+                             across Periods"
+                                .to_string(),
+                        ));
+                    }
+                    track.segments.extend(resolved.segments);
+                } else {
+                    tracks.push(Track {
+                        key,
+                        label,
+                        lang: resolved.lang.clone(),
+                        mime_type: resolved.mime_type.clone(),
+                        extension,
+                        initialization: resolved.initialization,
+                        segments: resolved.segments,
+                    });
+                }
+            }
+        }
+        Ok(tracks
+            .into_iter()
+            .map(|track| SubtitleTrack {
+                label: track.label,
+                lang: track.lang,
+                mime_type: track.mime_type,
+                extension: track.extension,
+                initialization: track.initialization,
+                segments: track.segments,
+            })
+            .collect())
     }
 
     /// Whether any Period declares an audio AdaptationSet.
@@ -1323,6 +1433,70 @@ fn parse_u64_attr(node: &Node, name: &str) -> Result<Option<u64>> {
     node.attr(name)
         .map(|value| parse_u64(value, name))
         .transpose()
+}
+
+fn subtitle_extension(mime: Option<&str>) -> &'static str {
+    let mime = mime.unwrap_or_default().to_ascii_lowercase();
+    if mime.contains("vtt") {
+        "vtt"
+    } else if mime.contains("ttml") {
+        "ttml"
+    } else if mime.contains("srt") || mime.contains("subrip") {
+        "srt"
+    } else if mime.contains("sbv") {
+        "sbv"
+    } else if mime.starts_with("text/") {
+        "txt"
+    } else {
+        "mp4"
+    }
+}
+
+fn is_text_track(set: &AdaptationSet, representation: &Representation) -> bool {
+    let mime = representation
+        .mime_type
+        .as_deref()
+        .or(set.mime_type.as_deref())
+        .unwrap_or("");
+    let codecs = representation
+        .codecs
+        .as_deref()
+        .or(set.codecs.as_deref())
+        .unwrap_or("");
+    set.content_type.as_deref() == Some("text")
+        || mime.starts_with("text/")
+        || mime.contains("ttml")
+        || codecs.contains("stpp")
+        || codecs.contains("wvtt")
+}
+
+fn best_text_representation(set: &AdaptationSet) -> Option<&Representation> {
+    let mut best: Option<&Representation> = None;
+    for representation in &set.representations {
+        if !is_text_track(set, representation) {
+            continue;
+        }
+        let bandwidth = representation.bandwidth.unwrap_or(0);
+        match best {
+            Some(current) if current.bandwidth.unwrap_or(0) >= bandwidth => {}
+            _ => best = Some(representation),
+        }
+    }
+    best
+}
+
+fn subtitle_track_key(
+    set: &AdaptationSet,
+    selected: &SelectedRepresentation,
+    position: usize,
+) -> String {
+    if let Some(id) = &set.id {
+        format!("id:{id}")
+    } else if let Some(lang) = &selected.lang {
+        format!("lang:{lang}")
+    } else {
+        format!("position:{position}")
+    }
 }
 
 fn media_category(set: &AdaptationSet, representation: &Representation) -> Option<u8> {
@@ -2351,6 +2525,136 @@ mod tests {
 
         let video = manifest.select_with_remux(&[], &[], true).unwrap();
         assert!(!video.requires_remux);
+    }
+
+    #[test]
+    fn selects_subtitle_tracks_across_static_periods() {
+        let text = r#"<MPD type="static"><Period id="p1">
+          <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+            <SegmentTemplate media="v-$Number$.m4s" initialization="v.mp4"
+                timescale="1000" startNumber="1">
+              <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation></AdaptationSet>
+          <AdaptationSet id="sub-en" contentType="text" mimeType="text/vtt" lang="en">
+            <Representation id="en" bandwidth="1">
+              <SegmentTemplate media="p1-en-$Number$.vtt" timescale="1000" startNumber="1">
+                <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+          </AdaptationSet>
+          <AdaptationSet id="sub-fr" contentType="text" mimeType="text/vtt" lang="fr">
+            <Representation id="fr" bandwidth="1">
+              <SegmentTemplate media="p1-fr-$Number$.vtt" timescale="1000" startNumber="1">
+                <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+          </AdaptationSet>
+        </Period><Period id="p2">
+          <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+            <SegmentTemplate media="v-$Number$.m4s" initialization="v.mp4"
+                timescale="1000" startNumber="1">
+              <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation></AdaptationSet>
+          <AdaptationSet id="sub-en" contentType="text" mimeType="text/vtt" lang="en">
+            <Representation id="en" bandwidth="1">
+              <SegmentTemplate media="p2-en-$Number$.vtt" timescale="1000" startNumber="1">
+                <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+          </AdaptationSet>
+          <AdaptationSet id="sub-fr" contentType="text" mimeType="text/vtt" lang="fr">
+            <Representation id="fr" bandwidth="1">
+              <SegmentTemplate media="p2-fr-$Number$.vtt" timescale="1000" startNumber="1">
+                <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+          </AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        let tracks = manifest.select_subtitles().unwrap();
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].label, "en");
+        assert_eq!(tracks[0].lang.as_deref(), Some("en"));
+        assert_eq!(tracks[0].extension, "vtt");
+        assert_eq!(tracks[0].segments.len(), 2);
+        assert_eq!(
+            tracks[0].segments[0].url.as_str(),
+            "https://example.com/media/p1-en-1.vtt"
+        );
+        assert_eq!(
+            tracks[0].segments[1].url.as_str(),
+            "https://example.com/media/p2-en-1.vtt"
+        );
+        assert_eq!(tracks[1].label, "fr");
+        assert_eq!(
+            tracks[1].segments[1].url.as_str(),
+            "https://example.com/media/p2-fr-1.vtt"
+        );
+    }
+
+    #[test]
+    fn selects_the_highest_bandwidth_subtitle_representation() {
+        let text = r#"<MPD type="static"><Period>
+          <AdaptationSet id="subs" contentType="text" mimeType="text/vtt" lang="en">
+            <Representation id="low" bandwidth="1">
+              <SegmentTemplate media="low-$Number$.vtt" timescale="1000" startNumber="1">
+                <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+            <Representation id="high" bandwidth="2">
+              <SegmentTemplate media="high-$Number$.vtt" timescale="1000" startNumber="1">
+                <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+          </AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        let tracks = manifest.select_subtitles().unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(
+            tracks[0].segments[0].url.as_str(),
+            "https://example.com/media/high-1.vtt"
+        );
+    }
+
+    #[test]
+    fn rejects_incompatible_subtitle_formats_across_periods() {
+        let text = r#"<MPD type="static"><Period id="p1">
+          <AdaptationSet id="subs" contentType="text" mimeType="text/vtt" lang="en">
+            <Representation id="en" bandwidth="1">
+              <SegmentTemplate media="p1-$Number$.vtt" timescale="1000" startNumber="1">
+                <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+          </AdaptationSet>
+        </Period><Period id="p2">
+          <AdaptationSet id="subs" contentType="text" mimeType="application/ttml+xml" lang="en">
+            <Representation id="en" bandwidth="1">
+              <SegmentTemplate media="p2-$Number$.ttml" timescale="1000" startNumber="1">
+                <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+          </AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        assert!(manifest.select_subtitles().is_err());
+    }
+
+    #[test]
+    fn rejects_subtitle_selection_for_dynamic_manifests() {
+        let text = r#"<MPD type="dynamic" minimumUpdatePeriod="PT1S"><Period>
+          <AdaptationSet id="subs" contentType="text" mimeType="text/vtt" lang="en">
+            <Representation id="en" bandwidth="1">
+              <SegmentTemplate media="p1-$Time$.vtt" timescale="1000">
+                <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+          </AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        assert!(manifest.select_subtitles().is_err());
     }
 
     #[test]

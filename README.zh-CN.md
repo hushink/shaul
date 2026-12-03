@@ -253,6 +253,9 @@ DASH 链接用 `--include`/`--exclude` 选择变体或 Representation。
   每个 Period，再通过外部 `ffmpeg` 流拷贝拼接。
 - 独立音频 AdaptationSet 可通过外部 `ffmpeg` 以 `--mux-audio` 混流；
   `--audio-include`/`--audio-exclude` 用于选择音轨。
+- `--subtitles` 把静态文本 AdaptationSet 下载为
+  `<output>.<lang>.<ext>`（`vtt`、`ttml`、`srt` 等）sidecar 文件，跨 Period
+  按 AdaptationSet id 或语言匹配。
 - 动态（直播）清单在 `SegmentTemplate` + `SegmentTimeline`，或
   constant-duration `SegmentTemplate` + `availabilityStartTime` 下可用
   `--live-duration` 或 `--live-segments` 录制。后端按 `minimumUpdatePeriod`
@@ -260,7 +263,8 @@ DASH 链接用 `--include`/`--exclude` 选择变体或 Representation。
   停止。constant-duration 录制从 live edge 开始，用 `publishTime`（缺失时用
   本机时钟）计算可用窗口。动态录制不支持续传。
 - 暂不支持 DRM（`ContentProtection`）、无法用 ffmpeg 流拷贝拼接而必须转码的
-  Period codecs、`availabilityTimeOffset` 与低延迟分块，以及字幕。
+  Period codecs、缩略图（image）AdaptationSet、`availabilityTimeOffset` 与
+  低延迟分块。
 
 ### ED2K
 

@@ -221,6 +221,8 @@ pub struct ResolvedOptions {
     pub period: Option<String>,
     /// Whether incompatible static DASH Periods may be remuxed with ffmpeg.
     pub remux_periods: bool,
+    /// Whether DASH text tracks are downloaded as sidecar files.
+    pub subtitles: bool,
     /// Whether to mux a separate HLS/DASH audio rendition with ffmpeg.
     pub mux_audio: bool,
     /// Effective checksum verification policy.
@@ -390,6 +392,7 @@ impl CoreConfig {
             live_segments: options.live_segments,
             period: options.period.clone(),
             remux_periods: options.remux_periods.unwrap_or(false),
+            subtitles: options.subtitles.unwrap_or(false),
             mux_audio: options.mux_audio.unwrap_or(false),
             verify: options.verify.unwrap_or(self.download.verify),
             checksum: options.checksum.clone(),
@@ -844,6 +847,22 @@ mod tests {
         };
         let resolved = config.resolve(Path::new("."), &options).unwrap();
         assert_eq!(resolved.period.as_deref(), Some("p2"));
+    }
+
+    #[test]
+    fn resolves_subtitle_sidecars_opt_in() {
+        let config = CoreConfig::default();
+        let resolved = config
+            .resolve(Path::new("."), &TaskOptions::default())
+            .unwrap();
+        assert!(!resolved.subtitles);
+
+        let options = TaskOptions {
+            subtitles: Some(true),
+            ..TaskOptions::default()
+        };
+        let resolved = config.resolve(Path::new("."), &options).unwrap();
+        assert!(resolved.subtitles);
     }
 
     #[test]

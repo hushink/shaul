@@ -196,6 +196,10 @@ pub struct DownloadArgs {
     #[arg(long)]
     pub remux_periods: bool,
 
+    /// Download DASH text tracks as separate sidecar files
+    #[arg(long)]
+    pub subtitles: bool,
+
     /// Require checksum verification (fails if no checksum is known)
     #[arg(long, conflicts_with = "no_verify")]
     pub verify: bool,
@@ -602,6 +606,7 @@ impl DownloadArgs {
             live_segments,
             period: self.period.clone(),
             remux_periods: self.remux_periods.then_some(true),
+            subtitles: self.subtitles.then_some(true),
             mux_audio: self.mux_audio.then_some(true),
             verify,
             checksum,

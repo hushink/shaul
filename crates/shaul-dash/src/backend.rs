@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use shaul_core::{
     BackendCapabilities, Checksum, DownloadBackend, DownloadOutcome, DownloadRequest, Error,
     EventKind, EventSink, FileOutcome, FileResume, ResolvedOptions, Resource, ResourceFile,
-    ResourceKind, Result, VerifyMode, ensure_free_space, part_path,
+    ResourceKind, Result, VerifyMode, ensure_free_space, part_path, sanitize_file_name,
 };
 use shaul_http::HttpBackend;
 use shaul_http::segment::{
@@ -26,7 +26,7 @@ use url::Url;
 use crate::client::DashClient;
 use crate::mpd::{
     DashManifest, ManifestSelection, PeriodKey, SegmentRef, SegmentTiming, SelectedRepresentation,
-    fingerprint,
+    SubtitleTrack, fingerprint,
 };
 use crate::parser::DASH_PROTOCOL;
 use crate::remux::{FfmpegRemuxer, Remuxer};
@@ -443,6 +443,90 @@ impl DashBackend {
         tokio::fs::rename(&output_part, final_path).await?;
         Ok(written)
     }
+
+    /// Downloads text tracks as sidecar files next to the primary output.
+    async fn download_subtitle_sidecars(
+        &self,
+        request: &DownloadRequest,
+        trust_origin: &Url,
+        tracks: &[SubtitleTrack],
+        temp_dir: &Path,
+        final_path: &Path,
+    ) -> Result<Vec<FileOutcome>> {
+        let segment_events =
+            EventSink::default().with_telemetry(request.events.telemetry().clone());
+        let mut used_labels = BTreeSet::new();
+        let mut outcomes = Vec::with_capacity(tracks.len());
+        for (index, track) in tracks.iter().enumerate() {
+            let dir = temp_dir.join(format!("subtitle-{index:05}"));
+            create_dir_all(&dir).await?;
+            let init_path = track.initialization.as_ref().map(|_| dir.join(INIT_NAME));
+            if let Some(init) = &track.initialization {
+                let init_path = init_path.as_ref().expect("subtitle init path");
+                if !tokio::fs::try_exists(init_path).await.unwrap_or(false) {
+                    let options = options_for_origin(&request.options, trust_origin, &init.url);
+                    download_one(
+                        &self.http,
+                        request,
+                        &options,
+                        init,
+                        &dir,
+                        INIT_NAME,
+                        &segment_events,
+                    )
+                    .await?;
+                }
+            }
+            let completed = scan_completed(&dir, track.segments.len()).await;
+            for (segment_index, segment) in track.segments.iter().enumerate() {
+                if completed.contains(&segment_index) {
+                    continue;
+                }
+                let options = options_for_origin(&request.options, trust_origin, &segment.url);
+                download_one(
+                    &self.http,
+                    request,
+                    &options,
+                    segment,
+                    &dir,
+                    &segment_name(segment_index),
+                    &segment_events,
+                )
+                .await?;
+            }
+            let output = subtitle_output_path(final_path, track, index, &mut used_labels);
+            concat(&output, &dir, init_path.as_deref(), track.segments.len()).await?;
+            let size = tokio::fs::metadata(&output).await?.len();
+            let relative = relative_path(&request.destination, &output);
+            // Sidecars are auxiliary outputs; a task-level checksum and the
+            // verify policy apply to the primary media file.
+            outcomes.push(FileOutcome::new(output, relative, size, None, true));
+        }
+        Ok(outcomes)
+    }
+}
+
+fn subtitle_output_path(
+    final_path: &Path,
+    track: &SubtitleTrack,
+    index: usize,
+    used_labels: &mut BTreeSet<String>,
+) -> PathBuf {
+    let stem = final_path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_string())
+        .unwrap_or_else(|| "stream".to_string());
+    let mut label = sanitize_file_name(&track.label);
+    if label.is_empty() || label == "." {
+        label = format!("track-{}", index + 1);
+    }
+    let mut candidate = label.clone();
+    let mut suffix = 2usize;
+    while !used_labels.insert(candidate.clone()) {
+        candidate = format!("{label}-{suffix}");
+        suffix += 1;
+    }
+    final_path.with_file_name(format!("{stem}.{candidate}.{}", track.extension))
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -570,6 +654,20 @@ impl DownloadBackend for DashBackend {
                 .is_some_and(|audio| audio.requires_remux);
         let selected = selection.representation;
         let audio = audio_selection.map(|audio| audio.representation);
+        let subtitle_tracks = if request.options.subtitles {
+            if manifest.is_dynamic() {
+                request.events.emit(EventKind::Warning {
+                    task_id: Some(request.task_id),
+                    message: "DASH subtitle sidecars are not supported for live captures"
+                        .to_string(),
+                });
+                Vec::new()
+            } else {
+                manifest.select_subtitles()?
+            }
+        } else {
+            Vec::new()
+        };
         if manifest.is_dynamic() {
             return self
                 .download_live(
@@ -906,6 +1004,19 @@ impl DownloadBackend for DashBackend {
             }
         };
 
+        let subtitle_outcomes = if subtitle_tracks.is_empty() {
+            Vec::new()
+        } else {
+            self.download_subtitle_sidecars(
+                &request,
+                &trust_origin,
+                &subtitle_tracks,
+                &temp_dir,
+                &final_path,
+            )
+            .await?
+        };
+
         {
             let mut writer = writer.lock().await;
             writer.save_total(&request, written).await?;
@@ -921,9 +1032,12 @@ impl DownloadBackend for DashBackend {
             downloaded_bytes: written,
             total_bytes: Some(written),
         });
-        Ok(DownloadOutcome::Completed(vec![FileOutcome::new(
+        let mut outcomes = Vec::with_capacity(1 + subtitle_outcomes.len());
+        outcomes.push(FileOutcome::new(
             final_path, relative, written, checksum, false,
-        )]))
+        ));
+        outcomes.extend(subtitle_outcomes);
+        Ok(DownloadOutcome::Completed(outcomes))
     }
 }
 
@@ -1499,6 +1613,31 @@ mod tests {
       </Period>
     </MPD>"#;
 
+    const SUBTITLE_MANIFEST: &str = r#"<MPD type="static">
+      <Period>
+        <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+          <SegmentTemplate media="v-$Number$.m4s" initialization="v-init.mp4"
+              timescale="1000" startNumber="1">
+            <SegmentTimeline><S t="0" d="2000" r="1"/></SegmentTimeline>
+          </SegmentTemplate>
+        </Representation></AdaptationSet>
+        <AdaptationSet id="sub-en" contentType="text" mimeType="text/vtt" lang="en">
+          <Representation id="en" bandwidth="1">
+            <SegmentTemplate media="en-$Number$.vtt" timescale="1000" startNumber="1">
+              <SegmentTimeline><S t="0" d="2000" r="1"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation>
+        </AdaptationSet>
+        <AdaptationSet id="sub-fr" contentType="text" mimeType="text/vtt" lang="fr">
+          <Representation id="fr" bandwidth="1">
+            <SegmentTemplate media="fr-$Number$.vtt" timescale="1000" startNumber="1">
+              <SegmentTimeline><S t="0" d="2000" r="1"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#;
+
     struct NoopCheckpoint;
 
     #[async_trait]
@@ -1615,6 +1754,52 @@ mod tests {
             }
         });
         (origin, handle)
+    }
+
+    async fn spawn_subtitle_server()
+    -> (String, tokio::task::JoinHandle<()>, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let server_requests = requests.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let requests = server_requests.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 4096];
+                    let read = stream.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..read]);
+                    let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    requests.lock().await.push(path.clone());
+                    let (status, content_type, body): (&str, &str, Vec<u8>) = match path.as_str() {
+                        "/manifest.mpd" => (
+                            "200 OK",
+                            "application/dash+xml",
+                            SUBTITLE_MANIFEST.as_bytes().to_vec(),
+                        ),
+                        "/v-init.mp4" => ("200 OK", "video/mp4", b"VI".to_vec()),
+                        "/v-1.m4s" => ("200 OK", "video/mp4", b"V1".to_vec()),
+                        "/v-2.m4s" => ("200 OK", "video/mp4", b"V2".to_vec()),
+                        "/en-1.vtt" => ("200 OK", "text/vtt", b"en1".to_vec()),
+                        "/en-2.vtt" => ("200 OK", "text/vtt", b"en2".to_vec()),
+                        "/fr-1.vtt" => ("200 OK", "text/vtt", b"fr1".to_vec()),
+                        "/fr-2.vtt" => ("200 OK", "text/vtt", b"fr2".to_vec()),
+                        _ => ("404 Not Found", "text/plain", Vec::new()),
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+        (origin, handle, requests)
     }
 
     fn live_audio_manifest(start: u64) -> String {
@@ -2073,6 +2258,88 @@ mod tests {
         .await;
         assert_eq!(bytes, b"P1IA1A2AI1a1a2P2IB1B2BI1b1b2");
         assert_eq!(calls, 3);
+    }
+
+    async fn download_subtitles(
+        options: TaskOptions,
+    ) -> (Vec<FileOutcome>, Vec<String>, tempfile::TempDir) {
+        let (origin, server, requests) = spawn_subtitle_server().await;
+        let destination = tempfile::tempdir().unwrap();
+        let core = CoreConfig::default();
+        let client = Arc::new(DashClient::new(&core).unwrap());
+        let http = HttpBackend::new(&core).unwrap();
+        let backend = DashBackend::new(client, http);
+
+        let metadata = BTreeMap::from([(ORIGIN_KEY.to_string(), origin.clone())]);
+        let file = ResourceFile {
+            path: "out".to_string(),
+            url: format!("{origin}/manifest.mpd").parse().unwrap(),
+            size: None,
+            checksum: None,
+            headers: Vec::new(),
+            metadata: metadata.clone(),
+            use_response_filename: false,
+        };
+        let resource = Resource {
+            kind: ResourceKind::Custom {
+                protocol: DASH_PROTOCOL.to_string(),
+            },
+            name: "out".to_string(),
+            files: vec![file],
+            request: Default::default(),
+            checksum: None,
+            revision: None,
+            metadata,
+        };
+        let options = core.resolve(destination.path(), &options).unwrap();
+        let request = DownloadRequest {
+            task_id: TaskId::nil(),
+            resource,
+            destination: destination.path().to_path_buf(),
+            options,
+            resume: None,
+            cancel: CancellationToken::new(),
+            events: EventSink::default(),
+            checkpoint: Arc::new(NoopCheckpoint),
+        };
+
+        let outcome = backend.download(request).await.unwrap();
+        let DownloadOutcome::Completed(files) = outcome else {
+            panic!("expected a completed download");
+        };
+        let requested = std::mem::take(&mut *requests.lock().await);
+        server.abort();
+        (files, requested, destination)
+    }
+
+    #[tokio::test]
+    async fn downloads_subtitle_sidecars() {
+        let (files, requests, _destination) = download_subtitles(TaskOptions {
+            subtitles: Some(true),
+            ..TaskOptions::default()
+        })
+        .await;
+        assert_eq!(files.len(), 3);
+        let find = |name: &str| {
+            files
+                .iter()
+                .find(|file| file.relative_path == name)
+                .unwrap_or_else(|| panic!("missing output {name}"))
+        };
+        assert_eq!(std::fs::read(&find("out.mp4").path).unwrap(), b"VIV1V2");
+        assert!(!find("out.mp4").checksum_verified);
+        assert!(find("out.en.vtt").checksum_verified);
+        assert_eq!(std::fs::read(&find("out.en.vtt").path).unwrap(), b"en1en2");
+        assert_eq!(std::fs::read(&find("out.fr.vtt").path).unwrap(), b"fr1fr2");
+        assert!(requests.iter().any(|path| path == "/en-1.vtt"));
+    }
+
+    #[tokio::test]
+    async fn leaves_subtitles_alone_by_default() {
+        let (files, requests, _destination) = download_subtitles(TaskOptions::default()).await;
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].relative_path, "out.mp4");
+        assert!(!requests.iter().any(|path| path.ends_with(".vtt")));
     }
 
     #[test]

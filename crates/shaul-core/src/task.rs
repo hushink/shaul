@@ -219,6 +219,9 @@ pub struct TaskOptions {
     /// external `ffmpeg`.
     #[serde(default)]
     pub remux_periods: Option<bool>,
+    /// Download DASH text tracks as separate sidecar files.
+    #[serde(default)]
+    pub subtitles: Option<bool>,
     /// Mux a separate HLS/DASH audio rendition into the video output with an
     /// external `ffmpeg`.
     #[serde(default)]

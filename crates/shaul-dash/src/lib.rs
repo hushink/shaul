@@ -16,9 +16,10 @@
 //! followed across polls when Periods use compatible MIME/codecs and the same
 //! initialization segment. Optional alternate-audio muxing (VOD and bounded
 //! live) downloads the best audio AdaptationSet and invokes an external
-//! `ffmpeg` when `TaskOptions::mux_audio` is enabled. DRM, low-latency
-//! `availabilityTimeOffset`, subtitles and explicit multi-track selection are
-//! not supported.
+//! `ffmpeg` when `TaskOptions::mux_audio` is enabled. Static text tracks are
+//! downloaded as sidecar files when `TaskOptions::subtitles` is enabled. DRM,
+//! low-latency `availabilityTimeOffset`, thumbnail tracks and explicit
+//! multi-track selection are not supported.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -37,7 +38,7 @@ pub use backend::DashBackend;
 pub use client::DashClient;
 pub use mpd::{
     DashManifest, DynamicTemplate, RepresentationPart, SegmentRef, SegmentTiming,
-    SelectedRepresentation,
+    SelectedRepresentation, SubtitleTrack,
 };
 pub use parser::{DASH_PROTOCOL, DashParser};
 

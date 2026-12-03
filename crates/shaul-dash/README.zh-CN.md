@@ -53,6 +53,12 @@ $ shaul download https://example.com/video/manifest.mpd --period 2
 $ shaul download https://example.com/video/manifest.mpd --remux-periods
 ```
 
+把静态文本轨下载为输出文件旁边的 sidecar 文件：
+
+```console
+$ shaul download https://example.com/video/manifest.mpd --subtitles
+```
+
 `DashParser` 与 `DashBackend` 也可以注册到自定义 router。后端与协议解耦：
 `shaul-core` 不依赖 DASH。
 
@@ -90,6 +96,11 @@ $ shaul download https://example.com/video/manifest.mpd --remux-periods
   路径）；`--audio-include` / `--audio-exclude` 可按 Representation id、
   Adaptation id、MIME、codecs、语言、分辨率或码率选择音轨。直播会同时录制
   音视频窗口，停止后混流
+- 静态清单可选字幕 sidecar：`--subtitles`（或 `TaskOptions::subtitles`）
+  会把每个文本 AdaptationSet 下载为 `<output>.<lang>.<ext>`（`vtt`、
+  `ttml`、`srt` 等）。跨 Period 按 AdaptationSet id、再按语言匹配；每个
+  AdaptationSet 选择最高码率的 Representation，标签重复时追加数字后缀。
+  直播录制不包含字幕
 
 ## TODO / future work
 
@@ -100,7 +111,7 @@ $ shaul download https://example.com/video/manifest.mpd --remux-periods
   `--remux-periods` 只做流拷贝，不转码）
 - `availabilityTimeOffset`、低延迟分块和显式从 DVR 窗口起点录制
 - DRM（`ContentProtection`、CENC）与 `xlink:href`
-- 字幕和缩略图
+- 缩略图（image）AdaptationSet
 - `sidx` 解析和分片内字节级续传
 - 最终输出的内容寻址缓存
 - `--mirror` 支持（当前 DASH 任务会忽略）

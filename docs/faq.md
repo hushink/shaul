@@ -219,8 +219,9 @@ instead of producing a silent gap.
 Dynamic captures are not resumable and always start from a fresh temp directory
 and the current window. `shaul clean --orphans` removes temp files from failed
 dynamic captures as well as completed/cancelled tasks. Dynamic multi-period
-manifests and alternate audio muxing (`--mux-audio`) are supported; DRM,
-subtitles and low-latency `availabilityTimeOffset` are not.
+manifests and alternate audio muxing (`--mux-audio`) are supported. Static text
+tracks can be downloaded as sidecar files with `--subtitles`. DRM and
+low-latency `availabilityTimeOffset` are not supported.
 
 ## Does shaul support multi-period DASH?
 
@@ -266,9 +267,11 @@ SegmentTimeline or constant-duration SegmentTemplate + `availabilityStartTime`;
 see the live questions below. Static and dynamic multi-period manifests are
 supported when all periods use compatible representations (see below), and
 `--mux-audio` remuxes a separate audio AdaptationSet through an external
-`ffmpeg`. DRM (`ContentProtection`), subtitles, `sidx` parsing and low-latency
-`availabilityTimeOffset` are not supported yet. `--mirror` and the final-output
-content cache do not apply. Completed
+`ffmpeg`. `--subtitles` downloads static text AdaptationSets as sidecar files
+named `<output>.<lang>.<ext>`. DRM (`ContentProtection`), thumbnail image
+tracks, `sidx` parsing and low-latency `availabilityTimeOffset` are not
+supported yet. `--mirror` and the final-output content cache do not apply.
+Completed
 segments live in `<output>.shaul.dash.parts/`; `shaul clean --orphans` removes
 that directory for completed or cancelled tasks, along with the concatenation
 `.part`.

@@ -1246,6 +1246,26 @@ fn dash_period_remux_flag_runs_through_the_cli() {
 }
 
 #[test]
+fn dash_subtitle_sidecars_run_through_the_cli() {
+    let (url, _server) = spawn_subtitle_dash_server();
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_config(&dir, "");
+
+    run(shaul().args([
+        "--config",
+        path.to_str().unwrap(),
+        "download",
+        &url,
+        "--subtitles",
+    ]));
+
+    let downloads = dir.path().join("downloads");
+    assert_eq!(fs::read(downloads.join("subs.mp4")).unwrap(), b"VIV1V2");
+    assert_eq!(fs::read(downloads.join("subs.en.vtt")).unwrap(), b"en1en2");
+}
+
+#[test]
 fn clean_removes_failed_dash_live_temp_directories() {
     let (url, _server) = spawn_live_dash_server(Some("/seg-2000.m4s"));
 
@@ -2004,6 +2024,62 @@ fn spawn_multi_period_dash_server() -> (String, thread::JoinHandle<()>) {
         }
     });
     (format!("http://{address}/multi.mpd"), handle)
+}
+
+/// Serves a static DASH manifest with one text track.
+fn spawn_subtitle_dash_server() -> (String, thread::JoinHandle<()>) {
+    const MANIFEST: &[u8] = br#"<MPD type="static"><Period>
+<AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+<SegmentTemplate media="v-$Number$.m4s" initialization="v-init.mp4" timescale="1000" startNumber="1">
+<SegmentTimeline><S t="0" d="2000" r="1"/></SegmentTimeline>
+</SegmentTemplate>
+</Representation></AdaptationSet>
+<AdaptationSet id="sub-en" contentType="text" mimeType="text/vtt" lang="en">
+<Representation id="en" bandwidth="1">
+<SegmentTemplate media="en-$Number$.vtt" timescale="1000" startNumber="1">
+<SegmentTimeline><S t="0" d="2000" r="1"/></SegmentTimeline>
+</SegmentTemplate>
+</Representation></AdaptationSet>
+</Period></MPD>"#;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                break;
+            };
+            thread::spawn(move || {
+                let mut request = [0_u8; 16 * 1024];
+                let _ = stream.read(&mut request);
+                let text = String::from_utf8_lossy(&request);
+                let path = text
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .split('?')
+                    .next()
+                    .unwrap_or("/");
+                let (body, content_type) = match path {
+                    "/subs.mpd" => (MANIFEST, "application/dash+xml"),
+                    "/v-init.mp4" => (&b"VI"[..], "video/mp4"),
+                    "/v-1.m4s" => (&b"V1"[..], "video/mp4"),
+                    "/v-2.m4s" => (&b"V2"[..], "video/mp4"),
+                    "/en-1.vtt" => (&b"en1"[..], "text/vtt"),
+                    "/en-2.vtt" => (&b"en2"[..], "text/vtt"),
+                    _ => (&b""[..], "application/octet-stream"),
+                };
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: {content_type}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(headers.as_bytes());
+                let _ = stream.write_all(body);
+                let _ = stream.flush();
+            });
+        }
+    });
+    (format!("http://{address}/subs.mpd"), handle)
 }
 
 /// Serves the body in chunks with a delay between writes so a non-terminal
