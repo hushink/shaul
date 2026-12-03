@@ -141,6 +141,10 @@ impl Ed2kBackend {
 
         let servers = self.configured_servers();
         let had_servers = !servers.is_empty();
+        // Servers hold different source lists, and a sparse file may have only
+        // a few (or only unusable) sources on the first server that answers.
+        // Keep asking until there are enough sources to fill the workers.
+        let source_target = self.peer_limit();
         for server in servers {
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
@@ -155,7 +159,7 @@ impl Ed2kBackend {
                 }
                 Err(error) => tracing::warn!(%server, %error, "ED2K server query failed"),
             }
-            if !sources.is_empty() {
+            if sources.len() >= source_target {
                 break;
             }
         }
@@ -1198,6 +1202,63 @@ mod tests {
         (address, handle)
     }
 
+    async fn spawn_missing_peer(hash: [u8; 16]) -> (SocketAddrV4, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = match listener.local_addr().unwrap() {
+            SocketAddr::V4(address) => address,
+            other => panic!("expected IPv4 listener, got {other}"),
+        };
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let hello = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(hello.opcode, opcode::HELLO);
+            wire::write_packet(
+                &mut stream,
+                &build_hello_answer(&HelloAnswer {
+                    user_hash: [1; 16],
+                    client_id: 0x0102_0304,
+                    tcp_port: 4662,
+                    tags: Vec::new(),
+                    server_ip: Ipv4Addr::LOCALHOST,
+                    server_port: 4661,
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+            let info = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(info.opcode, opcode::EMULE_INFO);
+            wire::write_packet(
+                &mut stream,
+                &build_emule_info(
+                    &EmuleInfo {
+                        client_version: 1,
+                        protocol_version: 1,
+                        tags: Vec::new(),
+                    },
+                    true,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+            let start = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(start.opcode, opcode::START_UPLOAD_REQ);
+            wire::write_packet(
+                &mut stream,
+                &Packet::new(
+                    PROTOCOL_EDONKEY,
+                    opcode::FILE_REQ_ANS_NO_FILE,
+                    hash.to_vec(),
+                ),
+            )
+            .await
+            .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        });
+        (address, handle)
+    }
+
     async fn spawn_peer(
         data: Arc<Vec<u8>>,
         hash: [u8; 16],
@@ -1557,6 +1618,49 @@ mod tests {
 
         server_handle.await.unwrap();
         peer_handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn queries_more_servers_until_enough_sources_are_found() {
+        let data: Vec<u8> = (0..200_000).map(|index| (index % 251) as u8).collect();
+        let data = Arc::new(data);
+        let hash = *hash_bytes(data.as_slice()).as_bytes();
+
+        let (good_peer, good_handle) = spawn_peer(Arc::clone(&data), hash, true, None).await;
+        let (missing_peer, missing_handle) = spawn_missing_peer(hash).await;
+        let (first_server, first_handle) = spawn_server(missing_peer, hash).await;
+        let (second_server, second_handle) = spawn_server(good_peer, hash).await;
+
+        let core = CoreConfig::default();
+        let ed2k = Ed2kConfig::builder()
+            .servers([first_server.to_string(), second_server.to_string()])
+            .connect_timeout_secs(2)
+            .io_timeout_secs(2)
+            .build();
+        let backend = Ed2kBackend::new(&ed2k);
+        let dir = tempdir().unwrap();
+        let outcome = backend
+            .download(download_request(
+                &core,
+                dir.path(),
+                resource(data.as_slice()),
+                CancellationToken::new(),
+            ))
+            .await
+            .unwrap();
+
+        let DownloadOutcome::Completed(files) = outcome else {
+            panic!("expected a completed download");
+        };
+        assert_eq!(files.len(), 1);
+        assert!(files[0].checksum_verified);
+        let written = std::fs::read(dir.path().join("sample.bin")).unwrap();
+        assert_eq!(written.as_slice(), data.as_slice());
+
+        first_handle.await.unwrap();
+        second_handle.await.unwrap();
+        missing_handle.await.unwrap();
+        good_handle.await.unwrap();
     }
 
     #[tokio::test]
