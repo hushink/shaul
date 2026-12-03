@@ -78,8 +78,13 @@ pub fn default_router(config: &Config) -> Result<Router> {
     let ed2k_backend: Option<Arc<dyn DownloadBackend>> = None;
     let http = HttpBackend::new(core)?;
     #[cfg(feature = "ftp")]
-    let ftp_backend: Option<Arc<dyn DownloadBackend>> =
-        Some(Arc::new(FtpBackend::new()) as Arc<dyn DownloadBackend>);
+    let ftp_backend: Option<Arc<dyn DownloadBackend>> = {
+        let mut backend = FtpBackend::new();
+        if let Some(ca) = &core.network.ca_certificate {
+            backend = backend.with_ca_certificate(ca);
+        }
+        Some(Arc::new(backend) as Arc<dyn DownloadBackend>)
+    };
     #[cfg(not(feature = "ftp"))]
     let ftp_backend: Option<Arc<dyn DownloadBackend>> = None;
     #[cfg(feature = "hls")]

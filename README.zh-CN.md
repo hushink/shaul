@@ -194,7 +194,7 @@ async fn main() -> shaul::Result<()> {
 | ModelScope | `ms://org/repo`、`ms://datasets/org/repo`、仓库 URL |
 | BitTorrent | 磁力链、40 位 v1 info hash、本地 `.torrent` |
 | ED2K | 带大小与 ED2K 哈希的 `ed2k://` 文件链接 |
-| FTP | `ftp://user:password@example.com/path/file.bin` |
+| FTP | `ftp://user:password@example.com/path/file.bin` 或 `ftps://…` |
 | 自定义协议 | `ResourceKind::Custom { protocol }` + 自定义 parser/backend |
 
 Hugging Face / ModelScope 链接支持 `--revision`、`--include` 与

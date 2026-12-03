@@ -126,7 +126,8 @@ pub struct ExtractorFinalizer { /* registry */ }
 - `FtpBackend` 单流下载，`BackendCapabilities::new(false, true, false)`；使用 `SIZE`/`MDTM`/`REST` 保守续传，服务器不支持时明确报错。
 - 认证使用 `Auth::Basic`；URL userinfo 会转成 Basic auth，并从 Resource URL 中剥离。
 - 本地 mock FTP server e2e：完整下载、Basic 认证、REST 续传。
-- 第一版只支持 plain FTP；FTPS、代理和目录递归下载后续评估。
+- 已支持显式 FTPS（`ftps://`，`AUTH TLS`，控制与数据连接均加密）；隐式
+  FTPS、代理和目录递归下载后续评估。
 
 ### 多文件并发
 
@@ -322,7 +323,7 @@ pub struct ExtractorFinalizer { /* registry */ }
 - BitTorrent seeding（保持 leech-only）
 - aria2 control-file 兼容
 - 内置 7z / rar / xz 解压（仅提供扩展点）
-- FTPS / SFTP / WebDAV / S3 SigV4 签名
+- SFTP / WebDAV / S3 SigV4 签名
 - 动态插件 ABI
 - WASM
 

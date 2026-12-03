@@ -41,7 +41,8 @@ opens the sidecar task store:
 - BitTorrent (only with the `bt` feature)
 - Hugging Face and ModelScope (Xet downloads when the `xet` feature is on and
   the tree API reports a `xetHash`)
-- FTP (only with the `ftp` feature; single-stream, no FTPS yet)
+- FTP (only with the `ftp` feature; single-stream, explicit FTPS via
+  `ftps://`)
 - HLS (only with the `hls` feature; VOD playlists, one concatenated output)
   and bounded live HLS capture when `TaskOptions::live_duration_secs` or
   `live_segments` is set (not resumable)

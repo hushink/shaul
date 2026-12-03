@@ -169,7 +169,7 @@ sidecar 的**语义**仍受保护：`TASK_SCHEMA_VERSION = 1`、`TaskResume.vers
      CLI 额外负责从用户配置、环境变量和 flags 填充这些字段。
    - `shaul-ftp` 是可选 crate：`FtpParser`/`FtpBackend` 通过 `ftp` feature
      暴露，不泄漏 `suppaftp` 类型。FTP 是单流后端，续传依赖服务器的
-     `SIZE`/`MDTM`/`REST`；FTPS 暂未承诺。
+     `SIZE`/`MDTM`/`REST`；`ftps://` 支持显式 FTPS（`AUTH TLS`）。
    - `shaul` 的 `xet` feature 启用 `shaul-hub/xet`，由 Hub 后端在树 API
      返回 `xetHash` 时使用 `hf-xet`（Apache-2.0）下载；失败回退 HTTP。
      `hf-xet` 类型不泄漏到 `shaul-core`，默认 feature 仍为空。

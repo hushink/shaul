@@ -11,7 +11,11 @@ use url::Url;
 /// Protocol identifier stored in [`ResourceKind::Custom`] for FTP resources.
 pub const FTP_PROTOCOL: &str = "ftp";
 
-/// Parser for `ftp://` links.
+fn is_ftp_scheme(scheme: &str) -> bool {
+    scheme.eq_ignore_ascii_case(FTP_PROTOCOL) || scheme.eq_ignore_ascii_case("ftps")
+}
+
+/// Parser for `ftp://` and explicit `ftps://` links.
 pub struct FtpParser;
 
 #[async_trait]
@@ -22,14 +26,14 @@ impl LinkParser for FtpParser {
 
     fn supports(&self, link: &Link) -> bool {
         Url::parse(link.as_str())
-            .map(|url| url.scheme().eq_ignore_ascii_case(FTP_PROTOCOL))
+            .map(|url| is_ftp_scheme(url.scheme()))
             .unwrap_or(false)
     }
 
     async fn parse(&self, link: &Link, options: &ParseOptions) -> Result<Resource> {
         let mut url = Url::parse(link.as_str())
             .map_err(|error| Error::InvalidLink(format!("invalid FTP URL: {error}")))?;
-        if !url.scheme().eq_ignore_ascii_case(FTP_PROTOCOL) {
+        if !is_ftp_scheme(url.scheme()) {
             return Err(Error::InvalidLink(
                 "FTP parser received a non-FTP link".to_string(),
             ));
@@ -148,5 +152,31 @@ mod tests {
         assert!(FtpParser.supports(&Link::new("ftp://example.com/file").unwrap()));
         assert!(!FtpParser.supports(&Link::new("https://example.com/file").unwrap()));
         assert!(!FtpParser.supports(&Link::new("not a url").unwrap()));
+    }
+
+    #[tokio::test]
+    async fn parses_an_explicit_ftps_link() {
+        let resource = parse("ftps://user:secret@example.com:2121/dir/file.bin")
+            .await
+            .unwrap();
+        assert!(matches!(
+            &resource.kind,
+            ResourceKind::Custom { protocol } if protocol == FTP_PROTOCOL
+        ));
+        assert_eq!(resource.files[0].url.scheme(), "ftps");
+        assert_eq!(
+            resource.files[0].url.as_str(),
+            "ftps://example.com:2121/dir/file.bin"
+        );
+        assert!(matches!(
+            &resource.request.auth,
+            Some(Auth::Basic { username, password })
+                if username == "user" && password == "secret"
+        ));
+    }
+
+    #[test]
+    fn supports_the_ftps_scheme() {
+        assert!(FtpParser.supports(&Link::new("ftps://example.com/file").unwrap()));
     }
 }

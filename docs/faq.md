@@ -154,7 +154,10 @@ Yes: plain `ftp://` links are available through the optional `ftp` feature (the
 CLI enables it). FTP has no HTTP Range semantics, so downloads are
 single-stream; resume uses `REST` plus `SIZE`/`MDTM` when the server supports
 them. FTP authentication uses Basic credentials (`--basic` or URL userinfo).
-FTPS, FTP proxies and recursive directory downloads are not enabled yet.
+`ftps://` links enable explicit FTPS with `AUTH TLS` on the control and data
+connections; verification uses the operating-system trust store plus
+`network.ca_certificate`. Implicit FTPS, FTP proxies and recursive directory
+downloads are not enabled yet.
 
 ## Does shaul support HLS?
 
@@ -357,7 +360,7 @@ Yes in the 1.1 line:
 The proxy covers HTTP/Hub, ED2K server and peer TCP, and the BitTorrent peer
 TCP transport (`bt.proxy`). FTP is not proxied yet; BitTorrent DHT/UDP traffic
 does not follow a SOCKS TCP proxy. Rate limits cover HTTP/Hub, ED2K, FTP and
-BitTorrent; FTP proxying and FTPS are not implemented yet. The library facade does not read config files or environment variables;
+BitTorrent; FTP proxying and implicit FTPS are not implemented yet. The library facade does not read config files or environment variables;
 only the CLI does. Library callers fill the fields they need with the config
 builders or their own deserialization.
 

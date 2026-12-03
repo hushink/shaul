@@ -7,10 +7,10 @@
 
 FTP backend for [shaul](https://crates.io/crates/shaul).
 
-This crate adds an optional `ftp://` parser and a single-stream, resumable FTP
-backend. It uses [`suppaftp`](https://crates.io/crates/suppaftp) and supports
-`SIZE`, `MDTM` and `REST` when the server provides them. FTP does not expose
-Range requests, so downloads are not segmented.
+This crate adds an optional `ftp://` / `ftps://` parser and a single-stream,
+resumable FTP backend. It uses [`suppaftp`](https://crates.io/crates/suppaftp)
+and supports `SIZE`, `MDTM` and `REST` when the server provides them. FTP does
+not expose Range requests, so downloads are not segmented.
 
 ## Usage
 
@@ -37,7 +37,12 @@ backend is protocol-isolated: `shaul-core` does not depend on FTP or
 - FTP transfers participate in the opt-in content-addressed cache when a
   checksum and size are known.
 - Global and per-task bandwidth limits apply to the FTP data stream.
-- FTPS and FTP proxies are not enabled.
+- `ftps://` enables explicit FTPS (`AUTH TLS`) on the control and data
+  connections. Certificates are verified against the operating-system trust
+  store; `FtpBackend::with_ca_certificate` (or `network.ca_certificate` in the
+  CLI) adds private PEM roots.
+- Implicit FTPS (TLS from the first byte, typically port 990) and FTP proxies
+  are not enabled.
 
 ## Documentation
 
