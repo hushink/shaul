@@ -38,6 +38,14 @@ $ shaul download https://example.com/live/manifest.mpd --live-duration 10m
 $ shaul download https://example.com/live/manifest.mpd --live-segments 300
 ```
 
+按 `Period@id` 或 1 起始的位置只下载静态多 Period 清单中的一个 Period。
+当整个拼接需要转封装时，这是可用的回退方案：
+
+```console
+$ shaul download https://example.com/video/manifest.mpd --period p2
+$ shaul download https://example.com/video/manifest.mpd --period 2
+```
+
 `DashParser` 与 `DashBackend` 也可以注册到自定义 router。后端与协议解耦：
 `shaul-core` 不依赖 DASH。
 
@@ -47,7 +55,9 @@ $ shaul download https://example.com/live/manifest.mpd --live-segments 300
   （`type="dynamic"`）清单
 - 默认选择最高码率的视频 Representation；纯音频清单回退到最佳音频
 - 静态多 Period 清单在 MIME/codecs 一致、且所有 Period 都没有 init 或使用
-  同一 init 时按顺序拼接；公共 init 只写一次
+  同一 init 时按顺序拼接；公共 init 只写一次。Period 互不兼容时，可用
+  `--period <id|1 起始索引>` 只下载其中一个 Period；`--mux-audio` 会从同一个
+  Period 选择音轨。直播录制不支持 Period 选择
 - `SegmentTemplate`：`$Number$`、`$Time$`、`$RepresentationID$`、
   `$Bandwidth$`、`%0Nd` 补零、constant `duration`、`endNumber` 或
   `SegmentTimeline`（非负重复次数）
@@ -77,8 +87,8 @@ $ shaul download https://example.com/live/manifest.mpd --live-segments 300
 以下项目尚未实现，不影响当前已支持的能力。DASH 专属的后续工作集中记录在
 此 crate README，而不是根 roadmap：
 
-- init/MIME/codecs 不一致的静态多 Period 清单（这些需要转封装）
-- 在无法转封装时，用 `--period` 只下载单个 Period
+- init/MIME/codecs 不一致的静态多 Period 清单（这些需要转封装；`--period`
+  可绕过转封装只下载单个 Period）
 - `availabilityTimeOffset`、低延迟分块和显式从 DVR 窗口起点录制
 - DRM（`ContentProtection`、CENC）与 `xlink:href`
 - 字幕和缩略图

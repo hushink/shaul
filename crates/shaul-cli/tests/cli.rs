@@ -1206,6 +1206,26 @@ fn live_dash_download_runs_through_the_cli() {
 }
 
 #[test]
+fn dash_period_selection_runs_through_the_cli() {
+    let (url, _server) = spawn_multi_period_dash_server();
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_config(&dir, "");
+    let output_path = dir.path().join("downloads").join("multi.mp4");
+
+    run(shaul().args([
+        "--config",
+        path.to_str().unwrap(),
+        "download",
+        &url,
+        "--period",
+        "p2",
+    ]));
+
+    assert_eq!(fs::read(&output_path).unwrap(), b"INIT-BB1B2".to_vec());
+}
+
+#[test]
 fn clean_removes_failed_dash_live_temp_directories() {
     let (url, _server) = spawn_live_dash_server(Some("/seg-2000.m4s"));
 
@@ -1911,6 +1931,59 @@ fn spawn_dash_server(fail_segment: Option<&str>) -> (String, thread::JoinHandle<
         }
     });
     (format!("http://{address}/master.mpd"), handle)
+}
+
+/// Serves a tiny static DASH manifest with two Periods that use different
+/// initialization segments.
+fn spawn_multi_period_dash_server() -> (String, thread::JoinHandle<()>) {
+    const MANIFEST: &[u8] = br#"<MPD type="static"><Period id="p1">
+<AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+<SegmentTemplate media="p1-$Number$.m4s" initialization="init-a.mp4" timescale="1000" startNumber="1">
+<SegmentTimeline><S t="0" d="2000" r="1"/></SegmentTimeline>
+</SegmentTemplate>
+</Representation></AdaptationSet></Period><Period id="p2">
+<AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+<SegmentTemplate media="p2-$Number$.m4s" initialization="init-b.mp4" timescale="1000" startNumber="1">
+<SegmentTimeline><S t="0" d="2000" r="1"/></SegmentTimeline>
+</SegmentTemplate>
+</Representation></AdaptationSet></Period></MPD>"#;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                break;
+            };
+            thread::spawn(move || {
+                let mut request = [0_u8; 16 * 1024];
+                let _ = stream.read(&mut request);
+                let text = String::from_utf8_lossy(&request);
+                let path = text
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .split('?')
+                    .next()
+                    .unwrap_or("/");
+                let (body, content_type) = match path {
+                    "/multi.mpd" => (MANIFEST, "application/dash+xml"),
+                    "/init-b.mp4" => (&b"INIT-B"[..], "video/mp4"),
+                    "/p2-1.m4s" => (&b"B1"[..], "video/mp4"),
+                    "/p2-2.m4s" => (&b"B2"[..], "video/mp4"),
+                    _ => (&b""[..], "application/octet-stream"),
+                };
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: {content_type}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(headers.as_bytes());
+                let _ = stream.write_all(body);
+                let _ = stream.flush();
+            });
+        }
+    });
+    (format!("http://{address}/multi.mpd"), handle)
 }
 
 /// Serves the body in chunks with a delay between writes so a non-terminal

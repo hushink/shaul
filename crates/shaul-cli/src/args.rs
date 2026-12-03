@@ -188,6 +188,10 @@ pub struct DownloadArgs {
     #[arg(long, value_name = "N")]
     pub live_segments: Option<usize>,
 
+    /// Download only one DASH Period (id or 1-based index)
+    #[arg(long, value_name = "ID|INDEX")]
+    pub period: Option<String>,
+
     /// Require checksum verification (fails if no checksum is known)
     #[arg(long, conflicts_with = "no_verify")]
     pub verify: bool,
@@ -313,6 +317,10 @@ pub struct InfoArgs {
     /// Exclude glob for Hub, HLS or DASH selection (repeatable)
     #[arg(long)]
     pub exclude: Vec<String>,
+
+    /// DASH Period id or 1-based index
+    #[arg(long, value_name = "ID|INDEX")]
+    pub period: Option<String>,
 
     /// Include glob for HLS/DASH audio renditions (repeatable)
     #[arg(long)]
@@ -584,6 +592,7 @@ impl DownloadArgs {
             resume,
             live_duration_secs,
             live_segments,
+            period: self.period.clone(),
             mux_audio: self.mux_audio.then_some(true),
             verify,
             checksum,
@@ -617,6 +626,7 @@ impl InfoArgs {
             revision: self.revision.clone(),
             include: self.include.clone(),
             exclude: self.exclude.clone(),
+            period: self.period.clone(),
             audio_include: self.audio_include.clone(),
             audio_exclude: self.audio_exclude.clone(),
         })

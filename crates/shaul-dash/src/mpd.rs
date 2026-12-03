@@ -564,6 +564,39 @@ impl DashManifest {
         self.periods.len()
     }
 
+    /// Resolves a Period selector to its zero-based index.
+    ///
+    /// A selector that matches a `Period@id` exactly takes precedence;
+    /// otherwise a positive integer selects the Period by its 1-based
+    /// position.
+    pub fn period_index(&self, selector: &str) -> Result<usize> {
+        let selector = selector.trim();
+        if selector.is_empty() {
+            return Err(Error::Backend(
+                "DASH Period selector is empty; use a Period id or a 1-based index".to_string(),
+            ));
+        }
+        if let Some(index) = self
+            .periods
+            .iter()
+            .position(|period| period.id.as_deref() == Some(selector))
+        {
+            return Ok(index);
+        }
+        if let Ok(position) = selector.parse::<usize>() {
+            if position >= 1 && position <= self.periods.len() {
+                return Ok(position - 1);
+            }
+            return Err(Error::Backend(format!(
+                "DASH Period index {position} is out of range; the manifest has {} Period(s)",
+                self.periods.len()
+            )));
+        }
+        Err(Error::Backend(format!(
+            "DASH Period {selector} was not found; use a Period id or a 1-based index"
+        )))
+    }
+
     /// Stable identity for `index`, used to follow Periods across live polls.
     pub fn period_key(&self, index: usize) -> Option<PeriodKey> {
         let period = self.periods.get(index)?;
@@ -599,6 +632,32 @@ impl DashManifest {
             representation,
             self.period_total_duration(index),
         )
+    }
+
+    /// Selects the best audio Representation inside one Period.
+    ///
+    /// Returns `None` when that Period declares no audio AdaptationSet, and an
+    /// error when `index` is out of range.
+    pub fn select_audio_in_period(
+        &self,
+        index: usize,
+        include: &[String],
+        exclude: &[String],
+    ) -> Result<Option<SelectedRepresentation>> {
+        let period = self
+            .periods
+            .get(index)
+            .ok_or_else(|| Error::Backend(format!("DASH Period {index} is out of range")))?;
+        let has_audio = period.adaptation_sets.iter().any(|set| {
+            set.representations
+                .iter()
+                .any(|representation| media_category(set, representation) == Some(1))
+        });
+        if !has_audio {
+            return Ok(None);
+        }
+        self.select_in_period(index, None, include, exclude, Some(1))
+            .map(Some)
     }
 
     /// Selects an exact representation id inside one Period.
@@ -2158,6 +2217,98 @@ mod tests {
             "v2"
         );
         assert!(manifest.select_representation_in_period(1, "v1").is_err());
+    }
+
+    #[test]
+    fn resolves_period_selectors_by_id_or_one_based_index() {
+        let text = r#"<MPD type="static"><Period id="p1">
+          <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+            <SegmentTemplate media="p1-$Number$.m4s" timescale="1000" startNumber="1">
+              <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation></AdaptationSet>
+        </Period><Period id="p2">
+          <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+            <SegmentTemplate media="p2-$Number$.m4s" timescale="1000" startNumber="1">
+              <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation></AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        assert_eq!(manifest.period_index("p1").unwrap(), 0);
+        assert_eq!(manifest.period_index("p2").unwrap(), 1);
+        assert_eq!(manifest.period_index("1").unwrap(), 0);
+        assert_eq!(manifest.period_index("2").unwrap(), 1);
+        assert!(manifest.period_index("p3").is_err());
+        assert!(manifest.period_index("0").is_err());
+        assert!(manifest.period_index("3").is_err());
+        assert!(manifest.period_index("").is_err());
+        assert!(manifest.period_index("  ").is_err());
+
+        let selected = manifest
+            .select_in_period(manifest.period_index("p2").unwrap(), None, &[], &[], None)
+            .unwrap();
+        assert_eq!(
+            selected.segments[0].url.as_str(),
+            "https://example.com/media/p2-1.m4s"
+        );
+    }
+
+    #[test]
+    fn period_ids_take_precedence_over_numeric_indexes() {
+        let text = r#"<MPD type="static"><Period id="2">
+          <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+            <SegmentTemplate media="first-$Number$.m4s" timescale="1000" startNumber="1">
+              <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation></AdaptationSet>
+        </Period><Period id="p2">
+          <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+            <SegmentTemplate media="second-$Number$.m4s" timescale="1000" startNumber="1">
+              <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation></AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        assert_eq!(manifest.period_index("2").unwrap(), 0);
+        assert_eq!(manifest.period_index("1").unwrap(), 0);
+        let selected = manifest
+            .select_in_period(manifest.period_index("2").unwrap(), None, &[], &[], None)
+            .unwrap();
+        assert_eq!(
+            selected.segments[0].url.as_str(),
+            "https://example.com/media/first-1.m4s"
+        );
+    }
+
+    #[test]
+    fn selects_audio_only_from_the_requested_period() {
+        let text = r#"<MPD type="static"><Period id="p1">
+          <AdaptationSet mimeType="video/mp4"><Representation id="v1" bandwidth="1">
+            <SegmentTemplate media="v1-$Number$.m4s" timescale="1000" startNumber="1">
+              <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation></AdaptationSet>
+          <AdaptationSet mimeType="audio/mp4"><Representation id="a1" bandwidth="1">
+            <SegmentTemplate media="a1-$Number$.m4s" timescale="1000" startNumber="1">
+              <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation></AdaptationSet>
+        </Period><Period id="p2">
+          <AdaptationSet mimeType="video/mp4"><Representation id="v2" bandwidth="1">
+            <SegmentTemplate media="v2-$Number$.m4s" timescale="1000" startNumber="1">
+              <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation></AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        let first = manifest
+            .select_audio_in_period(0, &[], &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.id, "a1");
+        assert!(manifest.select_audio_in_period(1, &[], &[]).unwrap().is_none());
+        assert!(manifest.select_audio_in_period(2, &[], &[]).is_err());
     }
 
     #[test]

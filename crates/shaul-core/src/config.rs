@@ -217,6 +217,8 @@ pub struct ResolvedOptions {
     pub live_duration_secs: Option<u64>,
     /// Stop a live stream capture after this many segments.
     pub live_segments: Option<usize>,
+    /// DASH Period id or 1-based index selecting a single Period.
+    pub period: Option<String>,
     /// Whether to mux a separate HLS/DASH audio rendition with ffmpeg.
     pub mux_audio: bool,
     /// Effective checksum verification policy.
@@ -384,6 +386,7 @@ impl CoreConfig {
             resume: options.resume.unwrap_or(self.download.resume),
             live_duration_secs: options.live_duration_secs,
             live_segments: options.live_segments,
+            period: options.period.clone(),
             mux_audio: options.mux_audio.unwrap_or(false),
             verify: options.verify.unwrap_or(self.download.verify),
             checksum: options.checksum.clone(),
@@ -827,6 +830,17 @@ mod tests {
         let resolved = config.resolve(Path::new("."), &options).unwrap();
         assert_eq!(resolved.audio_include, vec!["*en*".to_string()]);
         assert_eq!(resolved.audio_exclude, vec!["*commentary*".to_string()]);
+    }
+
+    #[test]
+    fn resolves_a_dash_period_selector() {
+        let config = CoreConfig::default();
+        let options = TaskOptions {
+            period: Some("p2".to_string()),
+            ..TaskOptions::default()
+        };
+        let resolved = config.resolve(Path::new("."), &options).unwrap();
+        assert_eq!(resolved.period.as_deref(), Some("p2"));
     }
 
     #[test]

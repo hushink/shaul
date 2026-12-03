@@ -236,9 +236,11 @@ the previous Period and the current window of any new Period. Timeline state is
 kept per Period, so timing may restart at a Period boundary.
 
 If the Periods use different init segments or codecs, shaul fails with an
-explicit error because byte-concatenating them would produce an invalid file;
-remux the media with an external tool first. Selecting a single Period with
-`--period` is not supported yet.
+explicit error because byte-concatenating them would produce an invalid file.
+Select one Period instead with `--period <Period@id|1-based index>` (also
+`TaskOptions::period`), which downloads only that Period's video and, with
+`--mux-audio`, audio from the same Period. `--period` is only valid for static
+manifests; live captures cannot select a Period.
 
 ## Does shaul support DASH?
 

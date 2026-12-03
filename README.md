@@ -248,10 +248,10 @@ HTTPS URLs also accept `/tree/<rev>`, `/blob/<rev>/<path>` and
 
 ### DASH
 
-- HTTP(S) `.mpd` manifests: static lists with one or more Periods, or dynamic
-  lists with a single Period. The highest-bandwidth video Representation is
-  selected by default; repeat `--include`/`--exclude` with globs matching `id`,
-  `mimeType`, `codecs`, `lang`, resolution or `bandwidth` to choose another.
+- HTTP(S) `.mpd` manifests: static or dynamic lists with one or more Periods.
+  The highest-bandwidth video Representation is selected by default; repeat
+  `--include`/`--exclude` with globs matching `id`, `mimeType`, `codecs`,
+  `lang`, resolution or `bandwidth` to choose another.
 - `SegmentTemplate` (`$Number$`, `$Time$`, `$RepresentationID$`,
   `$Bandwidth$`, constant duration, `endNumber` or `SegmentTimeline`),
   `SegmentList`, and `SegmentBase`/BaseURL single-object representations.
@@ -263,8 +263,12 @@ HTTPS URLs also accept `/tree/<rev>`, `/blob/<rev>/<path>` and
   segment count.
 - Static multi-Period manifests concatenate compatible representations: all
   Periods must share MIME/codecs and either have no initialization segment or
-  the same initialization segment. The common init is written once. Different
-  init segments require remuxing and fail explicitly.
+  the same initialization segment. The common init is written once. When the
+  Periods are incompatible, `--period <id|1-based index>` downloads one Period
+  (video and, with `--mux-audio`, audio from that same Period); cross-Period
+  remuxing is not implemented.
+- Separate audio AdaptationSets can be muxed with `--mux-audio` through an
+  external `ffmpeg`; `--audio-include`/`--audio-exclude` select the rendition.
 - Dynamic (live) manifests can be recorded with `--live-duration` or
   `--live-segments` when they use `SegmentTemplate` + `SegmentTimeline`, or a
   constant-duration `SegmentTemplate` with `availabilityStartTime`. The backend
@@ -272,10 +276,9 @@ HTTPS URLs also accept `/tree/<rev>`, `/blob/<rev>/<path>` and
   at the limit, when the MPD becomes static, or when the Period ends.
   Constant-duration captures start at the live edge and use `publishTime` (or
   the local clock) to compute availability. Dynamic captures are not resumable.
-- DRM (`ContentProtection`), dynamic multi-Period manifests, multi-Period
-  manifests with different init segments/MIME/codecs, `availabilityTimeOffset`
-  and low-latency chunked delivery, subtitles, alternate audio muxing and
-  remuxing are not supported yet.
+- DRM (`ContentProtection`), cross-Period remuxing for manifests with different
+  init segments/MIME/codecs, `availabilityTimeOffset` and low-latency chunked
+  delivery, and subtitles are not supported yet.
 
 ### ED2K
 

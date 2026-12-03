@@ -723,6 +723,78 @@ async fn downloads_a_multi_period_manifest_without_initialization() {
 }
 
 #[tokio::test]
+async fn downloads_only_the_selected_period_of_a_multi_period_manifest() {
+    let server = DashServer::spawn(None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let engine = engine(&config);
+
+    let task = download(
+        &engine,
+        &config,
+        server.url("/multi-different-init.mpd"),
+        TaskOptions {
+            period: Some("p2".to_string()),
+            ..TaskOptions::default()
+        },
+    )
+    .await;
+    assert_eq!(task.state, TaskState::Completed);
+    assert_eq!(
+        tokio::fs::read(config.download.dir.join("multi-different-init.mp4"))
+            .await
+            .unwrap(),
+        b"INIT-BB1B2".to_vec()
+    );
+
+    let requests = server.take_requests();
+    assert!(!requests.iter().any(|path| path == "/multi-init-a.mp4"));
+    assert!(!requests.iter().any(|path| path == "/p1-1.m4s"));
+    assert!(requests.iter().any(|path| path == "/multi-init-b.mp4"));
+    assert!(requests.iter().any(|path| path == "/p2-1.m4s"));
+}
+
+#[tokio::test]
+async fn rejects_an_unknown_period_selector() {
+    let server = DashServer::spawn(None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let engine = engine(&config);
+
+    let result = engine
+        .add(
+            Link::new(server.url("/multi-different-init.mpd")).unwrap(),
+            config.download.dir.clone(),
+            TaskOptions {
+                period: Some("p9".to_string()),
+                ..TaskOptions::default()
+            },
+        )
+        .await;
+    assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn rejects_period_selection_for_live_manifests() {
+    let server = LiveDashServer::spawn().await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let engine = engine(&config);
+
+    let result = engine
+        .add(
+            Link::new(server.url("/live.mpd")).unwrap(),
+            config.download.dir.clone(),
+            TaskOptions {
+                period: Some("1".to_string()),
+                ..TaskOptions::default()
+            },
+        )
+        .await;
+    assert!(result.is_err());
+}
+
+#[tokio::test]
 async fn downloads_a_segment_list_with_byte_ranges() {
     let server = DashServer::spawn(None).await;
     let dir = tempfile::tempdir().unwrap();

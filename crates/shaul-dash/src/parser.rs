@@ -61,8 +61,34 @@ impl LinkParser for DashParser {
             .fetch_text(&url, &options.request, &CancellationToken::new())
             .await?;
         let manifest = DashManifest::parse(&final_url, &text)?;
-        let selected = manifest.select(&options.include, &options.exclude)?;
-        let audio = manifest.select_audio(&options.audio_include, &options.audio_exclude)?;
+        let period = options
+            .period
+            .as_deref()
+            .map(|selector| manifest.period_index(selector))
+            .transpose()?;
+        if period.is_some() && manifest.is_dynamic() {
+            return Err(Error::Backend(
+                "DASH Period selection is not supported for live manifests".to_string(),
+            ));
+        }
+        let selected = match period {
+            Some(index) => manifest.select_in_period(
+                index,
+                None,
+                &options.include,
+                &options.exclude,
+                None,
+            )?,
+            None => manifest.select(&options.include, &options.exclude)?,
+        };
+        let audio = match period {
+            Some(index) => manifest.select_audio_in_period(
+                index,
+                &options.audio_include,
+                &options.audio_exclude,
+            )?,
+            None => manifest.select_audio(&options.audio_include, &options.audio_exclude)?,
+        };
 
         let mut metadata = BTreeMap::new();
         metadata.insert(

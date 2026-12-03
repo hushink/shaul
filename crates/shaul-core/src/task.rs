@@ -210,6 +210,10 @@ pub struct TaskOptions {
     /// Stop a live stream capture after this many segments.
     #[serde(default)]
     pub live_segments: Option<usize>,
+    /// DASH Period id or 1-based index. Selects one Period from a static
+    /// multi-Period manifest instead of downloading all of them.
+    #[serde(default)]
+    pub period: Option<String>,
     /// Mux a separate HLS/DASH audio rendition into the video output with an
     /// external `ffmpeg`.
     #[serde(default)]

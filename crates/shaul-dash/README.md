@@ -40,6 +40,15 @@ $ shaul download https://example.com/live/manifest.mpd --live-duration 10m
 $ shaul download https://example.com/live/manifest.mpd --live-segments 300
 ```
 
+Download a single Period of a static multi-Period manifest by `Period@id` or by
+its 1-based position. This is the fallback when a full concatenation needs
+remuxing:
+
+```console
+$ shaul download https://example.com/video/manifest.mpd --period p2
+$ shaul download https://example.com/video/manifest.mpd --period 2
+```
+
 `DashParser` and `DashBackend` can also be registered in a custom router. The
 backend is protocol-isolated: `shaul-core` does not depend on DASH.
 
@@ -51,7 +60,10 @@ backend is protocol-isolated: `shaul-core` does not depend on DASH.
   back to the best audio representation
 - Static multi-Period manifests concatenate compatible representations:
   identical MIME/codecs and either no initialization segments or the same
-  initialization segment in every Period. The common init is written once
+  initialization segment in every Period. The common init is written once.
+  When the Periods are incompatible, `--period <id|1-based index>` downloads
+  only one Period; `--mux-audio` then selects audio from that same Period.
+  Period selection is not supported for live captures
 - `SegmentTemplate` with `$Number$`, `$Time$`, `$RepresentationID$`,
   `$Bandwidth$`, `%0Nd` formatting, constant `duration`, `endNumber` or
   `SegmentTimeline` (non-negative repeat counts)
@@ -89,8 +101,7 @@ behavior. DASH-specific follow-ups are tracked here instead of the project
 roadmap:
 
 - Static Periods with different initialization segments, MIME types or codecs
-  (these need remuxing)
-- A `--period` option to download one Period when remuxing is not possible
+  (these need remuxing; `--period` selects one Period without remuxing)
 - `availabilityTimeOffset`, low-latency chunked delivery and DVR-window start
   selection
 - DRM (`ContentProtection`, CENC) and `xlink:href`

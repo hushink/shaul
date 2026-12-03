@@ -353,12 +353,39 @@ impl DownloadBackend for DashBackend {
             .fetch_text(&file.url, &manifest_request, &request.cancel)
             .await?;
         let manifest = DashManifest::parse(&manifest_url, &text)?;
-        let selected = manifest.select(&request.options.include, &request.options.exclude)?;
+        let period = request
+            .options
+            .period
+            .as_deref()
+            .map(|selector| manifest.period_index(selector))
+            .transpose()?;
+        if period.is_some() && manifest.is_dynamic() {
+            return Err(Error::Backend(
+                "DASH Period selection is not supported for live manifests".to_string(),
+            ));
+        }
+        let selected = match period {
+            Some(index) => manifest.select_in_period(
+                index,
+                None,
+                &request.options.include,
+                &request.options.exclude,
+                None,
+            )?,
+            None => manifest.select(&request.options.include, &request.options.exclude)?,
+        };
         let audio = if request.options.mux_audio {
-            manifest.select_audio(
-                &request.options.audio_include,
-                &request.options.audio_exclude,
-            )?
+            match period {
+                Some(index) => manifest.select_audio_in_period(
+                    index,
+                    &request.options.audio_include,
+                    &request.options.audio_exclude,
+                )?,
+                None => manifest.select_audio(
+                    &request.options.audio_include,
+                    &request.options.audio_exclude,
+                )?,
+            }
         } else {
             None
         };

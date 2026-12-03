@@ -22,6 +22,8 @@ pub struct ParseOptions {
     pub include: Vec<String>,
     /// Glob patterns excluding files from a multi-file resource.
     pub exclude: Vec<String>,
+    /// DASH Period id or 1-based index.
+    pub period: Option<String>,
     /// Glob patterns selecting an HLS/DASH audio rendition.
     pub audio_include: Vec<String>,
     /// Glob patterns excluding HLS/DASH audio renditions.
