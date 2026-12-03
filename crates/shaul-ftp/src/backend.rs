@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -248,7 +249,24 @@ fn safe_listing_name(name: &str) -> bool {
         && name != ".."
         && !name.contains('/')
         && !name.contains('\\')
-        && !name.contains('\0')
+        && !name.chars().any(char::is_control)
+}
+
+/// Uses the control connection's peer address for passive data connections.
+///
+/// A malicious FTP server can put any address in its PASV reply (FTP bounce);
+/// connecting there would let it steer shaul towards arbitrary hosts. The
+/// advertised port is kept because the server chooses it. Proxied data
+/// connections keep the advertised address so the proxy can reach it.
+fn passive_data_address(
+    control: Option<SocketAddr>,
+    advertised: SocketAddr,
+    proxied: bool,
+) -> SocketAddr {
+    match control {
+        Some(control) if !proxied => SocketAddr::new(control.ip(), advertised.port()),
+        _ => advertised,
+    }
 }
 
 impl Default for FtpBackend {
@@ -733,15 +751,16 @@ async fn connect_stream(
     host: &str,
     port: u16,
 ) -> Result<AsyncRustlsFtpStream> {
+    let tcp = shaul_core::net::connect_tcp(
+        host,
+        port,
+        request.options.proxy.as_ref(),
+        &request.options.no_proxy,
+        request.options.connect_timeout,
+    )
+    .await?;
+    let control_address = tcp.peer_addr().ok();
     let connect = async {
-        let tcp = shaul_core::net::connect_tcp(
-            host,
-            port,
-            request.options.proxy.as_ref(),
-            &request.options.no_proxy,
-            request.options.connect_timeout,
-        )
-        .await?;
         if implicit {
             let connector = tls_connector(ca_certificate)?;
             AsyncRustlsFtpStream::connect_secure_implicit_with_stream(tcp, connector, host)
@@ -759,7 +778,9 @@ async fn connect_stream(
     let data_proxy = request.options.proxy.clone();
     let data_no_proxy = request.options.no_proxy.clone();
     let data_timeout = request.options.connect_timeout;
+    let proxied = data_proxy.is_some();
     stream = stream.passive_stream_builder(move |address| {
+        let address = passive_data_address(control_address, address, proxied);
         let proxy = data_proxy.clone();
         let no_proxy = data_no_proxy.clone();
         Box::pin(async move {
@@ -1518,6 +1539,23 @@ mod tests {
         assert!(!safe_listing_name(".."));
         assert!(!safe_listing_name("a/b"));
         assert!(!safe_listing_name("a\\b"));
+        assert!(!safe_listing_name("line\nbreak"));
+        assert!(!safe_listing_name("nul\0byte"));
+    }
+
+    #[test]
+    fn passive_data_connections_use_the_control_peer_address() {
+        let control: SocketAddr = "203.0.113.5:21".parse().unwrap();
+        let advertised: SocketAddr = "10.0.0.9:5000".parse().unwrap();
+        assert_eq!(
+            passive_data_address(Some(control), advertised, false),
+            "203.0.113.5:5000".parse().unwrap()
+        );
+        assert_eq!(
+            passive_data_address(Some(control), advertised, true),
+            advertised
+        );
+        assert_eq!(passive_data_address(None, advertised, false), advertised);
     }
 
     #[tokio::test]
