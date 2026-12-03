@@ -24,6 +24,8 @@
 - 除非显式设置 overwrite/`--force`，否则绝不覆盖目标目录中的已有文件
 - 惰性创建 session：构造 backend 不会产生文件系统副作用
 - 拒绝 `--output`；BitTorrent 总是写入目标目录
+- 可选下载/上传限速与 SOCKS5 peer 代理，通过
+  `BtConfig::download_limit`、`upload_limit` 和 `proxy` 配置
 
 ## 用法
 
