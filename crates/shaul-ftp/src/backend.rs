@@ -137,13 +137,7 @@ async fn collect_directory_entries(
         if request.cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let lines = match stream.mlsd(Some(directory.as_str())).await {
-            Ok(lines) if !lines.is_empty() => lines,
-            _ => stream
-                .list(Some(directory.as_str()))
-                .await
-                .map_err(ftp_error)?,
-        };
+        let lines = list_directory_lines(stream, &directory, request.options.timeout).await?;
         for line in lines {
             let Ok(entry) = suppaftp::list::File::from_str(&line) else {
                 continue;
@@ -240,6 +234,23 @@ fn join_ftp_path(directory: &str, name: &str) -> String {
         format!("{directory}{name}")
     } else {
         format!("{directory}/{name}")
+    }
+}
+
+async fn list_directory_lines(
+    stream: &mut AsyncRustlsFtpStream,
+    directory: &str,
+    timeout: Duration,
+) -> Result<Vec<String>> {
+    let listing = tokio::time::timeout(timeout, stream.mlsd(Some(directory)))
+        .await
+        .map_err(|_| Error::Backend("FTP directory listing timed out".to_string()))?;
+    match listing {
+        Ok(lines) if !lines.is_empty() => Ok(lines),
+        _ => tokio::time::timeout(timeout, stream.list(Some(directory)))
+            .await
+            .map_err(|_| Error::Backend("FTP directory listing timed out".to_string()))?
+            .map_err(ftp_error),
     }
 }
 
