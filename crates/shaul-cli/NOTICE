@@ -11,7 +11,7 @@ graph; do not edit it manually. Regenerate with
 
 License overview
 ----------------
-- Apache License 2.0 (291)
+- Apache License 2.0 (292)
 - MIT License (94)
 - Unicode License v3 (19)
 - zlib License (7)
@@ -6468,6 +6468,7 @@ Used by:
 - lock_api 0.4.14 - https://github.com/Amanieu/parking_lot
 - log 0.4.35 - https://github.com/rust-lang/log
 - mime 0.3.18 - https://github.com/hyperium/mime
+- num-bigint 0.4.8 - https://github.com/rust-num/num-bigint
 - num-complex 0.2.4 - https://github.com/rust-num/num-complex
 - num-integer 0.1.47 - https://github.com/rust-num/num-integer
 - num-iter 0.1.46 - https://github.com/rust-num/num-iter
@@ -8112,7 +8113,7 @@ Used by:
 - serde_urlencoded 0.7.1 - https://github.com/nox/serde_urlencoded
 - shlex 2.0.1 - https://github.com/comex/rust-shlex
 - simdutf8 0.1.5 - https://github.com/rusticstuff/simdutf8
-- suppaftp 13.0.0 - https://github.com/veeso/suppaftp
+- suppaftp 13.1.0 - https://github.com/veeso/suppaftp
 - syn 2.0.119 - https://github.com/dtolnay/syn
 - syn 3.0.10 - https://github.com/dtolnay/syn
 - sync_wrapper 1.0.2 - https://github.com/Actyx/sync_wrapper
