@@ -43,6 +43,7 @@ struct BtOptions {
     persistence: bool,
     peer_limit: Option<usize>,
     initial_peers: Vec<String>,
+    upload: bool,
     download_limit: Option<u64>,
     upload_limit: Option<u64>,
     proxy: Option<String>,
@@ -79,6 +80,7 @@ impl BtBackend {
                 persistence: bt.persistence,
                 peer_limit: bt.peer_limit,
                 initial_peers: bt.initial_peers.clone(),
+                upload: bt.upload,
                 download_limit: bt.download_limit,
                 upload_limit: bt.upload_limit,
                 proxy: bt.proxy.clone(),
@@ -103,6 +105,7 @@ impl BtBackend {
                             }
                         }),
                         listen: self.options.listen.then(ListenerOptions::default),
+                        disable_upload: !self.options.upload,
                         peer_limit: self.options.peer_limit,
                         ratelimits: LimitsConfig {
                             download_bps: limit_bps(self.options.download_limit),
@@ -213,9 +216,23 @@ impl BtBackend {
             )
             .await
             .map_err(|error| Error::Backend(format!("failed to add torrent: {error:#}")))?;
-        let handle = response
-            .into_handle()
-            .ok_or_else(|| Error::Backend("torrent was listed but not started".to_string()))?;
+        let (handle, already_managed) = match response {
+            AddTorrentResponse::Added(_, handle) => (handle, false),
+            AddTorrentResponse::AlreadyManaged(_, handle) => (handle, true),
+            AddTorrentResponse::ListOnly(_) => {
+                return Err(Error::Backend(
+                    "torrent was listed but not started".to_string(),
+                ));
+            }
+        };
+        if already_managed && !same_folder(handle.output_folder(), &destination) {
+            return Err(Error::Backend(format!(
+                "torrent is already managed with a different output folder ({}); finish or remove \
+                 the existing task before downloading it to {}",
+                handle.output_folder().display(),
+                destination.display()
+            )));
+        }
 
         // A previously paused/resumed task may come back as an AlreadyManaged
         // handle in the Paused state. Completed torrents stay paused so they
@@ -488,6 +505,13 @@ fn outcome_relative(destination: &Path, output_folder: &Path, relative: &Path) -
     full.strip_prefix(destination)
         .map(|path| path.to_string_lossy().replace('\\', "/"))
         .unwrap_or_else(|_| relative.to_string_lossy().replace('\\', "/"))
+}
+
+fn same_folder(left: &Path, right: &Path) -> bool {
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
+    }
 }
 
 fn absolute_path(path: &Path) -> PathBuf {

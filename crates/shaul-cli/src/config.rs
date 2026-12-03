@@ -259,6 +259,9 @@ pub fn apply_env(config: &mut Config) -> Result<()> {
     if let Some(value) = env_bool("SHAUL_BT_PERSISTENCE")? {
         config.bt.persistence = value;
     }
+    if let Some(value) = env_bool("SHAUL_BT_UPLOAD")? {
+        config.bt.upload = value;
+    }
     if let Some(value) = env_parse::<usize>("SHAUL_BT_PEER_LIMIT")? {
         config.bt.peer_limit = Some(value);
     }
@@ -388,6 +391,7 @@ pub fn get_value(config: &Config, key: &str) -> Result<String> {
         "bt.trackers" => config.bt.trackers.to_string(),
         "bt.listen" => config.bt.listen.to_string(),
         "bt.persistence" => config.bt.persistence.to_string(),
+        "bt.upload" => config.bt.upload.to_string(),
         "bt.peer_limit" => config
             .bt
             .peer_limit
@@ -553,6 +557,7 @@ pub fn set_value(config: &mut Config, key: &str, value: &str) -> Result<()> {
         "bt.trackers" => config.bt.trackers = parse_value(value)?,
         "bt.listen" => config.bt.listen = parse_value(value)?,
         "bt.persistence" => config.bt.persistence = parse_value(value)?,
+        "bt.upload" => config.bt.upload = parse_value(value)?,
         "bt.peer_limit" => {
             config.bt.peer_limit = if value.trim().is_empty() {
                 None
@@ -790,6 +795,8 @@ struct PartialBt {
     #[serde(default)]
     persistence: Option<bool>,
     #[serde(default)]
+    upload: Option<bool>,
+    #[serde(default)]
     peer_limit: Option<usize>,
     #[serde(default)]
     initial_peers: Option<Vec<String>>,
@@ -955,6 +962,9 @@ impl PartialConfig {
             }
             if let Some(value) = bt.persistence {
                 config.bt.persistence = value;
+            }
+            if let Some(value) = bt.upload {
+                config.bt.upload = value;
             }
             if let Some(value) = bt.peer_limit {
                 config.bt.peer_limit = Some(value);

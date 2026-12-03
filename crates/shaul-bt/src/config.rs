@@ -19,10 +19,13 @@ pub struct BtConfig {
     pub peer_limit: Option<usize>,
     /// `ip:port` endpoints used directly as initial peers.
     pub initial_peers: Vec<String>,
+    /// Serve pieces to other peers while downloading. Disabled by default, so
+    /// shaul is strictly leech-only and never shares file data.
+    pub upload: bool,
     /// Download rate limit in bytes per second.
     pub download_limit: Option<u64>,
-    /// Upload rate limit in bytes per second. Pieces are served only while the
-    /// torrent is downloading; shaul never seeds.
+    /// Upload rate limit in bytes per second. Applies only when
+    /// [`upload`](Self::upload) is enabled.
     pub upload_limit: Option<u64>,
     /// SOCKS5 proxy URL (`socks5://[user:pass@]host:port`) for peer
     /// connections.
@@ -38,6 +41,7 @@ impl Default for BtConfig {
             persistence: true,
             peer_limit: None,
             initial_peers: Vec::new(),
+            upload: false,
             download_limit: None,
             upload_limit: None,
             proxy: None,
@@ -102,6 +106,12 @@ impl BtConfigBuilder {
         self
     }
 
+    /// Enables or disables serving pieces to other peers while downloading.
+    pub fn upload(mut self, upload: bool) -> Self {
+        self.config.upload = upload;
+        self
+    }
+
     /// Sets the download rate limit in bytes per second.
     pub fn download_limit(mut self, bytes_per_second: u64) -> Self {
         self.config.download_limit = Some(bytes_per_second);
@@ -157,5 +167,11 @@ mod tests {
         assert_eq!(config.download_limit, Some(1_000_000));
         assert_eq!(config.upload_limit, Some(250_000));
         assert_eq!(config.proxy.as_deref(), Some("socks5://127.0.0.1:1080"));
+    }
+
+    #[test]
+    fn uploads_are_disabled_by_default() {
+        assert!(!BtConfig::default().upload);
+        assert!(BtConfig::builder().upload(true).build().upload);
     }
 }
