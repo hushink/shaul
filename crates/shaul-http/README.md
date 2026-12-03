@@ -16,7 +16,7 @@ multi-protocol download engine.
 - Positioned writes into one preallocated `.part` file
 - `If-Range`, `416` and `200 + Content-Range` handling
 - Single-stream fallback when a server ignores `Range`
-- Manual redirect handling with cross-origin credential stripping
+- Manual redirect handling that keeps only safe headers across origins
 - Non-GET requests (`POST`/`PUT`/`PATCH`, ...) with an optional body; sent once
   without segmentation, resume or mirrors
 - Exact byte-range downloads via `HttpBackend::download_range`, with a

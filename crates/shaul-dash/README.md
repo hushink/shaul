@@ -132,9 +132,9 @@ backend is protocol-isolated: `shaul-core` does not depend on DASH.
   are never concatenated. Live captures do not record thumbnails
 - `--mirror` URLs are alternate manifest sources. The primary manifest is
   tried first; on failure mirrors are tried in order and segments resolve
-  relative to the successful manifest. Mirrors on other origins do not receive
-  the primary manifest's credentials unless `allow_cross_origin_auth` is
-  enabled
+  relative to the successful manifest. Mirrors on other origins only receive
+  a safe allowlist of headers, not the primary manifest's custom headers or
+  credentials, unless `allow_cross_origin_auth` is enabled
 - `xlink:href` on Period, AdaptationSet, Representation and other elements is
   resolved while loading the manifest. Relative URLs resolve against the
   referencing document, and cross-origin XLink documents do not receive the

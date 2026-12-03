@@ -116,8 +116,8 @@ $ shaul download https://example.com/video/manifest.mpd --thumbnails
   `<output>.thumbnails.<label>/`。图片分片保持独立文件，不做拼接。直播录制
   不包含缩略图
 - `--mirror` URL 作为备用清单源：先请求主清单，失败后按顺序尝试镜像，分片
-  相对于成功的清单 URL 解析。跨源镜像默认不会收到主清单的凭据，除非开启
-  `allow_cross_origin_auth`
+  相对于成功的清单 URL 解析。跨源镜像只接收安全允许列表中的请求头，默认不会
+  收到主清单的自定义头或凭据，除非开启 `allow_cross_origin_auth`
 - 加载清单时会解析 Period、AdaptationSet、Representation 等元素上的
   `xlink:href`。相对 URL 相对于引用它的文档解析；跨源 XLink 文档默认不会
   收到主清单凭据。`actuate="onRequest"`、MPD 级 XLink、XLink 元素带本地内容

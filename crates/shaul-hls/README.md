@@ -87,8 +87,9 @@ The output extension is `.mp4` when the playlist has an init map, otherwise
   through `<output>.shaul.part`; the temporary directory is removed on success.
   `shaul clean --orphans` removes the directory (and the concatenation
   `.part`) left by completed or cancelled tasks.
-- Cross-origin playlist, key and segment URLs have sensitive headers stripped
-  unless `allow_cross_origin_auth` is enabled.
+- Cross-origin playlist, key and segment URLs keep only a safe allowlist of
+  request headers; custom headers and credentials are stripped unless
+  `allow_cross_origin_auth` is enabled.
 - AES-128 keys are fetched at run time, kept in memory only and never written
   to the task sidecar. Encrypted segments are staged as `.enc` files and
   decrypted to the `.bin` files used for resume and concatenation.

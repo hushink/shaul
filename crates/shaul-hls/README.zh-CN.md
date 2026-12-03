@@ -77,8 +77,8 @@ $ shaul download https://example.com/live/index.m3u8 --live-segments 300
 - 已完成分片存放在 `<output>.shaul.hls.parts/`，通过
   `<output>.shaul.part` 拼接；成功后删除临时目录。已完成或已取消任务遗留的
   目录及拼接 `.part` 可由 `shaul clean --orphans` 清理。
-- 跨源 playlist/密钥/分片 URL 默认剥离敏感请求头；开启
-  `allow_cross_origin_auth` 后保留。
+- 跨源 playlist/密钥/分片 URL 只保留安全允许列表中的请求头；自定义头和凭据
+  默认剥离，开启 `allow_cross_origin_auth` 后保留。
 - 直播录制每次都从新的临时目录开始。取消或失败会保留已录分片供检查；
   `clean --orphans` 也会清理失败直播任务的临时文件。输出只在录制停止后
   一次性收尾。

@@ -262,7 +262,7 @@ DASH 链接用 `--include`/`--exclude` 选择变体或 Representation。
   每个分片保存为独立的 `NNNNN.jpg`/`.png`/`.webp` 文件；多个图片轨使用
   `<output>.thumbnails.<label>/`。
 - `--mirror` URL 作为 DASH 备用清单源：先尝试主清单，分片相对于成功的清单
-  解析；跨源镜像默认不会收到主清单凭据。
+  解析；跨源镜像默认不会收到主清单的自定义头或凭据。
 - Period、AdaptationSet、Representation 上的 `xlink:href` 会在加载清单时
   解析；相对 URL 以引用它的文档为基准。
 - 动态（直播）清单在 `SegmentTemplate` + `SegmentTimeline`，或
@@ -430,8 +430,8 @@ provider token 在运行时解析，不会写入任务 sidecar。Unix 上 sideca
   删除临时目录。续传是分片级的；playlist 或清单指纹变化会从零开始。
   `--mirror` 适用于 DASH 清单但不适用于 HLS playlist；最终输出的内容寻址缓存
   不适用。
-  跨源 playlist/密钥/分片 URL 默认剥离敏感请求头，除非开启
-  `allow_cross_origin_auth`。直播 HLS 和动态 DASH 每次都从新窗口开始，不支持
+  跨源 playlist/密钥/分片 URL 只保留安全允许列表中的请求头；自定义头和凭据
+  默认剥离，除非开启 `allow_cross_origin_auth`。直播 HLS 和动态 DASH 每次都从新窗口开始，不支持
   续传；取消或失败会保留已录分片供检查，`clean --orphans` 也会清理失败直播
   任务的临时文件。AES-128 密钥在运行时获取且不落盘；加密分片
   先保存为 `.enc`，解密后的 `.bin` 用于续传和拼接。BYTERANGE 分片使用精确

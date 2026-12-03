@@ -280,7 +280,7 @@ HTTPS URLs also accept `/tree/<rev>`, `/blob/<rev>/<path>` and
   multiple image tracks use `<output>.thumbnails.<label>/`.
 - `--mirror` URLs are alternate DASH manifest sources. The primary manifest is
   tried first; segments resolve relative to the manifest that succeeded, and
-  cross-origin mirrors do not receive primary credentials by default.
+  cross-origin mirrors do not receive custom headers or credentials by default.
 - `xlink:href` references on Periods, AdaptationSets and Representations are
   resolved while loading the manifest; relative URLs use the referencing
   document as their base.
@@ -473,7 +473,8 @@ redacts sensitive headers and removes query strings from HTTP task views.
   success. Resume is segment-level; a changed playlist or manifest fingerprint
   restarts. `--mirror` applies to DASH manifests but not HLS playlists, and
   the final-output content cache does not apply.
-  Cross-origin playlist/key/segment URLs strip sensitive headers unless
+  Cross-origin playlist/key/segment URLs keep only a safe allowlist of request
+  headers; custom headers and credentials are dropped unless
   `allow_cross_origin_auth` is set. Live HLS and dynamic DASH captures always
   start fresh and are not resumable; cancelling or failing leaves the recorded
   segments for inspection, and `clean --orphans` also removes temp files from
