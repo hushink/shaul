@@ -167,10 +167,9 @@ impl HttpBackend {
             .clone()
             .or_else(|| file.checksum.clone());
         let single_shot = !request.options.request.is_replay_safe();
-        if single_shot
-            && let Some(outcome) = self.completed_outcome(request, file, task_resume).await?
-        {
-            // A finished non-GET task must not send its request again.
+        // A completed manifest whose output still exists needs no network
+        // round trip at all, including for replay-safe GET requests.
+        if let Some(outcome) = self.completed_outcome(request, file, task_resume).await? {
             return Ok(outcome);
         }
         if single_shot && !request.options.mirrors.is_empty() {
@@ -2080,11 +2079,27 @@ impl HttpBackend {
     async fn download_concurrent(&self, request: &DownloadRequest) -> Result<DownloadOutcome> {
         let shared = Arc::new(Mutex::new(request.resume.clone().unwrap_or_default()));
         let cancel = request.cancel.child_token();
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(
-            request.options.file_jobs.max(1),
-        ));
-        let mut tasks = tokio::task::JoinSet::new();
-        for (index, file) in request.resource.files.iter().cloned().enumerate() {
+        let total_files = request.resource.files.len();
+        let file_jobs = request.options.file_jobs.max(1).min(total_files);
+        let mut tasks: tokio::task::JoinSet<Result<(usize, FileOutcome)>> =
+            tokio::task::JoinSet::new();
+        let mut outcomes: Vec<Option<FileOutcome>> = (0..total_files).map(|_| None).collect();
+        let mut next = 0_usize;
+        let mut first_error = None;
+        let mut cancelled = false;
+
+        // A windowed JoinSet keeps at most `file_jobs` request copies alive;
+        // cloning the whole request for every file up front is quadratic in
+        // the file count for large repositories.
+        async fn spawn_file_job(
+            tasks: &mut tokio::task::JoinSet<Result<(usize, FileOutcome)>>,
+            backend: HttpBackend,
+            request: &DownloadRequest,
+            shared: &Arc<Mutex<TaskResume>>,
+            cancel: &CancellationToken,
+            index: usize,
+        ) {
+            let file = request.resource.files[index].clone();
             let key = file.url.as_str().to_string();
             let mut local = TaskResume::default();
             if let Some(stored) = shared.lock().await.files.get(&key).cloned() {
@@ -2097,14 +2112,7 @@ impl HttpBackend {
                 inner: request.checkpoint.clone(),
             });
             file_request.checkpoint = checkpoint.clone();
-            let backend = self.clone();
-            let permit = semaphore.clone();
             tasks.spawn(async move {
-                let _permit = permit
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| Error::Other("file job semaphore closed".to_string()))?;
-                let mut local = local;
                 let outcome = backend
                     .download_file(&file_request, &file, &mut local)
                     .await?;
@@ -2113,10 +2121,18 @@ impl HttpBackend {
             });
         }
 
-        let mut outcomes: Vec<Option<FileOutcome>> =
-            (0..request.resource.files.len()).map(|_| None).collect();
-        let mut first_error = None;
-        let mut cancelled = false;
+        while next < file_jobs {
+            spawn_file_job(
+                &mut tasks,
+                self.clone(),
+                request,
+                &shared,
+                &cancel,
+                next,
+            )
+            .await;
+            next += 1;
+        }
         while let Some(joined) = tasks.join_next().await {
             match joined {
                 Ok(Ok((index, outcome))) => outcomes[index] = Some(outcome),
@@ -2133,6 +2149,18 @@ impl HttpBackend {
                         .get_or_insert_with(|| Error::Other(format!("file job failed: {error}")));
                     cancel.cancel();
                 }
+            }
+            if first_error.is_none() && !cancelled && next < total_files {
+                spawn_file_job(
+                    &mut tasks,
+                    self.clone(),
+                    request,
+                    &shared,
+                    &cancel,
+                    next,
+                )
+                .await;
+                next += 1;
             }
         }
         if let Some(error) = first_error {
@@ -2828,6 +2856,59 @@ mod tests {
             count.load(std::sync::atomic::Ordering::SeqCst),
             1,
             "a whole-object segment must not send a Range probe"
+        );
+    }
+
+    #[tokio::test]
+    async fn skips_the_probe_when_the_manifest_and_output_are_complete() {
+        let body = b"already downloaded".to_vec();
+        let (url, count) = spawn_counting_server(body.clone()).await;
+        let url = url::Url::parse(&url).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("seg.ts"), &body).unwrap();
+        let config = CoreConfig::default();
+        let backend = HttpBackend::new(&config).unwrap();
+        let options = config
+            .resolve(dir.path(), &shaul_core::TaskOptions::default())
+            .unwrap();
+        let resource = Resource::http_file(url.clone(), options.request.clone(), None).unwrap();
+        let mut resume = TaskResume::default();
+        resume.files.insert(
+            url.as_str().to_string(),
+            FileResume {
+                url: url.as_str().to_string(),
+                final_path: "seg.ts".to_string(),
+                part_path: "seg.ts.part".to_string(),
+                validator: Validator::default(),
+                total_size: Some(body.len() as u64),
+                segment_size: 64 * 1024,
+                completed: vec![ByteRange::new(0, body.len() as u64).unwrap()],
+                checksum: None,
+                metadata: std::collections::BTreeMap::new(),
+                updated_at_ms: 0,
+            },
+        );
+        let request = DownloadRequest {
+            task_id: uuid::Uuid::now_v7(),
+            resource,
+            destination: dir.path().to_path_buf(),
+            options,
+            resume: Some(resume),
+            cancel: CancellationToken::new(),
+            events: EventSink::default(),
+            checkpoint: Arc::new(TestCheckpoint),
+        };
+
+        let outcome = backend.download(request).await.unwrap();
+        let DownloadOutcome::Completed(files) = outcome else {
+            panic!("expected a completed download");
+        };
+        assert_eq!(files.len(), 1);
+        assert_eq!(std::fs::read(dir.path().join("seg.ts")).unwrap(), body);
+        assert_eq!(
+            count.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a completed file must not be probed again"
         );
     }
 

@@ -116,13 +116,15 @@ impl Default for DownloadConfig {
     fn default() -> Self {
         Self {
             dir: PathBuf::from("."),
-            connections: 8,
+            connections: 16,
             per_host: 16,
             per_host_active: 16,
             global: 64,
             rate_limit: None,
             per_host_rate_limit: None,
-            file_jobs: 1,
+            // Multi-file jobs now overlap by default; single-file tasks are
+            // unaffected because they only have one file.
+            file_jobs: 4,
             content_cache: false,
             content_cache_dir: None,
             disk_space_check: true,
@@ -724,6 +726,13 @@ pub fn parse_bytes(value: &str) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_concurrency_favors_throughput() {
+        let config = CoreConfig::default();
+        assert_eq!(config.download.connections, 16);
+        assert_eq!(config.download.file_jobs, 4);
+    }
 
     #[test]
     fn default_paths_use_home_dot_shaul() {

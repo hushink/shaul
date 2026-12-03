@@ -7,13 +7,13 @@ use async_trait::async_trait;
 #[cfg(feature = "xet")]
 use base64::Engine;
 use shaul_core::{
-    BackendCapabilities, ContentCache, CoreConfig, DownloadBackend, DownloadOutcome,
-    DownloadRequest, Error, EventKind, FileOutcome, Resource, ResourceFile, ResourceKind, Result,
-    ResumeCheckpoint, TaskResume, compute_file_checksum, metrics, sanitize_file_name,
-    validate_relative_path,
+    BackendCapabilities, CancellationToken, ContentCache, CoreConfig, DownloadBackend,
+    DownloadOutcome, DownloadRequest, Error, EventKind, FileOutcome, Resource, ResourceFile,
+    ResourceKind, Result, ResumeCheckpoint, TaskResume, compute_file_checksum, metrics,
+    sanitize_file_name, validate_relative_path,
 };
 #[cfg(feature = "xet")]
-use shaul_core::{CancellationToken, ChecksumAlgorithm, expand_env};
+use shaul_core::{ChecksumAlgorithm, expand_env};
 use shaul_http::HttpBackend;
 use tokio::sync::Mutex;
 
@@ -1039,14 +1039,40 @@ impl HubBackend {
     ) -> Result<DownloadOutcome> {
         let shared = Arc::new(Mutex::new(request.resume.clone().unwrap_or_default()));
         let cancel = request.cancel.child_token();
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(
-            request.options.file_jobs.max(1),
-        ));
         let use_cache = request.options.cache.unwrap_or(self.use_cache);
         let repo_name = sanitize_file_name(repo.rsplit('/').next().unwrap_or("repo"));
-        let mut tasks = tokio::task::JoinSet::new();
-        for (index, file) in request.resource.files.iter().cloned().enumerate() {
-            let relative = hub_relative_path(&repo_name, &file)?;
+        let relatives = request
+            .resource
+            .files
+            .iter()
+            .map(|file| hub_relative_path(&repo_name, file))
+            .collect::<Result<Vec<_>>>()?;
+        let total_files = request.resource.files.len();
+        let file_jobs = request.options.file_jobs.max(1).min(total_files);
+        let mut tasks: tokio::task::JoinSet<Result<(usize, FileOutcome)>> =
+            tokio::task::JoinSet::new();
+        let mut outcomes: Vec<Option<FileOutcome>> = (0..total_files).map(|_| None).collect();
+        let mut next = 0_usize;
+        let mut first_error = None;
+        let mut cancelled = false;
+
+        // A windowed JoinSet keeps at most `file_jobs` request copies alive.
+        #[allow(clippy::too_many_arguments)]
+        async fn spawn_file_job(
+            tasks: &mut tokio::task::JoinSet<Result<(usize, FileOutcome)>>,
+            backend: HubBackend,
+            request: &DownloadRequest,
+            shared: &Arc<Mutex<TaskResume>>,
+            cancel: &CancellationToken,
+            provider: HubProvider,
+            repo_type: HubRepoType,
+            repo: &str,
+            revision: &str,
+            use_cache: bool,
+            relative: String,
+            index: usize,
+        ) {
+            let file = request.resource.files[index].clone();
             let key = file.url.as_str().to_string();
             let mut local = TaskResume::default();
             if let Some(stored) = shared.lock().await.files.get(&key).cloned() {
@@ -1059,16 +1085,9 @@ impl HubBackend {
                 inner: request.checkpoint.clone(),
             });
             file_request.checkpoint = checkpoint.clone();
-            let backend = self.clone();
             let repo = repo.to_string();
             let revision = revision.to_string();
-            let permit = semaphore.clone();
             tasks.spawn(async move {
-                let _permit = permit
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| Error::Other("file job semaphore closed".to_string()))?;
-                let mut local = local;
                 let outcome = if use_cache {
                     backend
                         .download_with_cache(
@@ -1092,10 +1111,24 @@ impl HubBackend {
             });
         }
 
-        let mut outcomes: Vec<Option<FileOutcome>> =
-            (0..request.resource.files.len()).map(|_| None).collect();
-        let mut first_error = None;
-        let mut cancelled = false;
+        while next < file_jobs {
+            spawn_file_job(
+                &mut tasks,
+                self.clone(),
+                request,
+                &shared,
+                &cancel,
+                provider,
+                repo_type,
+                repo,
+                revision,
+                use_cache,
+                relatives[next].clone(),
+                next,
+            )
+            .await;
+            next += 1;
+        }
         while let Some(joined) = tasks.join_next().await {
             match joined {
                 Ok(Ok((index, outcome))) => outcomes[index] = Some(outcome),
@@ -1112,6 +1145,24 @@ impl HubBackend {
                         .get_or_insert_with(|| Error::Other(format!("file job failed: {error}")));
                     cancel.cancel();
                 }
+            }
+            if first_error.is_none() && !cancelled && next < total_files {
+                spawn_file_job(
+                    &mut tasks,
+                    self.clone(),
+                    request,
+                    &shared,
+                    &cancel,
+                    provider,
+                    repo_type,
+                    repo,
+                    revision,
+                    use_cache,
+                    relatives[next].clone(),
+                    next,
+                )
+                .await;
+                next += 1;
             }
         }
         if let Some(error) = first_error {
