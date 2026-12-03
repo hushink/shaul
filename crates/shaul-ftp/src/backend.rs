@@ -328,12 +328,58 @@ impl DownloadBackend for FtpBackend {
             return Err(Error::ChecksumMissing);
         }
 
-        let (final_path, relative) = resolve_final_path(&request, &file)?;
-        let final_path = apply_conflict_policy(final_path, &request.options).await?;
-        let part = part_path(&final_path);
+        let (base_final, relative) = resolve_final_path(&request, &file)?;
         let key = url.as_str().to_string();
         let mut task_resume = request.resume.clone().unwrap_or_default();
         let stored = task_resume.files.get(&key).cloned();
+        let base_manifest = manifest_path(&request.destination, &base_final);
+
+        // A complete output from an interrupted run needs no network. Check it
+        // before the conflict policy, which would otherwise reject the
+        // existing file even though the manifest says this task wrote it.
+        if let Some(stored) = stored.as_ref()
+            && stored.is_complete()
+            && stored.final_path == base_manifest
+            && let Some(total) = stored.total_size
+            && tokio::fs::try_exists(&base_final).await?
+        {
+            let size = tokio::fs::metadata(&base_final).await?.len();
+            if size == total {
+                request.events.emit(EventKind::FileStarted {
+                    task_id: request.task_id,
+                    file: relative.clone(),
+                    total_bytes: Some(size),
+                });
+                request.events.emit(EventKind::Progress {
+                    task_id: request.task_id,
+                    file: relative.clone(),
+                    downloaded_bytes: size,
+                    total_bytes: Some(size),
+                });
+                return Ok(DownloadOutcome::Completed(vec![FileOutcome::new(
+                    base_final,
+                    relative,
+                    size,
+                    stored.checksum.clone().or_else(|| checksum.clone()),
+                    false,
+                )]));
+            }
+        }
+
+        // While partial data proves this task owns the resume state, keep the
+        // stored output path even when --rename is set; renaming would move
+        // the final path and orphan the partial file.
+        let base_part = part_path(&base_final);
+        let resume_path_matches = stored
+            .as_ref()
+            .is_some_and(|stored| stored.final_path == base_manifest)
+            && tokio::fs::try_exists(&base_part).await?;
+        let final_path = if resume_path_matches {
+            base_final
+        } else {
+            apply_conflict_policy(base_final, &request.options).await?
+        };
+        let part = part_path(&final_path);
 
         let (mut stream, size, last_modified) = connect_and_probe(
             &request,

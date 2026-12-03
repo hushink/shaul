@@ -351,6 +351,69 @@ async fn restarts_from_zero_when_rest_is_rejected() {
 }
 
 #[tokio::test]
+async fn reuses_a_completed_file_without_conflicting() {
+    let data: Vec<u8> = (0..64 * 1024).map(|index| (index % 251) as u8).collect();
+    let server = MockFtp::spawn(data.clone(), None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let link = Link::new(server.url("file.bin")).unwrap();
+    let resource = FtpParser
+        .parse(&link, &ParseOptions::default())
+        .await
+        .unwrap();
+    let key = resource.files[0].url.as_str().to_string();
+    let final_path = dir.path().join("file.bin");
+    tokio::fs::write(&final_path, &data).await.unwrap();
+
+    let mut resume = TaskResume::default();
+    resume.files.insert(
+        key.clone(),
+        FileResume {
+            url: key,
+            final_path: "file.bin".to_string(),
+            part_path: "file.bin.shaul.part".to_string(),
+            validator: Validator {
+                etag: None,
+                last_modified: None,
+                size: Some(data.len() as u64),
+            },
+            total_size: Some(data.len() as u64),
+            segment_size: 64 * 1024,
+            completed: vec![ByteRange::new(0, data.len() as u64).unwrap()],
+            checksum: None,
+            metadata: Default::default(),
+            updated_at_ms: 0,
+        },
+    );
+    let options = Config::default()
+        .resolve(dir.path(), &TaskOptions::default())
+        .unwrap();
+    let (events, _receiver) = EventSink::channel(16);
+    let request = DownloadRequest {
+        task_id: shaul::TaskId::new_v4(),
+        resource,
+        destination: dir.path().to_path_buf(),
+        options,
+        resume: Some(resume),
+        cancel: CancellationToken::new(),
+        events,
+        checkpoint: Arc::new(TestCheckpoint {
+            resume: Arc::new(Mutex::new(TaskResume::default())),
+        }),
+    };
+
+    let outcome = FtpBackend::new().download(request).await.unwrap();
+    let DownloadOutcome::Completed(files) = outcome else {
+        panic!("expected a completed FTP download");
+    };
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, final_path);
+    assert!(
+        server.offsets().is_empty(),
+        "a completed file must not start another RETR"
+    );
+}
+
+#[tokio::test]
 async fn resumes_with_a_rest_offset() {
     let data: Vec<u8> = (0..128 * 1024).map(|index| (index % 251) as u8).collect();
     let server = MockFtp::spawn(data.clone(), None).await;
