@@ -498,7 +498,9 @@ redacts sensitive headers and removes query strings from HTTP task views.
   resume.
 - Upgrading from 2.x: Hub and BitTorrent resources no longer use dedicated
   `ResourceKind` variants, so sidecars whose `kind` is `hub` or `bit_torrent`
-  are not readable. Re-add those tasks after upgrading.
+  are not readable. Unreadable sidecars are moved to
+  `<state_dir>/tasks/legacy/` automatically; re-add those tasks after
+  upgrading.
 - ED2K is strictly download-only and uses only the configured server list. It
   refuses peer upload requests, never publishes files, stages parts under
   `<output>.shaul.ed2k.parts/`, and verifies the final Red ED2K hash plus AICH

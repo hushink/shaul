@@ -7,8 +7,10 @@ of appending to stale data.
 
 > **3.0 sidecar note:** Hub and BitTorrent resources now use
 > `ResourceKind::Custom` with protocol metadata. Sidecars whose `kind` is the
-> old `hub` or `bit_torrent` value cannot be deserialized; re-add those tasks.
-> HTTP, Custom (HLS/DASH/ED2K/FTP) and other existing tasks keep working.
+> old `hub` or `bit_torrent` value cannot be deserialized; they are moved to
+> `<state_dir>/tasks/legacy/` and no longer produce warnings. Re-add those
+> tasks. HTTP, Custom (HLS/DASH/ED2K/FTP) and other existing tasks keep
+> working.
 
 ## Controls
 

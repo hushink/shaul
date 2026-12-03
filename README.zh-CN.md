@@ -447,7 +447,8 @@ provider token 在运行时解析，不会写入任务 sidecar。Unix 上 sideca
   已有文件时默认拒绝覆盖，需显式 `--force`；正常情况下续传由 librqbit 的
   持久化状态负责。
 - 从 2.x 升级：Hub 与 BitTorrent 资源不再使用专属 `ResourceKind` 变体，旧
-  sidecar 中 `kind` 为 `hub` 或 `bit_torrent` 的任务无法读取，需要重新添加。
+  sidecar 中 `kind` 为 `hub` 或 `bit_torrent` 的任务无法读取。无法读取的
+  sidecar 会自动移动到 `<state_dir>/tasks/legacy/`，之后需要重新添加任务。
 - ED2K 严格只下载，且只使用配置中的服务器列表：拒绝 peer 上传请求、从不发布
   文件，临时 part 写入 `<output>.shaul.ed2k.parts/`，完成后校验 Red ED2K
   哈希，链接带 AICH 根时同时校验 AICH。`--mirror` 与内容缓存不适用。
