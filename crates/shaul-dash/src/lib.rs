@@ -8,7 +8,8 @@
 //! [`shaul_core::FileOutcome`].
 //!
 //! Supports static VOD manifests with one or more Periods, SegmentTemplate,
-//! SegmentList or SegmentBase/BaseURL addressing and segment-level resume.
+//! SegmentList or SegmentBase/BaseURL addressing (including `sidx` byte-range
+//! expansion) and segment-level resume.
 //! Static multi-Period lists concatenate only when MIME/codecs match and every
 //! Period has no init or the same init. Bounded dynamic (live) captures use
 //! SegmentTemplate + SegmentTimeline or a constant-duration SegmentTemplate;
@@ -35,6 +36,7 @@ pub mod mpd;
 /// Parser for HTTP(S) `.mpd` links.
 pub mod parser;
 mod remux;
+mod sidx;
 
 pub use backend::DashBackend;
 pub use client::DashClient;

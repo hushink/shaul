@@ -241,7 +241,9 @@ DASH 链接用 `--include`/`--exclude` 选择变体或 Representation。
   分辨率和 `bandwidth`。
 - 支持 `SegmentTemplate`（`$Number$`、`$Time$`、`$RepresentationID$`、
   `$Bandwidth$`、constant duration、`endNumber` 或 `SegmentTimeline`）、
-  `SegmentList`，以及 `SegmentBase`/BaseURL 单对象 Representation。
+  `SegmentList`，以及 `SegmentBase`/BaseURL 单对象 Representation。存在
+  `SegmentBase@indexRange` 时，会用 Range 请求抓取 `sidx` 并展开为字节范围
+  子分片，包括 `Initialization` 范围。
 - BaseURL 沿 MPD → Period → AdaptationSet → Representation 继承；字节范围复用
   精确 `Range` HTTP 路径。
 - init 与媒体分片通过共享 HTTP 栈并发下载，拼接为一个 `.mp4` 或 `.webm`

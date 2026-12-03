@@ -258,7 +258,10 @@ representation. `--include`/`--exclude`
 globs match `id`, `mimeType`, `codecs`, `lang`, resolution or `bandwidth`.
 SegmentTemplate (constant duration, `endNumber` or SegmentTimeline),
 SegmentList and SegmentBase/BaseURL single-object representations are
-supported, including BaseURL inheritance and byte ranges. Initialization and media segments
+supported, including BaseURL inheritance and byte ranges. When
+`SegmentBase@indexRange` is present, the `sidx` is fetched with a Range
+request and expanded into byte-range subsegments (including the
+`Initialization` range). Initialization and media segments
 download concurrently through the shared HTTP stack and are concatenated into
 one `.mp4` or `.webm` file.
 
@@ -271,9 +274,9 @@ supported when all periods use compatible representations (see below), and
 `--mux-audio` remuxes a separate audio AdaptationSet through an external
 `ffmpeg`. `--subtitles` downloads static text AdaptationSets as sidecar files
 named `<output>.<lang>.<ext>`, and `--thumbnails` saves image segments under
-`<output>.thumbnails/`. DRM (`ContentProtection`), `sidx` parsing and
-low-latency `availabilityTimeOffset` are not supported yet. `--mirror` URLs are
-alternate DASH manifest sources; the final-output content cache does not apply.
+`<output>.thumbnails/`. DRM (`ContentProtection`) and low-latency
+`availabilityTimeOffset` are not supported yet. `--mirror` URLs are alternate
+DASH manifest sources; the final-output content cache does not apply.
 Completed
 segments live in `<output>.shaul.dash.parts/`; `shaul clean --orphans` removes
 that directory for completed or cancelled tasks, along with the concatenation

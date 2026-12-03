@@ -255,6 +255,8 @@ HTTPS URLs also accept `/tree/<rev>`, `/blob/<rev>/<path>` and
 - `SegmentTemplate` (`$Number$`, `$Time$`, `$RepresentationID$`,
   `$Bandwidth$`, constant duration, `endNumber` or `SegmentTimeline`),
   `SegmentList`, and `SegmentBase`/BaseURL single-object representations.
+  A `sidx` index (`SegmentBase@indexRange`) is fetched with a Range request and
+  expanded into byte-range subsegments, including the `Initialization` range.
 - BaseURL inheritance across MPD, Period, AdaptationSet and Representation;
   byte ranges reuse the exact `Range` HTTP path.
 - Initialization and media segments download concurrently through the shared

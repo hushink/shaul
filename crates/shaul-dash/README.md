@@ -101,8 +101,12 @@ backend is protocol-isolated: `shaul-core` does not depend on DASH.
   Per-Period Timeline state is kept separately, so timing may restart in each
   Period
 - `SegmentList` with optional `Initialization` and `mediaRange` byte ranges
-- `SegmentBase`/BaseURL single-object representations (the whole object is
-  downloaded; `sidx` is not parsed)
+- `SegmentBase`/BaseURL single-object representations. When
+  `SegmentBase@indexRange` is present, the backend fetches the `sidx` with a
+  range request, expands its media references into byte-range subsegments, and
+  downloads the `Initialization` range separately, so segment-level resume
+  works inside the object. Hierarchical index references or unreadable indexes
+  fall back to downloading the whole object
 - BaseURL inheritance across MPD, Period, AdaptationSet and Representation
 - Concurrent segment downloads through the shared HTTP backend, so proxy,
   authentication, timeouts, retries, rate limits and connection budgets apply
@@ -143,7 +147,6 @@ roadmap:
 - `availabilityTimeOffset`, low-latency chunked delivery and DVR-window start
   selection
 - DRM (`ContentProtection`, CENC) and `xlink:href`
-- `sidx` parsing and segment-internal byte-level resume
 - Content-addressed cache for the final output
 
 The output extension is `.webm` for WebM representations, otherwise `.mp4`.

@@ -85,6 +85,18 @@ pub struct SelectedRepresentation {
     /// Per-Period initialization and media segments. Single-Period
     /// representations have one part.
     pub parts: Vec<RepresentationPart>,
+    /// SegmentBase addressing details when the selection is a single object
+    /// with a `sidx` index.
+    pub segment_base: Option<SegmentBaseInfo>,
+}
+
+/// SegmentBase byte ranges used to expand a single-file Representation.
+#[derive(Clone, Debug)]
+pub struct SegmentBaseInfo {
+    /// Byte range of the `sidx` box inside the object.
+    pub index_range: ByteRange,
+    /// Optional byte range of the initialization segment.
+    pub initialization_range: Option<ByteRange>,
 }
 
 /// A manifest selection and whether its static Periods can be concatenated
@@ -307,6 +319,13 @@ struct Representation {
     has_base: bool,
     template: Option<Template>,
     list: Option<SegmentList>,
+    segment_base: Option<SegmentBase>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct SegmentBase {
+    index_range: Option<ByteRange>,
+    initialization_range: Option<ByteRange>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -795,6 +814,11 @@ impl DashManifest {
                 initialization,
                 segments,
                 parts,
+                segment_base: if ids.len() == 1 {
+                    first.segment_base.clone()
+                } else {
+                    None
+                },
             },
             requires_remux,
         })
@@ -1173,6 +1197,16 @@ fn resolve_selected(
     } else {
         "mp4"
     };
+    let segment_base = if template.is_none() && list.is_none() {
+        representation.segment_base.as_ref().and_then(|base| {
+            base.index_range.map(|index_range| SegmentBaseInfo {
+                index_range,
+                initialization_range: base.initialization_range,
+            })
+        })
+    } else {
+        None
+    };
     let parts = vec![RepresentationPart {
         initialization: initialization.clone(),
         segments: segments.clone(),
@@ -1190,6 +1224,7 @@ fn resolve_selected(
         initialization,
         segments,
         parts,
+        segment_base,
     })
 }
 
@@ -2005,6 +2040,7 @@ fn parse_adaptation_set(
     let set_has_base = period_has_base || set_node.child("BaseURL").is_some();
     let template = parse_template(set_node)?;
     let list = parse_segment_list(set_node)?;
+    let segment_base = parse_segment_base(set_node)?;
 
     let mut representations = Vec::new();
     for rep_node in set_node.children("Representation") {
@@ -2022,6 +2058,7 @@ fn parse_adaptation_set(
             Error::Backend("DASH Representation is missing required id".to_string())
         })?;
         let rep_base = resolve_base(&set_base, rep_node)?;
+        let rep_segment_base = parse_segment_base(rep_node)?;
         representations.push(Representation {
             id: id.to_string(),
             bandwidth: parse_u64_attr(rep_node, "bandwidth")?,
@@ -2034,6 +2071,7 @@ fn parse_adaptation_set(
             has_base: set_has_base || rep_node.child("BaseURL").is_some(),
             template: parse_template(rep_node)?,
             list: parse_segment_list(rep_node)?,
+            segment_base: merge_segment_base(segment_base.as_ref(), rep_segment_base.as_ref()),
         });
     }
     Ok(AdaptationSet {
@@ -2048,6 +2086,44 @@ fn parse_adaptation_set(
         list,
         representations,
     })
+}
+
+fn parse_segment_base(node: &Node) -> Result<Option<SegmentBase>> {
+    let Some(base) = node.child("SegmentBase") else {
+        return Ok(None);
+    };
+    if base.attributes.contains_key("href") {
+        return Err(Error::Backend(
+            "DASH xlink:href is not supported".to_string(),
+        ));
+    }
+    let index_range = base.attr("indexRange").map(parse_byte_range).transpose()?;
+    let initialization_range = base
+        .child("Initialization")
+        .and_then(|initialization| initialization.attr("range"))
+        .map(parse_byte_range)
+        .transpose()?;
+    Ok(Some(SegmentBase {
+        index_range,
+        initialization_range,
+    }))
+}
+
+fn merge_segment_base(
+    set: Option<&SegmentBase>,
+    representation: Option<&SegmentBase>,
+) -> Option<SegmentBase> {
+    match (set, representation) {
+        (None, None) => None,
+        (Some(set), None) => Some(set.clone()),
+        (None, Some(representation)) => Some(representation.clone()),
+        (Some(set), Some(representation)) => Some(SegmentBase {
+            index_range: representation.index_range.or(set.index_range),
+            initialization_range: representation
+                .initialization_range
+                .or(set.initialization_range),
+        }),
+    }
 }
 
 fn parse_template(node: &Node) -> Result<Option<Template>> {
@@ -3160,6 +3236,91 @@ mod tests {
             selected.segments[0].url.as_str(),
             "https://example.com/media/movie.mp4"
         );
+    }
+
+    #[test]
+    fn exposes_segment_base_sidx_ranges() {
+        let text = r#"<MPD type="static"><Period>
+          <AdaptationSet mimeType="video/mp4">
+            <Representation id="v" bandwidth="1">
+              <BaseURL>movie.mp4</BaseURL>
+              <SegmentBase indexRange="1000-1099">
+                <Initialization range="0-999"/>
+              </SegmentBase>
+            </Representation>
+          </AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        let selected = manifest.select(&[], &[]).unwrap();
+        let segment_base = selected.segment_base.as_ref().unwrap();
+        assert_eq!(
+            segment_base.index_range,
+            ByteRange::new(1000, 1100).unwrap()
+        );
+        assert_eq!(
+            segment_base.initialization_range,
+            Some(ByteRange::new(0, 1000).unwrap())
+        );
+        assert_eq!(selected.segments.len(), 1);
+        assert!(selected.initialization.is_none());
+    }
+
+    #[test]
+    fn inherits_segment_base_from_the_adaptation_set() {
+        let text = r#"<MPD type="static"><Period>
+          <AdaptationSet mimeType="video/mp4">
+            <SegmentBase indexRange="100-199"/>
+            <Representation id="v" bandwidth="1">
+              <BaseURL>movie.mp4</BaseURL>
+            </Representation>
+          </AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        let selected = manifest.select(&[], &[]).unwrap();
+        let segment_base = selected.segment_base.as_ref().unwrap();
+        assert_eq!(segment_base.index_range, ByteRange::new(100, 200).unwrap());
+        assert!(segment_base.initialization_range.is_none());
+    }
+
+    #[test]
+    fn ignores_segment_base_without_an_index_range() {
+        let text = r#"<MPD type="static"><Period>
+          <AdaptationSet mimeType="video/mp4">
+            <Representation id="v" bandwidth="1">
+              <BaseURL>movie.mp4</BaseURL>
+              <SegmentBase>
+                <Initialization range="0-999"/>
+              </SegmentBase>
+            </Representation>
+          </AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        let selected = manifest.select(&[], &[]).unwrap();
+        assert!(selected.segment_base.is_none());
+        assert_eq!(selected.segments.len(), 1);
+    }
+
+    #[test]
+    fn does_not_expand_a_sidx_across_multiple_periods() {
+        let text = r#"<MPD type="static"><Period id="p1">
+          <AdaptationSet mimeType="video/mp4">
+            <Representation id="v" bandwidth="1">
+              <BaseURL>one.mp4</BaseURL>
+              <SegmentBase indexRange="1000-1099"/>
+            </Representation>
+          </AdaptationSet>
+        </Period><Period id="p2">
+          <AdaptationSet mimeType="video/mp4">
+            <Representation id="v" bandwidth="1">
+              <BaseURL>two.mp4</BaseURL>
+              <SegmentBase indexRange="1000-1099"/>
+            </Representation>
+          </AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        let selected = manifest.select(&[], &[]).unwrap();
+        assert!(selected.segment_base.is_none());
+        assert_eq!(selected.segments.len(), 2);
     }
 
     #[test]

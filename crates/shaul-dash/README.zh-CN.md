@@ -91,7 +91,10 @@ $ shaul download https://example.com/video/manifest.mpd --thumbnails
   MIME/codecs 兼容且 init 段相同，并按 Period 顺序记录分片。每个 Period 独立
   维护 SegmentTimeline 状态，时间戳可以在新 Period 中重新开始
 - `SegmentList`，包括可选 `Initialization` 与 `mediaRange` 字节范围
-- `SegmentBase`/BaseURL 单对象 Representation（下载整个对象，不解析 `sidx`）
+- `SegmentBase`/BaseURL 单对象 Representation。存在
+  `SegmentBase@indexRange` 时，后端用 Range 请求抓取 `sidx`，把媒体引用展开为
+  字节范围子分片，并单独下载 `Initialization` 范围，因此对象内部也能进行
+  分片级续传。层级索引引用或无法读取的索引会回退为下载整个对象
 - BaseURL 沿 MPD → Period → AdaptationSet → Representation 继承
 - 通过共享 HTTP 后端并发下载分片，代理、认证、超时、重试、限速和连接预算
   都生效
@@ -125,7 +128,6 @@ $ shaul download https://example.com/video/manifest.mpd --thumbnails
   `--remux-periods` 只做流拷贝，不转码）
 - `availabilityTimeOffset`、低延迟分块和显式从 DVR 窗口起点录制
 - DRM（`ContentProtection`、CENC）与 `xlink:href`
-- `sidx` 解析和分片内字节级续传
 - 最终输出的内容寻址缓存
 
 输出扩展名：WebM Representation 为 `.webm`，其余为 `.mp4`。`--output` 优先。

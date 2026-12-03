@@ -8,8 +8,8 @@ use async_trait::async_trait;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use shaul_core::{
-    BackendCapabilities, Checksum, DownloadBackend, DownloadOutcome, DownloadRequest, Error,
-    EventKind, EventSink, FileOutcome, FileResume, ResolvedOptions, Resource, ResourceFile,
+    BackendCapabilities, ByteRange, Checksum, DownloadBackend, DownloadOutcome, DownloadRequest,
+    Error, EventKind, EventSink, FileOutcome, FileResume, ResolvedOptions, Resource, ResourceFile,
     ResourceKind, Result, VerifyMode, ensure_free_space, part_path, sanitize_file_name,
 };
 use shaul_http::HttpBackend;
@@ -25,11 +25,12 @@ use url::Url;
 
 use crate::client::DashClient;
 use crate::mpd::{
-    DashManifest, ManifestSelection, PeriodKey, SegmentRef, SegmentTiming, SelectedRepresentation,
-    SubtitleTrack, ThumbnailTrack, fingerprint,
+    DashManifest, ManifestSelection, PeriodKey, RepresentationPart, SegmentBaseInfo, SegmentRef,
+    SegmentTiming, SelectedRepresentation, SubtitleTrack, ThumbnailTrack, fingerprint,
 };
 use crate::parser::DASH_PROTOCOL;
 use crate::remux::{FfmpegRemuxer, Remuxer};
+use crate::sidx::parse_sidx;
 
 const STATE_KEY: &str = "dash.state";
 const TEMP_DIR_KEY: &str = "dash.temp_dir";
@@ -283,6 +284,98 @@ impl DashBackend {
             .buffer_unordered(concurrency)
             .try_collect::<Vec<_>>()
             .await?;
+        Ok(())
+    }
+
+    /// Fetches a SegmentBase `sidx` and replaces the single whole-object
+    /// segment with byte-range subsegments.
+    async fn expand_sidx(
+        &self,
+        request: &DownloadRequest,
+        trust_origin: &Url,
+        selected: &mut SelectedRepresentation,
+        base: &SegmentBaseInfo,
+        temp_dir: &Path,
+    ) -> Result<()> {
+        let [object] = &selected.segments[..] else {
+            return Err(Error::Backend(
+                "DASH SegmentBase sidx requires a single base object".to_string(),
+            ));
+        };
+        if object.range.is_some() {
+            return Err(Error::Backend(
+                "DASH SegmentBase sidx cannot index a partial object".to_string(),
+            ));
+        }
+        let object_url = object.url.clone();
+        let options = options_for_origin(&request.options, trust_origin, &object_url);
+        let segment_events =
+            EventSink::default().with_telemetry(request.events.telemetry().clone());
+        let index = SegmentRef {
+            url: object_url.clone(),
+            range: Some(base.index_range),
+            timing: None,
+        };
+        download_one(
+            &self.http,
+            request,
+            &options,
+            &index,
+            temp_dir,
+            "index.sidx",
+            &segment_events,
+        )
+        .await?;
+        let bytes = tokio::fs::read(temp_dir.join("index.sidx")).await?;
+        let sidx = parse_sidx(&bytes)?;
+        if sidx
+            .references
+            .iter()
+            .any(|reference| reference.reference_type != 0)
+        {
+            return Err(Error::Backend(
+                "hierarchical DASH sidx references are not supported".to_string(),
+            ));
+        }
+        let mut start = base
+            .index_range
+            .start
+            .checked_add(sidx.box_end)
+            .and_then(|value| value.checked_add(sidx.first_offset))
+            .ok_or_else(|| Error::Backend("DASH sidx byte offset overflows".to_string()))?;
+        let mut segments = Vec::with_capacity(sidx.references.len());
+        for reference in &sidx.references {
+            if reference.size == 0 {
+                return Err(Error::Backend(
+                    "DASH sidx reference has zero size".to_string(),
+                ));
+            }
+            let end = start
+                .checked_add(reference.size)
+                .ok_or_else(|| Error::Backend("DASH sidx byte range overflows".to_string()))?;
+            segments.push(SegmentRef {
+                url: object_url.clone(),
+                range: Some(ByteRange::new(start, end)?),
+                timing: None,
+            });
+            start = end;
+        }
+        if segments.is_empty() {
+            return Err(Error::Backend(
+                "DASH sidx contains no media references".to_string(),
+            ));
+        }
+        let initialization = base.initialization_range.map(|range| SegmentRef {
+            url: object_url.clone(),
+            range: Some(range),
+            timing: None,
+        });
+        selected.initialization = initialization.clone();
+        selected.parts = vec![RepresentationPart {
+            initialization,
+            segments: segments.clone(),
+        }];
+        selected.segments = segments;
         Ok(())
     }
 
@@ -800,6 +893,24 @@ impl DownloadBackend for DashBackend {
         let audio_temp_dir = audio_temp_relative
             .as_ref()
             .map(|relative| request.destination.join(relative));
+
+        let mut selected = selected;
+        if let Some(base) = selected.segment_base.clone() {
+            create_dir_all(&temp_dir).await?;
+            if let Err(error) = self
+                .expand_sidx(&request, &trust_origin, &mut selected, &base, &temp_dir)
+                .await
+            {
+                request.events.emit(EventKind::Warning {
+                    task_id: Some(request.task_id),
+                    message: format!(
+                        "could not use the DASH SegmentBase index ({error}); \
+                         downloading the whole object"
+                    ),
+                });
+            }
+            selected.segment_base = None;
+        }
 
         let segment_count = selected.segments.len();
         let audio_segment_count = audio.as_ref().map_or(0, |audio| audio.segments.len());
@@ -2039,6 +2150,187 @@ mod tests {
             }
         });
         (origin, handle, requests)
+    }
+
+    fn sidx_object() -> (Vec<u8>, String, (u64, u64)) {
+        let sidx = crate::sidx::test_sidx_box(0, 0, &[(0, 4, 2000), (0, 4, 2000)]);
+        let index_start = 4u64;
+        let index_end = index_start + sidx.len() as u64;
+        let mut object = Vec::new();
+        object.extend_from_slice(b"INIT");
+        object.extend_from_slice(&sidx);
+        object.extend_from_slice(b"AAAA");
+        object.extend_from_slice(b"BBBB");
+        let manifest = format!(
+            r#"<MPD type="static"><Period>
+              <AdaptationSet mimeType="video/mp4">
+                <Representation id="v" bandwidth="1">
+                  <BaseURL>object.mp4</BaseURL>
+                  <SegmentBase indexRange="{index_start}-{}">
+                    <Initialization range="0-3"/>
+                  </SegmentBase>
+                </Representation>
+              </AdaptationSet>
+            </Period></MPD>"#,
+            index_end - 1
+        );
+        (object, manifest, (index_start, index_end - 1))
+    }
+
+    async fn spawn_sidx_server(
+        fail_index: bool,
+    ) -> (String, tokio::task::JoinHandle<()>, Arc<Mutex<Vec<String>>>) {
+        let (object, manifest, index_range) = sidx_object();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let server_requests = requests.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let requests = server_requests.clone();
+                let object = object.clone();
+                let manifest = manifest.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 4096];
+                    let read = stream.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..read]);
+                    let path = request
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .split('?')
+                        .next()
+                        .unwrap_or("/")
+                        .to_string();
+                    let range = request
+                        .lines()
+                        .skip(1)
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(name, _)| name.trim().eq_ignore_ascii_case("range"))
+                        .and_then(|(_, value)| {
+                            let (start, end) =
+                                value.trim().strip_prefix("bytes=")?.split_once('-')?;
+                            Some((start.parse::<u64>().ok()?, end.parse::<u64>().ok()?))
+                        });
+                    requests.lock().await.push(format!(
+                        "{path} {}",
+                        range.map_or(String::new(), |(s, e)| format!("{s}-{e}"))
+                    ));
+
+                    let (status, extra, body) = if path == "/manifest.mpd" {
+                        ("200 OK".to_string(), String::new(), manifest.into_bytes())
+                    } else if path == "/object.mp4" {
+                        if fail_index && range == Some(index_range) {
+                            (
+                                "500 Internal Server Error".to_string(),
+                                String::new(),
+                                b"broken".to_vec(),
+                            )
+                        } else {
+                            match range {
+                                Some((start, end)) if start <= end && end < object.len() as u64 => {
+                                    let body = object[start as usize..=end as usize].to_vec();
+                                    (
+                                        "206 Partial Content".to_string(),
+                                        format!(
+                                            "Content-Range: bytes {start}-{end}/{}\r\n",
+                                            object.len()
+                                        ),
+                                        body,
+                                    )
+                                }
+                                _ => ("200 OK".to_string(), String::new(), object),
+                            }
+                        }
+                    } else {
+                        ("404 Not Found".to_string(), String::new(), Vec::new())
+                    };
+                    let headers = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{extra}Content-Type: video/mp4\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(headers.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+        (origin, handle, requests)
+    }
+
+    async fn download_sidx(fail_index: bool) -> (Vec<u8>, Vec<u8>, Vec<String>, tempfile::TempDir) {
+        let (origin, server, requests) = spawn_sidx_server(fail_index).await;
+        let (object, _, _) = sidx_object();
+        let destination = tempfile::tempdir().unwrap();
+        let mut core = CoreConfig::default();
+        core.network.retries = 0;
+        let client = Arc::new(DashClient::new(&core).unwrap());
+        let http = HttpBackend::new(&core).unwrap();
+        let backend = DashBackend::new(client, http);
+
+        let metadata = BTreeMap::from([(ORIGIN_KEY.to_string(), origin.clone())]);
+        let file = ResourceFile {
+            path: "out".to_string(),
+            url: format!("{origin}/manifest.mpd").parse().unwrap(),
+            size: None,
+            checksum: None,
+            headers: Vec::new(),
+            metadata: metadata.clone(),
+            use_response_filename: false,
+        };
+        let resource = Resource {
+            kind: ResourceKind::Custom {
+                protocol: DASH_PROTOCOL.to_string(),
+            },
+            name: "out".to_string(),
+            files: vec![file],
+            request: Default::default(),
+            checksum: None,
+            revision: None,
+            metadata,
+        };
+        let options = core
+            .resolve(destination.path(), &TaskOptions::default())
+            .unwrap();
+        let request = DownloadRequest {
+            task_id: TaskId::nil(),
+            resource,
+            destination: destination.path().to_path_buf(),
+            options,
+            resume: None,
+            cancel: CancellationToken::new(),
+            events: EventSink::default(),
+            checkpoint: Arc::new(NoopCheckpoint),
+        };
+
+        let outcome = backend.download(request).await.unwrap();
+        let DownloadOutcome::Completed(files) = outcome else {
+            panic!("expected a completed download");
+        };
+        let bytes = std::fs::read(&files[0].path).unwrap();
+        let requested = std::mem::take(&mut *requests.lock().await);
+        server.abort();
+        (bytes, object, requested, destination)
+    }
+
+    #[tokio::test]
+    async fn expands_a_segment_base_sidx_into_byte_ranges() {
+        let (bytes, _object, requests, _destination) = download_sidx(false).await;
+        assert_eq!(bytes, b"INITAAAABBBB");
+        let ranged: Vec<_> = requests
+            .iter()
+            .filter(|request| request.contains("object.mp4") && !request.ends_with(' '))
+            .collect();
+        assert_eq!(ranged.len(), 4, "requests: {requests:?}");
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_the_whole_object_when_the_index_cannot_be_read() {
+        let (bytes, object, _requests, _destination) = download_sidx(true).await;
+        assert_eq!(bytes, object);
     }
 
     fn live_audio_manifest(start: u64) -> String {
