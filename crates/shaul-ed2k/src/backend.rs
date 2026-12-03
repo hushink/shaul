@@ -935,7 +935,7 @@ mod tests {
 
             let mut payload = Vec::from(hash);
             payload.push(1);
-            payload.extend_from_slice(&u32::from_be_bytes(peer.ip().octets()).to_le_bytes());
+            payload.extend_from_slice(&peer.ip().octets());
             payload.extend_from_slice(&peer.port().to_le_bytes());
             wire::write_packet(
                 &mut stream,
@@ -979,7 +979,7 @@ mod tests {
             let mut payload = Vec::from(hash);
             payload.push(peers.len() as u8);
             for peer in peers {
-                payload.extend_from_slice(&u32::from_be_bytes(peer.ip().octets()).to_le_bytes());
+                payload.extend_from_slice(&peer.ip().octets());
                 payload.extend_from_slice(&peer.port().to_le_bytes());
             }
             wire::write_packet(
@@ -1089,7 +1089,7 @@ mod tests {
                     let start =
                         u32::from_le_bytes(request.payload[16..20].try_into().unwrap()) as usize;
                     let end =
-                        u32::from_le_bytes(request.payload[20..24].try_into().unwrap()) as usize;
+                        u32::from_le_bytes(request.payload[28..32].try_into().unwrap()) as usize;
                     let mut payload = Vec::from(hash);
                     payload.extend_from_slice(&(start as u32).to_le_bytes());
                     payload.extend_from_slice(&(end as u32).to_le_bytes());
@@ -1171,7 +1171,7 @@ mod tests {
             let mut answer = vec![4];
             answer.extend_from_slice(&hash);
             answer.extend_from_slice(&1_u16.to_le_bytes());
-            answer.extend_from_slice(&u32::from_be_bytes(discovered.ip().octets()).to_le_bytes());
+            answer.extend_from_slice(&discovered.ip().octets());
             answer.extend_from_slice(&discovered.port().to_le_bytes());
             answer.extend_from_slice(&0_u32.to_le_bytes());
             answer.extend_from_slice(&0_u16.to_le_bytes());
@@ -1328,7 +1328,7 @@ mod tests {
                 assert_eq!(request.opcode, opcode::REQUEST_PARTS);
                 let requested_start =
                     u32::from_le_bytes(request.payload[16..20].try_into().unwrap());
-                let requested_end = u32::from_le_bytes(request.payload[20..24].try_into().unwrap());
+                let requested_end = u32::from_le_bytes(request.payload[28..32].try_into().unwrap());
                 assert_eq!((requested_start, requested_end), (start, end));
 
                 let mut payload = Vec::from(hash);
@@ -1696,7 +1696,7 @@ mod tests {
                 let requested_start =
                     u32::from_le_bytes(request.payload[16..20].try_into().unwrap()) as usize;
                 let requested_end =
-                    u32::from_le_bytes(request.payload[20..24].try_into().unwrap()) as usize;
+                    u32::from_le_bytes(request.payload[28..32].try_into().unwrap()) as usize;
                 assert_eq!((requested_start, requested_end), (block_start, block_end));
 
                 let mut block = data[block_start..block_end].to_vec();
@@ -1745,7 +1745,7 @@ mod tests {
             let repair_start =
                 u32::from_le_bytes(repair_request.payload[16..20].try_into().unwrap()) as usize;
             let repair_end =
-                u32::from_le_bytes(repair_request.payload[20..24].try_into().unwrap()) as usize;
+                u32::from_le_bytes(repair_request.payload[28..32].try_into().unwrap()) as usize;
             assert_eq!((repair_start, repair_end), (0, BLOCK_SIZE as usize));
             let mut payload = Vec::from(hash);
             payload.extend_from_slice(&(repair_start as u32).to_le_bytes());
@@ -1766,7 +1766,7 @@ mod tests {
                 let requested_start =
                     u32::from_le_bytes(request.payload[16..20].try_into().unwrap()) as usize;
                 let requested_end =
-                    u32::from_le_bytes(request.payload[20..24].try_into().unwrap()) as usize;
+                    u32::from_le_bytes(request.payload[28..32].try_into().unwrap()) as usize;
                 assert_eq!((requested_start, requested_end), (block_start, block_end));
                 let mut payload = Vec::from(hash);
                 payload.extend_from_slice(&(block_start as u32).to_le_bytes());

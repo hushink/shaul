@@ -160,7 +160,7 @@ impl SourceEntry {
 
     /// Returns the peer IPv4 address for HighID sources.
     pub fn ipv4(&self) -> Option<Ipv4Addr> {
-        (!self.is_low_id()).then(|| Ipv4Addr::from(self.client_id.to_be_bytes()))
+        (!self.is_low_id()).then(|| Ipv4Addr::from(self.client_id.to_le_bytes()))
     }
 
     /// Returns the dialable peer address for HighID sources.
@@ -226,7 +226,7 @@ impl SourceExchangeEntry {
 
     /// Returns the source IPv4 address for HighID entries.
     pub fn ipv4(&self) -> Option<Ipv4Addr> {
-        (!self.is_low_id()).then(|| Ipv4Addr::from(self.client_id.to_be_bytes()))
+        (!self.is_low_id()).then(|| Ipv4Addr::from(self.client_id.to_le_bytes()))
     }
 
     /// Returns the dialable peer address for HighID entries.
@@ -309,17 +309,26 @@ pub struct Hello {
     pub tcp_port: u16,
     /// Client tags.
     pub tags: Vec<Tag>,
+    /// Server the client is connected to; zero when unconnected.
+    pub server_ip: Ipv4Addr,
+    /// Port of that server; zero when unconnected.
+    pub server_port: u16,
 }
 
 /// Builds a peer hello packet.
 pub fn build_hello(hello: &Hello) -> Result<Packet, MessageError> {
     let tags = tags::encode_tags(&hello.tags)?;
-    let mut payload = Vec::with_capacity(23 + tags.len());
+    let count =
+        u32::try_from(hello.tags.len()).map_err(|_| MessageError::TooLarge(hello.tags.len()))?;
+    let mut payload = Vec::with_capacity(33 + tags.len());
     payload.push(0x10);
     payload.extend_from_slice(&hello.user_hash);
     payload.extend_from_slice(&hello.client_id.to_le_bytes());
     payload.extend_from_slice(&hello.tcp_port.to_le_bytes());
+    payload.extend_from_slice(&count.to_le_bytes());
     payload.extend_from_slice(&tags);
+    payload.extend_from_slice(&hello.server_ip.octets());
+    payload.extend_from_slice(&hello.server_port.to_le_bytes());
     Ok(Packet::new(PROTOCOL_EDONKEY, opcode::HELLO, payload))
 }
 
@@ -333,13 +342,28 @@ pub fn parse_hello(payload: &[u8]) -> Result<Hello, MessageError> {
     let user_hash = reader.hash16("user hash")?;
     let client_id = reader.u32("client id")?;
     let tcp_port = reader.u16("tcp port")?;
-    let tag_length = reader.remaining();
+    let expected = reader.u32("tag count")? as usize;
+    if reader.remaining() < 6 {
+        return Err(MessageError::Truncated("server address"));
+    }
+    let tag_length = reader.remaining() - 6;
     let tags = tags::parse_tags(reader.take(tag_length, "tags")?)?;
+    if tags.len() != expected {
+        return Err(MessageError::TagCountMismatch {
+            expected,
+            actual: tags.len(),
+        });
+    }
+    let ip = reader.take(4, "server address")?;
+    let server_ip = Ipv4Addr::new(ip[0], ip[1], ip[2], ip[3]);
+    let server_port = reader.u16("server port")?;
     Ok(Hello {
         user_hash,
         client_id,
         tcp_port,
         tags,
+        server_ip,
+        server_port,
     })
 }
 
@@ -363,10 +387,13 @@ pub struct HelloAnswer {
 /// Builds a peer hello answer packet.
 pub fn build_hello_answer(answer: &HelloAnswer) -> Result<Packet, MessageError> {
     let tags = tags::encode_tags(&answer.tags)?;
-    let mut payload = Vec::with_capacity(28 + tags.len());
+    let count =
+        u32::try_from(answer.tags.len()).map_err(|_| MessageError::TooLarge(answer.tags.len()))?;
+    let mut payload = Vec::with_capacity(32 + tags.len());
     payload.extend_from_slice(&answer.user_hash);
     payload.extend_from_slice(&answer.client_id.to_le_bytes());
     payload.extend_from_slice(&answer.tcp_port.to_le_bytes());
+    payload.extend_from_slice(&count.to_le_bytes());
     payload.extend_from_slice(&tags);
     payload.extend_from_slice(&answer.server_ip.octets());
     payload.extend_from_slice(&answer.server_port.to_le_bytes());
@@ -379,11 +406,18 @@ pub fn parse_hello_answer(payload: &[u8]) -> Result<HelloAnswer, MessageError> {
     let user_hash = reader.hash16("user hash")?;
     let client_id = reader.u32("client id")?;
     let tcp_port = reader.u16("tcp port")?;
+    let expected = reader.u32("tag count")? as usize;
     if reader.remaining() < 6 {
         return Err(MessageError::Truncated("server address"));
     }
     let tag_length = reader.remaining() - 6;
     let tags = tags::parse_tags(reader.take(tag_length, "tags")?)?;
+    if tags.len() != expected {
+        return Err(MessageError::TagCountMismatch {
+            expected,
+            actual: tags.len(),
+        });
+    }
     let ip = reader.take(4, "server address")?;
     let server_ip = Ipv4Addr::new(ip[0], ip[1], ip[2], ip[3]);
     let server_port = reader.u16("server port")?;
@@ -510,7 +544,14 @@ pub fn parse_queue_ranking(payload: &[u8]) -> Result<u16, MessageError> {
 }
 
 /// Parses a legacy `OP_HASHSETANSWER` payload.
+///
+/// eMule and aMule put the file hash before the part-hash count, while some
+/// older protocol descriptions put the count first. Both layouts are accepted;
+/// the eMule layout wins when a payload fits both.
 pub fn parse_hashset_answer(payload: &[u8]) -> Result<Vec<[u8; 16]>, MessageError> {
+    if let Some(hashes) = parse_hashset_after_file_hash(payload) {
+        return Ok(hashes);
+    }
     let mut reader = Reader::new(payload);
     let count = reader.u16("hash count")? as usize;
     if count.saturating_mul(16) > reader.remaining() {
@@ -526,23 +567,45 @@ pub fn parse_hashset_answer(payload: &[u8]) -> Result<Vec<[u8; 16]>, MessageErro
     Ok(hashes)
 }
 
+/// Parses `<file hash 16><count u16><part hashes>`, returning `None` when the
+/// payload does not have that exact length.
+fn parse_hashset_after_file_hash(payload: &[u8]) -> Option<Vec<[u8; 16]>> {
+    if payload.len() < 18 {
+        return None;
+    }
+    let count = usize::from(u16::from_le_bytes([payload[16], payload[17]]));
+    if 18 + count.checked_mul(16)? != payload.len() {
+        return None;
+    }
+    let hashes = payload[18..].as_chunks::<16>().0.to_vec();
+    Some(hashes)
+}
+
 /// Builds a 32-bit `OP_REQUESTPARTS` packet with up to three ranges.
+///
+/// eMule expects all three start offsets before all three end offsets.
 pub fn request_parts_32(hash: [u8; 16], ranges: [(u32, u32); 3]) -> Packet {
     let mut payload = Vec::with_capacity(16 + 24);
     payload.extend_from_slice(&hash);
-    for (start, end) in ranges {
+    for (start, _) in ranges {
         payload.extend_from_slice(&start.to_le_bytes());
+    }
+    for (_, end) in ranges {
         payload.extend_from_slice(&end.to_le_bytes());
     }
     Packet::new(PROTOCOL_EDONKEY, opcode::REQUEST_PARTS, payload)
 }
 
 /// Builds a 64-bit `OP_REQUESTPARTS_I64` packet with up to three ranges.
+///
+/// eMule expects all three start offsets before all three end offsets.
 pub fn request_parts_64(hash: [u8; 16], ranges: [(u64, u64); 3]) -> Packet {
     let mut payload = Vec::with_capacity(16 + 48);
     payload.extend_from_slice(&hash);
-    for (start, end) in ranges {
+    for (start, _) in ranges {
         payload.extend_from_slice(&start.to_le_bytes());
+    }
+    for (_, end) in ranges {
         payload.extend_from_slice(&end.to_le_bytes());
     }
     Packet::new(PROTOCOL_EDONKEY, opcode::REQUEST_PARTS_I64, payload)
@@ -1091,10 +1154,24 @@ mod tests {
     }
 
     #[test]
+    fn parses_high_id_sources_in_network_byte_order() {
+        let mut payload = Vec::from(HASH);
+        payload.push(1);
+        payload.extend_from_slice(&[3, 193, 202, 81]);
+        payload.extend_from_slice(&4662_u16.to_le_bytes());
+
+        let found = parse_found_sources(&payload).unwrap();
+        assert_eq!(
+            found.sources[0].ipv4(),
+            Some(Ipv4Addr::new(3, 193, 202, 81))
+        );
+    }
+
+    #[test]
     fn parses_high_and_low_id_sources() {
         let mut payload = Vec::from(HASH);
         payload.push(2);
-        payload.extend_from_slice(&0x0102_0304_u32.to_le_bytes());
+        payload.extend_from_slice(&[1, 2, 3, 4]);
         payload.extend_from_slice(&4662_u16.to_le_bytes());
         payload.extend_from_slice(&0x0000_1234_u32.to_le_bytes());
         payload.extend_from_slice(&4662_u16.to_le_bytes());
@@ -1144,6 +1221,8 @@ mod tests {
                 name: crate::tags::TagName::Id(0x01),
                 value: crate::tags::TagValue::String("shaul".to_string()),
             }],
+            server_ip: Ipv4Addr::new(5, 6, 7, 8),
+            server_port: 4661,
         }
     }
 
@@ -1156,6 +1235,22 @@ mod tests {
             server_ip: Ipv4Addr::new(9, 8, 7, 6),
             server_port: 4661,
         }
+    }
+
+    #[test]
+    fn hello_packets_include_a_tag_count() {
+        let packet = build_hello(&hello()).unwrap();
+        assert_eq!(&packet.payload[23..27], &1_u32.to_le_bytes());
+
+        let answer = build_hello_answer(&hello_answer()).unwrap();
+        assert_eq!(&answer.payload[22..26], &0_u32.to_le_bytes());
+
+        let mut mismatched = build_hello(&hello()).unwrap().payload;
+        mismatched[23..27].copy_from_slice(&2_u32.to_le_bytes());
+        assert!(matches!(
+            parse_hello(&mismatched),
+            Err(MessageError::TagCountMismatch { .. })
+        ));
     }
 
     #[test]
@@ -1268,13 +1363,33 @@ mod tests {
     }
 
     #[test]
+    fn parses_hashset_answers_with_a_leading_file_hash() {
+        let file_hash = [0x33; 16];
+        let mut payload = file_hash.to_vec();
+        payload.extend_from_slice(&1_u16.to_le_bytes());
+        payload.extend_from_slice(&[0x44; 16]);
+        assert_eq!(parse_hashset_answer(&payload).unwrap(), vec![[0x44; 16]]);
+
+        // A peer with no completed parts answers with a zero count.
+        let mut empty = file_hash.to_vec();
+        empty.extend_from_slice(&0_u16.to_le_bytes());
+        assert!(parse_hashset_answer(&empty).unwrap().is_empty());
+
+        let mut truncated = payload.clone();
+        truncated.pop();
+        assert!(parse_hashset_answer(&truncated).is_err());
+    }
+
+    #[test]
     fn request_parts_encode_three_ranges() {
         let ranges = [(0_u32, 184_320_u32), (184_320, 368_640), (0, 0)];
         let packet = request_parts_32(HASH, ranges);
         assert_eq!(packet.opcode, crate::wire::opcode::REQUEST_PARTS);
         let mut expected = Vec::from(HASH);
-        for (start, end) in ranges {
+        for (start, _) in ranges {
             expected.extend_from_slice(&start.to_le_bytes());
+        }
+        for (_, end) in ranges {
             expected.extend_from_slice(&end.to_le_bytes());
         }
         assert_eq!(packet.payload, expected);
@@ -1283,8 +1398,10 @@ mod tests {
         let packet64 = request_parts_64(HASH, ranges64);
         assert_eq!(packet64.opcode, crate::wire::opcode::REQUEST_PARTS_I64);
         let mut expected64 = Vec::from(HASH);
-        for (start, end) in ranges64 {
+        for (start, _) in ranges64 {
             expected64.extend_from_slice(&start.to_le_bytes());
+        }
+        for (_, end) in ranges64 {
             expected64.extend_from_slice(&end.to_le_bytes());
         }
         assert_eq!(packet64.payload, expected64);
@@ -1529,9 +1646,9 @@ mod tests {
     fn parses_source_exchange2_answers_for_each_version() {
         let hash = [0x11; 16];
         let entry = SourceExchangeEntry {
-            client_id: u32::from_be_bytes([10, 0, 0, 1]),
+            client_id: u32::from_le_bytes([10, 0, 0, 1]),
             port: 4662,
-            server_ip: u32::from_be_bytes([192, 168, 0, 1]),
+            server_ip: u32::from_le_bytes([192, 168, 0, 1]),
             server_port: 4661,
             user_hash: Some([0x22; 16]),
             crypt_options: Some(0x05),
@@ -1593,7 +1710,7 @@ mod tests {
         assert_eq!(low.socket_addr(), None);
 
         let high = SourceExchangeEntry {
-            client_id: u32::from_be_bytes([127, 0, 0, 1]),
+            client_id: u32::from_le_bytes([127, 0, 0, 1]),
             ..low
         };
         assert!(!high.is_low_id());

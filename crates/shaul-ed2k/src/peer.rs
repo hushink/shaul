@@ -149,6 +149,8 @@ impl PeerSession {
             client_id: self.config.client_id,
             tcp_port: self.config.tcp_port,
             tags: default_hello_tags(&self.config.client_name),
+            server_ip: std::net::Ipv4Addr::UNSPECIFIED,
+            server_port: 0,
         };
         self.send(&build_hello(&hello)?).await?;
 
@@ -173,7 +175,11 @@ impl PeerSession {
         self.send(&start_upload_request(hash)).await?;
         match timeout(self.config.queue_timeout, async {
             loop {
-                let packet = self.read_next().await?;
+                // A queued peer often stays silent for minutes, so a read
+                // timeout is idle time rather than a failed session.
+                let Some(packet) = self.read_next_or_idle().await? else {
+                    continue;
+                };
                 if packet.protocol != PROTOCOL_EDONKEY {
                     continue;
                 }
@@ -319,27 +325,59 @@ impl PeerSession {
     async fn read_next(&mut self) -> Result<Packet, PeerError> {
         loop {
             let packet = self.read().await?;
-            if let Some(hash) = upload_request_hash(&packet) {
-                self.send(&file_req_ans_no_file(hash)).await?;
+            if self.discard_upload_request(&packet).await? {
                 continue;
             }
-            if packet.protocol == PROTOCOL_EMULE {
-                match packet.opcode {
-                    opcode::EMULE_INFO_ANSWER => {
-                        self.observe_emule_info(&packet.payload).await?;
-                    }
-                    opcode::ANSWERS_SOURCES2 => {
-                        if let Some(state) = &self.source_exchange
-                            && let Ok(answer) = parse_sources_answer2(&packet.payload)
-                        {
-                            state.sink.push(answer);
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            self.observe_packet(&packet).await?;
             return Ok(packet);
         }
+    }
+
+    /// Reads the next packet, reporting a silent peer as `None` instead of an
+    /// I/O timeout so queue waits can continue until their own deadline.
+    async fn read_next_or_idle(&mut self) -> Result<Option<Packet>, PeerError> {
+        loop {
+            let packet = match self.read().await {
+                Ok(packet) => packet,
+                Err(PeerError::Timeout(_)) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            if self.discard_upload_request(&packet).await? {
+                continue;
+            }
+            self.observe_packet(&packet).await?;
+            return Ok(Some(packet));
+        }
+    }
+
+    /// Refuses a peer-initiated upload request, because this client never
+    /// uploads. Returns whether the packet was such a request.
+    async fn discard_upload_request(&mut self, packet: &Packet) -> Result<bool, PeerError> {
+        let Some(hash) = upload_request_hash(packet) else {
+            return Ok(false);
+        };
+        self.send(&file_req_ans_no_file(hash)).await?;
+        Ok(true)
+    }
+
+    async fn observe_packet(&mut self, packet: &Packet) -> Result<(), PeerError> {
+        if packet.protocol != PROTOCOL_EMULE {
+            return Ok(());
+        }
+        match packet.opcode {
+            opcode::EMULE_INFO_ANSWER => {
+                self.observe_emule_info(&packet.payload).await?;
+            }
+            opcode::ANSWERS_SOURCES2 => {
+                if let Some(state) = &self.source_exchange
+                    && let Ok(answer) = parse_sources_answer2(&packet.payload)
+                {
+                    state.sink.push(answer);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     async fn observe_emule_info(&mut self, payload: &[u8]) -> Result<(), PeerError> {
@@ -565,7 +603,7 @@ mod tests {
             assert_eq!(parts_request.opcode, opcode::REQUEST_PARTS);
             let start_offset =
                 u32::from_le_bytes(parts_request.payload[16..20].try_into().unwrap());
-            let end_offset = u32::from_le_bytes(parts_request.payload[20..24].try_into().unwrap());
+            let end_offset = u32::from_le_bytes(parts_request.payload[28..32].try_into().unwrap());
             assert_eq!((start_offset, end_offset), (100, 110));
             for (from, to) in [(100_u32, 105_u32), (105, 110)] {
                 let mut payload = Vec::from(HASH);
@@ -721,6 +759,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn keeps_waiting_for_an_upload_slot_through_idle_reads() {
+        let (address, mock) = spawn_peer(|mut stream| async move {
+            let _hello = wire::read_packet(&mut stream).await.unwrap();
+            wire::write_packet(&mut stream, &build_hello_answer(&hello_answer()).unwrap())
+                .await
+                .unwrap();
+            let _info = wire::read_packet(&mut stream).await.unwrap();
+            wire::write_packet(&mut stream, &emule_answer())
+                .await
+                .unwrap();
+            let start = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(start.opcode, opcode::START_UPLOAD_REQ);
+            wire::write_packet(
+                &mut stream,
+                &Packet::new(PROTOCOL_EDONKEY, opcode::QUEUE_RANKING, vec![1, 0, 0, 0]),
+            )
+            .await
+            .unwrap();
+            // The peer is silent while we sit in its queue, longer than the
+            // per-read I/O timeout but well within the queue timeout.
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            wire::write_packet(
+                &mut stream,
+                &Packet::new(PROTOCOL_EDONKEY, opcode::ACCEPT_UPLOAD_REQ, Vec::new()),
+            )
+            .await
+            .unwrap();
+        })
+        .await;
+
+        let mut config = config([1; 16]);
+        config.io_timeout = Duration::from_millis(300);
+        config.queue_timeout = Duration::from_secs(5);
+        let mut session = PeerSession::connect(address, config).await.unwrap();
+        session.handshake().await.unwrap();
+        session.wait_for_upload_slot(HASH).await.unwrap();
+        drop(session);
+        mock.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reports_a_queue_timeout_when_the_peer_stays_silent() {
+        let (address, mock) = spawn_peer(|mut stream| async move {
+            let _hello = wire::read_packet(&mut stream).await.unwrap();
+            wire::write_packet(&mut stream, &build_hello_answer(&hello_answer()).unwrap())
+                .await
+                .unwrap();
+            let _info = wire::read_packet(&mut stream).await.unwrap();
+            wire::write_packet(&mut stream, &emule_answer())
+                .await
+                .unwrap();
+            let start = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(start.opcode, opcode::START_UPLOAD_REQ);
+            // Hold the connection open in silence, like a peer that keeps us
+            // queued.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        })
+        .await;
+
+        let mut config = config([1; 16]);
+        config.io_timeout = Duration::from_millis(100);
+        config.queue_timeout = Duration::from_millis(400);
+        let mut session = PeerSession::connect(address, config).await.unwrap();
+        session.handshake().await.unwrap();
+        let error = session.wait_for_upload_slot(HASH).await.unwrap_err();
+        assert!(matches!(error, PeerError::QueueTimeout));
+        drop(session);
+        mock.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn reports_a_missing_file_after_starting_an_upload() {
         let (address, mock) = spawn_peer(|mut stream| async move {
             let _hello = wire::read_packet(&mut stream).await.unwrap();
@@ -753,7 +862,7 @@ mod tests {
         let mut payload = vec![4];
         payload.extend_from_slice(&hash);
         payload.extend_from_slice(&1_u16.to_le_bytes());
-        payload.extend_from_slice(&u32::from_be_bytes(source.ip().octets()).to_le_bytes());
+        payload.extend_from_slice(&source.ip().octets());
         payload.extend_from_slice(&source.port().to_le_bytes());
         payload.extend_from_slice(&0_u32.to_le_bytes());
         payload.extend_from_slice(&0_u16.to_le_bytes());
@@ -911,7 +1020,7 @@ mod tests {
             assert_eq!(request.protocol, PROTOCOL_EDONKEY);
             assert_eq!(request.opcode, opcode::REQUEST_PARTS_I64);
             let requested_start = u64::from_le_bytes(request.payload[16..24].try_into().unwrap());
-            let requested_end = u64::from_le_bytes(request.payload[24..32].try_into().unwrap());
+            let requested_end = u64::from_le_bytes(request.payload[40..48].try_into().unwrap());
             assert_eq!((requested_start, requested_end), (offset, offset + 10));
 
             let mut payload = Vec::from(HASH);
