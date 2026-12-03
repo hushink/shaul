@@ -39,6 +39,16 @@ $ shaul download ftp://user:password@example.com/pub/file.bin --dir ./downloads
   `network.ca_certificate`）可追加私有 PEM 根证书。
 - 未启用隐式 FTPS（从第一个字节开始 TLS，通常为 990 端口）与 FTP 代理。
 
+## 真实网络测试
+
+hermetic 测试使用本地 FTPS 服务器和私有 CA。可选的 live 测试会从公开 FTPS
+服务器下载，并使用操作系统信任库校验证书：
+
+```console
+$env:SHAUL_FTPS_TEST_URL = 'ftps://user:password@example.com/readme.txt'
+cargo test -p shaul-ftp --test live_ftps -- --ignored --nocapture
+```
+
 ## 文档
 
 - [项目 README](https://github.com/hushink/shaul/blob/main/README.zh-CN.md)

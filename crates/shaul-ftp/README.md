@@ -44,6 +44,17 @@ backend is protocol-isolated: `shaul-core` does not depend on FTP or
 - Implicit FTPS (TLS from the first byte, typically port 990) and FTP proxies
   are not enabled.
 
+## Live-network test
+
+Hermetic tests use a local FTPS server with a private CA. The opt-in live test
+downloads from a public FTPS server and verifies its certificate against the
+operating-system trust store:
+
+```console
+$env:SHAUL_FTPS_TEST_URL = 'ftps://user:password@example.com/readme.txt'
+cargo test -p shaul-ftp --test live_ftps -- --ignored --nocapture
+```
+
 ## Documentation
 
 - [Project README](https://github.com/hushink/shaul#readme)
