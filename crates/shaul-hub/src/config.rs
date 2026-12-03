@@ -22,6 +22,9 @@ pub struct HubConfig {
     pub hf_endpoint: Option<String>,
     /// Override for the ModelScope endpoint; defaults to the public site.
     pub modelscope_endpoint: Option<String>,
+    /// Whether Hugging Face Xet transfers are allowed. `None` keeps the
+    /// default (enabled when the `xet` feature is built in).
+    pub xet: Option<bool>,
 }
 
 impl HubConfig {
@@ -69,6 +72,11 @@ impl HubConfig {
             .clone()
             .unwrap_or_else(|| "https://modelscope.cn".to_string())
     }
+
+    /// Whether Xet transfers are enabled.
+    pub fn xet_enabled(&self) -> bool {
+        self.xet.unwrap_or(true)
+    }
 }
 
 /// Builds a [`HubConfig`] from its defaults.
@@ -109,6 +117,12 @@ impl HubConfigBuilder {
         self
     }
 
+    /// Enables or disables Xet transfers.
+    pub fn xet(mut self, enabled: bool) -> Self {
+        self.config.xet = Some(enabled);
+        self
+    }
+
     /// Returns the configured value.
     pub fn build(self) -> HubConfig {
         self.config
@@ -129,6 +143,7 @@ mod tests {
             .modelscope_cache("/tmp/ms")
             .hf_endpoint("https://hf.example")
             .modelscope_endpoint("https://ms.example")
+            .xet(false)
             .build();
         assert!(config.use_cache);
         assert_eq!(
@@ -141,6 +156,7 @@ mod tests {
         );
         assert_eq!(config.hf_endpoint(), "https://hf.example");
         assert_eq!(config.modelscope_endpoint(), "https://ms.example");
+        assert!(!config.xet_enabled());
     }
 
     #[test]
@@ -148,6 +164,7 @@ mod tests {
         let config = HubConfig::default();
         assert_eq!(config.hf_endpoint(), "https://huggingface.co");
         assert_eq!(config.modelscope_endpoint(), "https://modelscope.cn");
+        assert!(config.xet_enabled());
         assert!(config.hf_cache_dir().unwrap().ends_with("huggingface/hub"));
         assert!(
             config

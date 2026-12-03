@@ -47,6 +47,8 @@ fn shaul() -> Command {
         "SHAUL_MODELSCOPE_CACHE",
         "SHAUL_MODELSCOPE_ENDPOINT",
         "SHAUL_HUB_USE_CACHE",
+        "SHAUL_HUB_XET",
+        "HF_HUB_DISABLE_XET",
         "SHAUL_BT_DHT",
         "SHAUL_BT_TRACKERS",
         "SHAUL_BT_LISTEN",
@@ -186,6 +188,29 @@ fn network_flags_override_config_and_environment() {
             "{flag} should win over config and environment"
         );
     }
+}
+
+#[test]
+fn hub_xet_can_be_disabled_by_flag_or_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_config(&dir, "");
+    let config = path.to_str().unwrap();
+
+    let output = run(shaul().args(["--config", config, "config", "get", "hub.xet"]));
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "true");
+
+    let output = run(shaul()
+        .args(["--config", config, "config", "get", "hub.xet"])
+        .env("HF_HUB_DISABLE_XET", "1"));
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "false");
+
+    let output = run(shaul().args(["--config", config, "--no-xet", "config", "get", "hub.xet"]));
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "false");
+
+    let output = run(shaul().args(["--config", config, "config", "set", "hub.xet", "false"]));
+    let _ = output;
+    let output = run(shaul().args(["--config", config, "config", "get", "hub.xet"]));
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "false");
 }
 
 #[test]

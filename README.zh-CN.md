@@ -310,7 +310,10 @@ DASH 链接用 `--include`/`--exclude` 选择变体或 Representation。
 - Hugging Face / ModelScope 快照下载，token 来自环境变量或官方凭据文件。
 - 可选 HF 兼容 / ModelScope 缓存，优先硬链接，失败时复制。
 - 可选 Xet：带 `xetHash` 的 Hugging Face 文件走 Xet CAS；token 或协议失败
-  自动回退普通 HTTP。
+  自动回退普通 HTTP。可用 `--no-xet`、`hub.xet = false`、
+  `SHAUL_HUB_XET=0` 或 `HF_HUB_DISABLE_XET=1` 关闭 Xet；普通 HTTP 使用当前
+  endpoint 并显示字节级进度。下载 URL 会在运行时按当前 endpoint 重建，因此
+  修改 `HF_ENDPOINT` 也会作用于已创建的任务。
 
 ### 队列与自动化
 

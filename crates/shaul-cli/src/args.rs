@@ -73,6 +73,10 @@ pub struct Cli {
     #[arg(long = "cacert", global = true, value_name = "PATH")]
     pub cacert: Option<PathBuf>,
 
+    /// Disable Hugging Face Xet transfers (use plain HTTP)
+    #[arg(long = "no-xet", global = true)]
+    pub no_xet: bool,
+
     #[command(subcommand)]
     pub command: Commands,
 }

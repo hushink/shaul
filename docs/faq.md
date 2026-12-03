@@ -146,6 +146,13 @@ protocol or token failures fall back to the normal HTTP resolve path, so a
 missing or expired token never blocks a file that is available over HTTP.
 Direct-link Xet URLs and non-Hub providers use HTTP.
 
+Xet can be disabled with `--no-xet`, `hub.xet = false`, `SHAUL_HUB_XET=0`, or
+`HF_HUB_DISABLE_XET=1`. Plain HTTP uses the configured `HF_ENDPOINT` and
+reports byte-level progress; Xet progress may stay at zero until a block
+completes. HTTP resolve URLs are rebuilt from the current endpoint at run time,
+so changing `HF_ENDPOINT` also applies to tasks created earlier. If a task was
+started with the wrong endpoint, cancel it and run it again.
+
 The Xet path currently has unit coverage for metadata/header construction and
 fallback, but no external-network test; Xet CAS downloads are verified through
 `hf-xet` and the normal checksum finalizer.

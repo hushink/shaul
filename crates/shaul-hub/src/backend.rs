@@ -32,6 +32,8 @@ pub struct HubBackend {
     http: HttpBackend,
     use_cache: bool,
     #[cfg(feature = "xet")]
+    use_xet: bool,
+    #[cfg(feature = "xet")]
     xet: Arc<std::sync::OnceLock<Option<XetSession>>>,
 }
 
@@ -116,6 +118,8 @@ impl HubBackend {
             http: HttpBackend::new(core)?,
             use_cache: hub.use_cache,
             #[cfg(feature = "xet")]
+            use_xet: hub.xet_enabled(),
+            #[cfg(feature = "xet")]
             xet: Arc::new(std::sync::OnceLock::new()),
         })
     }
@@ -128,6 +132,8 @@ impl HubBackend {
             client,
             http,
             use_cache: false,
+            #[cfg(feature = "xet")]
+            use_xet: true,
             #[cfg(feature = "xet")]
             xet: Arc::new(std::sync::OnceLock::new()),
         }
@@ -142,6 +148,13 @@ impl HubBackend {
     /// Sets the provider-cache default used when a task does not override it.
     pub fn with_provider_cache(mut self, use_cache: bool) -> Self {
         self.use_cache = use_cache;
+        self
+    }
+
+    /// Enables or disables Xet transfers.
+    #[cfg(feature = "xet")]
+    pub fn with_xet(mut self, enabled: bool) -> Self {
+        self.use_xet = enabled;
         self
     }
 
@@ -267,6 +280,9 @@ impl HubBackend {
         relative: &str,
         effective_request: &shaul_core::RequestOptions,
     ) -> Result<Option<FileOutcome>> {
+        if !self.use_xet {
+            return Ok(None);
+        }
         let Some(session) = self.xet.get_or_init(build_xet_session).as_ref() else {
             return Ok(None);
         };
@@ -445,9 +461,16 @@ impl HubBackend {
                 return Ok(outcome);
             }
         }
+        // Rebuild the download URL from the endpoint configured now. Task
+        // sidecars may have been created with a different endpoint (or with
+        // the public site before a mirror was configured).
+        let url = match HubResourceSpec::from_resource(&request.resource) {
+            Ok(spec) if !file.path.is_empty() => self.client.download_url(&spec, &file.path)?,
+            _ => file.url.clone(),
+        };
         let single_file = ResourceFile {
             path: relative.to_string(),
-            url: file.url.clone(),
+            url,
             size: file.size,
             checksum: file.checksum.clone(),
             headers: file.headers.clone(),

@@ -104,10 +104,13 @@ pub fn default_router(config: &Config) -> Result<Router> {
         .chain(hls_backend)
         .chain(dash_backend)
         .chain([
-            Arc::new(
-                HubBackend::with_http_and_xet(client, http.clone())
-                    .with_provider_cache(config.hub.use_cache),
-            ) as Arc<dyn DownloadBackend>,
+            {
+                let hub_backend = HubBackend::with_http_and_xet(client, http.clone())
+                    .with_provider_cache(config.hub.use_cache);
+                #[cfg(feature = "xet")]
+                let hub_backend = hub_backend.with_xet(config.hub.xet_enabled());
+                Arc::new(hub_backend) as Arc<dyn DownloadBackend>
+            },
             shaul_core::backend_arc(http),
         ])
         .collect();

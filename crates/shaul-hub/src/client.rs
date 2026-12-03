@@ -15,7 +15,7 @@ use shaul_http::client::proxy_from_config;
 use url::Url;
 
 use crate::config::HubConfig;
-use crate::resource::{HubProvider, HubRepoType};
+use crate::resource::{HubProvider, HubRepoType, HubResourceSpec};
 
 /// A file discovered through a provider's metadata API.
 #[derive(Clone, Debug)]
@@ -218,6 +218,24 @@ impl HubClient {
             .append_pair("Revision", revision)
             .append_pair("FilePath", path);
         Ok(url)
+    }
+
+    /// Builds a download URL from the endpoint configured *now*, rather than
+    /// from a URL stored in a task sidecar.
+    pub(crate) fn download_url(&self, spec: &HubResourceSpec, path: &str) -> Result<Url> {
+        let revision = if spec.revision.trim().is_empty() {
+            "main"
+        } else {
+            spec.revision.as_str()
+        };
+        match spec.provider {
+            HubProvider::HuggingFace => {
+                self.hf_resolve_url(&spec.repo, spec.repo_type, revision, path)
+            }
+            HubProvider::ModelScope => {
+                self.modelscope_download_url(&spec.repo, spec.repo_type, revision, path)
+            }
+        }
     }
 
     /// Cache directory for a provider repository.
@@ -796,6 +814,42 @@ mod tests {
         let entry: HfEntry =
             serde_json::from_str(r#"{"type":"file","path":"a","size":1,"xetHash":"abc"}"#).unwrap();
         assert_eq!(entry.xet_hash.as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn builds_download_urls_from_the_current_endpoint() {
+        let core = CoreConfig::default();
+        let hub = HubConfig::builder()
+            .hf_endpoint("https://mirror.example")
+            .build();
+        let client = HubClient::new(&core, &hub).unwrap();
+        let spec = HubResourceSpec {
+            provider: HubProvider::HuggingFace,
+            repo: "org/repo".to_string(),
+            repo_type: HubRepoType::Model,
+            revision: "main".to_string(),
+        };
+        assert_eq!(
+            client
+                .download_url(&spec, "weights/model.bin")
+                .unwrap()
+                .as_str(),
+            "https://mirror.example/org/repo/resolve/main/weights/model.bin"
+        );
+
+        let hub = HubConfig::builder()
+            .modelscope_endpoint("https://ms.example")
+            .build();
+        let client = HubClient::new(&core, &hub).unwrap();
+        let spec = HubResourceSpec {
+            provider: HubProvider::ModelScope,
+            ..spec
+        };
+        let url = client.download_url(&spec, "weights/model.bin").unwrap();
+        assert!(
+            url.as_str()
+                .starts_with("https://ms.example/api/v1/models/org/repo/repo?")
+        );
     }
 
     #[test]

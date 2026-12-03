@@ -240,6 +240,12 @@ pub fn apply_env(config: &mut Config) -> Result<()> {
     if let Some(value) = env_parse::<bool>("SHAUL_HUB_USE_CACHE")? {
         config.hub.use_cache = value;
     }
+    if env_flag("HF_HUB_DISABLE_XET").unwrap_or(false) {
+        config.hub.xet = Some(false);
+    }
+    if let Some(value) = env_flag("SHAUL_HUB_XET") {
+        config.hub.xet = Some(value);
+    }
 
     if let Some(value) = env_parse::<bool>("SHAUL_BT_DHT")? {
         config.bt.dht = value;
@@ -373,6 +379,7 @@ pub fn get_value(config: &Config, key: &str) -> Result<String> {
             .map(|path| path.display().to_string())
             .unwrap_or_default(),
         "hub.use_cache" => config.hub.use_cache.to_string(),
+        "hub.xet" => config.hub.xet_enabled().to_string(),
         "hub.hf_cache" => config.hub.hf_cache_dir()?.display().to_string(),
         "hub.modelscope_cache" => config.hub.modelscope_cache_dir()?.display().to_string(),
         "hub.hf_endpoint" => config.hub.hf_endpoint(),
@@ -513,6 +520,7 @@ pub fn set_value(config: &mut Config, key: &str, value: &str) -> Result<()> {
             }
         }
         "hub.use_cache" => config.hub.use_cache = parse_value(value)?,
+        "hub.xet" => config.hub.xet = Some(parse_value(value)?),
         "hub.hf_cache" => {
             config.hub.hf_cache = if value.trim().is_empty() {
                 None
@@ -759,6 +767,8 @@ struct PartialHub {
     #[serde(default)]
     use_cache: Option<bool>,
     #[serde(default)]
+    xet: Option<bool>,
+    #[serde(default)]
     hf_cache: Option<PathBuf>,
     #[serde(default)]
     modelscope_cache: Option<PathBuf>,
@@ -917,6 +927,9 @@ impl PartialConfig {
             if let Some(value) = hub.use_cache {
                 config.hub.use_cache = value;
             }
+            if let Some(value) = hub.xet {
+                config.hub.xet = Some(value);
+            }
             if let Some(value) = hub.hf_cache {
                 config.hub.hf_cache = non_empty_path(value);
             }
@@ -1041,6 +1054,15 @@ fn env(name: &str) -> Option<String> {
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
+}
+
+fn env_flag(name: &str) -> Option<bool> {
+    env(name).map(|value| {
+        matches!(
+            value.to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
 }
 
 fn env_parse<T: FromStr>(name: &str) -> Result<Option<T>> {
