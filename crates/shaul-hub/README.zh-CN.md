@@ -37,6 +37,7 @@
   时回退 HTTP。`HubConfig::xet`（或 `HF_HUB_DISABLE_XET` / `SHAUL_HUB_XET`
   环境变量）可关闭 Xet
 - 当要求校验但不知道校验值时，跳过 Xet
+- Xet 在重建块完成前按网络已传输字节数估算进度
 - HTTP 下载 URL 在运行时按当前配置的 endpoint 重建，因此 endpoint 变更会
   作用于之前创建的任务
 - 在拼接路径或写入缓存前拒绝不安全的仓库路径与文件名

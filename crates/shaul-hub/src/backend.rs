@@ -54,6 +54,18 @@ fn build_xet_session() -> Option<XetSession> {
     }
 }
 
+/// Xet reports reconstructed bytes only when a block completes. Network
+/// transfer bytes update continuously, so use them as a capped, monotonic
+/// estimate until reconstruction catches up.
+#[cfg(feature = "xet")]
+fn xet_progress_bytes(total: Option<u64>, completed: u64, transfer_completed: u64) -> u64 {
+    let estimate = match total {
+        Some(total) => transfer_completed.min(total),
+        None => transfer_completed,
+    };
+    completed.max(estimate)
+}
+
 #[cfg(feature = "xet")]
 fn xet_file_info(file: &ResourceFile) -> Option<XetFileInfo> {
     let hash = file
@@ -372,7 +384,11 @@ impl HubBackend {
                         progress_events.emit(EventKind::Progress {
                             task_id: progress_task_id,
                             file: progress_file.clone(),
-                            downloaded_bytes: report.total_bytes_completed,
+                            downloaded_bytes: xet_progress_bytes(
+                                progress_total,
+                                report.total_bytes_completed,
+                                report.total_transfer_bytes_completed,
+                            ),
                             total_bytes: progress_total.or(Some(report.total_bytes)),
                         });
                     }
@@ -810,6 +826,15 @@ mod xet_tests {
             }
         });
         (address, handle)
+    }
+
+    #[test]
+    fn xet_progress_reports_transferred_bytes_until_reconstruction_completes() {
+        assert_eq!(xet_progress_bytes(Some(1000), 0, 400), 400);
+        assert_eq!(xet_progress_bytes(Some(1000), 0, 1200), 1000);
+        assert_eq!(xet_progress_bytes(Some(1000), 600, 300), 600);
+        assert_eq!(xet_progress_bytes(None, 0, 300), 300);
+        assert_eq!(xet_progress_bytes(Some(1000), 600, 700), 700);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

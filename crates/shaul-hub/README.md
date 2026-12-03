@@ -37,6 +37,8 @@ HTTPS URLs also accept `/tree/<rev>`, `/blob/<rev>/<path>`,
   fallback when token or CAS operations fail. `HubConfig::xet` (or the
   `HF_HUB_DISABLE_XET` / `SHAUL_HUB_XET` environment variables) can disable it
 - Xet is skipped when checksum verification is required but no checksum is known
+- Xet progress is estimated from network transfer bytes until reconstructed
+  blocks complete
 - HTTP download URLs are rebuilt from the configured endpoint at run time, so a
   changed endpoint applies to tasks created earlier
 - Rejection of unsafe repository paths and file names before joining or caching
