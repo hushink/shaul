@@ -230,7 +230,8 @@ DASH 链接用 `--include`/`--exclude` 选择变体或 Representation。
   的分片。
 - 直播 media playlist 可用 `--live-duration` 或 `--live-segments` 录制。后端
   按 `#EXT-X-TARGETDURATION` 轮询，只记录新的 media sequence，达到上限或出现
-  `#EXT-X-ENDLIST` 时停止。直播录制不支持续传。
+  `#EXT-X-ENDLIST` 时停止。新分片按 `--connections` 并发下载。直播录制不支持
+  续传。
 - 支持 TS，以及带单个 `#EXT-X-MAP` 的 fMP4。暂不支持 SAMPLE-AES。
 
 ### DASH
@@ -257,10 +258,11 @@ DASH 链接用 `--include`/`--exclude` 选择变体或 Representation。
   `--audio-include`/`--audio-exclude` 用于选择音轨。
 - `--subtitles` 把静态文本 AdaptationSet 下载为
   `<output>.<lang>.<ext>`（`vtt`、`ttml`、`srt` 等）sidecar 文件，跨 Period
-  按 AdaptationSet id 或语言匹配。
+  按 AdaptationSet id 或语言匹配；指定 `--period` 时只选择该 Period 的字幕轨。
 - `--thumbnails` 把静态图片 AdaptationSet 下载到 `<output>.thumbnails/`，
   每个分片保存为独立的 `NNNNN.jpg`/`.png`/`.webp` 文件；多个图片轨使用
-  `<output>.thumbnails.<label>/`。
+  `<output>.thumbnails.<label>/`。sidecar 输出遵循 `--overwrite`/`--rename`，
+  其分片计入全局分片预算。
 - `--mirror` URL 作为 DASH 备用清单源：先尝试主清单，分片相对于成功的清单
   解析；跨源镜像默认不会收到主清单的自定义头或凭据。
 - Period、AdaptationSet、Representation 上的 `xlink:href` 会在加载清单时
@@ -270,7 +272,8 @@ DASH 链接用 `--include`/`--exclude` 选择变体或 Representation。
   `--live-duration` 或 `--live-segments` 录制。后端按 `minimumUpdatePeriod`
   轮询、按 presentation time 去重，达到上限、清单变为静态或 Period 结束时
   停止。constant-duration 录制从 live edge 开始，用 `publishTime`（缺失时用
-  本机时钟）计算可用窗口。动态录制不支持续传。
+  本机时钟）计算可用窗口。新分片按 `--connections` 并发下载。动态录制不支持
+  续传。
 - 暂不支持 DRM（`ContentProtection`）、无法用 ffmpeg 流拷贝拼接而必须转码的
   Period codecs、`availabilityTimeOffset` 与低延迟分块。
 

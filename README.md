@@ -242,7 +242,8 @@ HTTPS URLs also accept `/tree/<rev>`, `/blob/<rev>/<path>` and
 - Live media playlists can be recorded with `--live-duration` or
   `--live-segments`. The backend polls at `#EXT-X-TARGETDURATION`, records only
   new media sequence numbers, and stops at the limit or `#EXT-X-ENDLIST`.
-  Live captures are not resumable.
+  New segments are downloaded concurrently up to `--connections`. Live captures
+  are not resumable.
 - TS output and fMP4 playlists with a single `#EXT-X-MAP`. SAMPLE-AES is not
   supported yet.
 
@@ -274,10 +275,13 @@ HTTPS URLs also accept `/tree/<rev>`, `/blob/<rev>/<path>` and
   external `ffmpeg`; `--audio-include`/`--audio-exclude` select the rendition.
 - `--subtitles` downloads static text AdaptationSets as sidecar files named
   `<output>.<lang>.<ext>` (`vtt`, `ttml`, `srt`, ...), matched across Periods
-  by AdaptationSet id or language.
+  by AdaptationSet id or language. With `--period`, only that Period's text
+  tracks are selected.
 - `--thumbnails` downloads static image AdaptationSets into
   `<output>.thumbnails/` as individual `NNNNN.jpg`/`.png`/`.webp` files;
-  multiple image tracks use `<output>.thumbnails.<label>/`.
+  multiple image tracks use `<output>.thumbnails.<label>/`. Sidecar outputs
+  follow `--overwrite`/`--rename`, and their segments count toward the global
+  segment budget.
 - `--mirror` URLs are alternate DASH manifest sources. The primary manifest is
   tried first; segments resolve relative to the manifest that succeeded, and
   cross-origin mirrors do not receive custom headers or credentials by default.
@@ -288,7 +292,8 @@ HTTPS URLs also accept `/tree/<rev>`, `/blob/<rev>/<path>` and
   `--live-segments` when they use `SegmentTemplate` + `SegmentTimeline`, or a
   constant-duration `SegmentTemplate` with `availabilityStartTime`. The backend
   polls at `minimumUpdatePeriod`, deduplicates by presentation time, and stops
-  at the limit, when the MPD becomes static, or when the Period ends.
+  at the limit, when the MPD becomes static, or when the Period ends. New
+  segments are downloaded concurrently up to `--connections`.
   Constant-duration captures start at the live edge and use `publishTime` (or
   the local clock) to compute availability. Dynamic captures are not resumable.
 - DRM (`ContentProtection`), transcoding Period codecs that cannot be joined
