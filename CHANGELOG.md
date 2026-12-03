@@ -7,6 +7,86 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.0](https://github.com/hushink/shaul/compare/shaul-v2.0.0...shaul-v3.0.0) - 2026-12-03
+
+### Added
+
+- *(ftp)* support explicit FTPS
+- *(ed2k)* add download-only ED2K backend
+- *(dash)* fall back to mirror manifests
+- *(dash)* download image tracks as thumbnail sidecars
+- *(dash)* download subtitle tracks as sidecar files
+- *(dash)* remux incompatible static Periods with ffmpeg
+- *(dash)* download a single Period on demand
+- *(streaming)* add explicit audio rendition filters
+- *(ftp)* honor global and per-task bandwidth limits
+- *(net)* proxy and rate-limit ED2K TCP traffic
+- *(streaming)* mux separate HLS and DASH audio with ffmpeg
+- *(bt)* make uploads opt-in and validate managed torrents
+- *(bt)* add rate limits and a SOCKS5 peer proxy
+- *(ed2k)* support IPv6 peers and servers
+- *(ed2k)* obfuscate server connections with DH
+- *(ed2k)* add Kad DHT source lookup
+- *(ed2k)* query sources over server UDP
+- *(ed2k)* support eMule CryptLayer obfuscation
+- *(ed2k)* reach LowID peers through server callbacks
+- *(ed2k)* accept zlib-compressed file parts
+- *(ftp)* download directories recursively
+- *(ftp)* support implicit FTPS
+- *(ftp)* proxy control and passive data connections
+- *(streaming)* record alternate audio for live HLS and DASH
+- *(hls)* mux alternate audio renditions via ffmpeg
+- *(dash)* resolve xlink:href manifest references
+- *(dash)* expand SegmentBase sidx into byte-range segments
+- *(dash)* follow dynamic multi-period manifests
+
+### Fixed
+
+- *(ftp)* check completed files before the conflict policy
+- *(core)* drop unknown headers across origins
+- *(hub)* honor the current endpoint and allow disabling Xet
+- *(core)* isolate per-task cancellation tokens
+- *(store)* quarantine unreadable legacy sidecars
+- *(hub)* validate cached non-LFS blobs with a recorded SHA-1
+- *(hub)* make Xet honor network policy and cancellation
+- *(hub)* paginate repository tree listings
+- *(hub)* show live progress during Xet downloads
+- *(bt)* reject torrent paths that escape the output folder
+- *(ed2k)* cap sources and source-exchange queues
+- *(ed2k)* avoid AICH flag panic for exact part multiples
+- *(ed2k)* gather sources from several servers
+- *(ed2k)* interoperate with live eMule peers
+- *(ftp)* parse CA certificates with rustls-pki-types
+- *(ftp)* bound directory listing time
+- *(ftp)* harden passive connections and listing names
+- *(hls)* keep the resumable output path before conflict handling
+- *(dash)* bound sidecars and parallelize live segments
+- *(dash)* keep the resumable output path before conflict handling
+- *(dash)* bound manifest parsing and xlink expansion
+- *(cli)* redact backend credentials in config output
+- *(cli)* accept common boolean environment spellings
+- *(cli)* reduce progress flicker with many files
+
+### Other
+
+- refresh third-party notices
+- *(config)* [**breaking**] decouple config and protocol types from core
+- *(core)* start queued tasks as soon as a slot frees up
+- raise default transfer concurrency
+- *(http)* sync segment data outside the checkpoint lock
+- describe the cross-origin header allowlist
+- format the recent backend changes
+- *(http)* use HTTP/1.1 for bulk file transfers
+- *(hub)* explain the per-file Xet download group
+- *(hub)* cover Xet downloads through a local CAS
+- document leech-only BT and Xet network fallbacks
+- *(bt)* document rate limits and the SOCKS5 proxy
+- update the ed2k third-party notice
+- *(ed2k)* add an opt-in live UDP source test
+- *(ed2k)* add opt-in live first-part test
+- *(ftp)* add an opt-in live FTPS test
+- *(hls)* download live segments concurrently
+
 ## [2.0.0](https://github.com/hushink/shaul/compare/shaul-v1.4.0...shaul-v2.0.0) - 2026-12-02
 
 ### Added

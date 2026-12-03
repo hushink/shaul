@@ -9,6 +9,7 @@ try {
         'shaul-http',
         'shaul-hub',
         'shaul-bt',
+        'shaul-ed2k',
         'shaul-ftp',
         'shaul-hls',
         'shaul-dash',
