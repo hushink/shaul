@@ -37,7 +37,9 @@ $ shaul download ftp://user:password@example.com/pub/file.bin --dir ./downloads
 - `ftps://` 启用显式 FTPS（`AUTH TLS`），控制连接与数据连接都会加密。证书
   默认使用操作系统信任库校验；`FtpBackend::with_ca_certificate`（CLI 中的
   `network.ca_certificate`）可追加私有 PEM 根证书。
-- 未启用隐式 FTPS（从第一个字节开始 TLS，通常为 990 端口）与 FTP 代理。
+- 控制连接与被动模式数据连接都遵循 `network.proxy` / `no_proxy`
+  （`http://` CONNECT 或 `socks5://`），FTPS 也可以经代理传输。
+- 未启用隐式 FTPS（从第一个字节开始 TLS，通常为 990 端口）。
 
 ## 真实网络测试
 

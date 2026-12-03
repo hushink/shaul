@@ -40,8 +40,9 @@
 - 读取 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`，显式配置优先。
 - HTTP/Hub 使用共享 reqwest 代理；ED2K server/peer TCP 使用
   `network.proxy`（HTTP CONNECT 或 SOCKS5）；BitTorrent 通过
-  `BtConfig::proxy` 提供 SOCKS5 peer TCP 代理。BitTorrent DHT/UDP 的代理
-  语义不同，仍不在承诺范围；FTP 代理尚未接入。
+  `BtConfig::proxy` 提供 SOCKS5 peer TCP 代理。FTP 的控制连接与被动模式
+  数据连接也使用同一代理。BitTorrent DHT/UDP 的代理语义不同，仍不在承诺
+  范围。
 - 本地代理 e2e 测试：绝对 URI、CONNECT、认证、重定向、Hub 下载经代理。
 
 ### 限速

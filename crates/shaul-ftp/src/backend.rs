@@ -443,11 +443,40 @@ async fn connect_and_probe(
     remote_path: &str,
 ) -> Result<(AsyncRustlsFtpStream, Option<u64>, Option<String>)> {
     let (username, password) = ftp_auth(request)?;
-    let connect = AsyncRustlsFtpStream::connect((host, port));
+    let connect = async {
+        let tcp = shaul_core::net::connect_tcp(
+            host,
+            port,
+            request.options.proxy.as_ref(),
+            &request.options.no_proxy,
+            request.options.connect_timeout,
+        )
+        .await?;
+        AsyncRustlsFtpStream::connect_with_stream(tcp)
+            .await
+            .map_err(ftp_error)
+    };
     let mut stream = tokio::time::timeout(request.options.connect_timeout, connect)
         .await
-        .map_err(|_| Error::Backend("FTP connection timed out".to_string()))?
-        .map_err(ftp_error)?;
+        .map_err(|_| Error::Backend("FTP connection timed out".to_string()))??;
+    let data_proxy = request.options.proxy.clone();
+    let data_no_proxy = request.options.no_proxy.clone();
+    let data_timeout = request.options.connect_timeout;
+    stream = stream.passive_stream_builder(move |address| {
+        let proxy = data_proxy.clone();
+        let no_proxy = data_no_proxy.clone();
+        Box::pin(async move {
+            shaul_core::net::connect_tcp(
+                &address.ip().to_string(),
+                address.port(),
+                proxy.as_ref(),
+                &no_proxy,
+                data_timeout,
+            )
+            .await
+            .map_err(|error| FtpError::ConnectionError(std::io::Error::other(error.to_string())))
+        })
+    });
     if secure {
         let connector = tls_connector(ca_certificate)?;
         stream = tokio::time::timeout(
@@ -849,6 +878,111 @@ mod tests {
             reply(&mut control, "221 bye").await;
         });
         (address, cert_dir, handle)
+    }
+
+    async fn spawn_connect_proxy() -> (
+        std::net::SocketAddr,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, copy_bidirectional};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let tunnels = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&tunnels);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut client, _)) = listener.accept().await else {
+                    break;
+                };
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut chunk = [0_u8; 1024];
+                    loop {
+                        let read = match client.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(read) => read,
+                        };
+                        request.extend_from_slice(&chunk[..read]);
+                        if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let request = String::from_utf8_lossy(&request);
+                    let target = request
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .expect("CONNECT target")
+                        .to_string();
+                    let Ok(mut upstream) = TcpStream::connect(&target).await else {
+                        return;
+                    };
+                    client
+                        .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                        .await
+                        .unwrap();
+                    let _ = copy_bidirectional(&mut client, &mut upstream).await;
+                });
+            }
+        });
+        (address, tunnels, handle)
+    }
+
+    #[tokio::test]
+    async fn downloads_over_ftps_through_an_http_connect_proxy() {
+        use std::sync::atomic::Ordering;
+
+        let body = b"proxied ftps payload ".repeat(256);
+        let (ftp_address, cert_dir, server) = spawn_ftps_server(body.clone()).await;
+        let (proxy, tunnels, proxy_handle) = spawn_connect_proxy().await;
+        let backend = FtpBackend::new().with_ca_certificate(cert_dir.path().join("ca.pem"));
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = CoreConfig::default();
+        core.network.proxy = Some(format!("http://{proxy}"));
+        core.network.no_proxy = Some(String::new());
+        let options = core.resolve(dir.path(), &TaskOptions::default()).unwrap();
+        let url = format!("ftps://127.0.0.1:{}/file.bin", ftp_address.port());
+        let file = ResourceFile {
+            path: "file.bin".to_string(),
+            url: url.parse().unwrap(),
+            size: None,
+            checksum: None,
+            headers: Vec::new(),
+            metadata: BTreeMap::new(),
+            use_response_filename: false,
+        };
+        let resource = Resource {
+            kind: ResourceKind::Custom {
+                protocol: FTP_PROTOCOL.to_string(),
+            },
+            name: "file.bin".to_string(),
+            files: vec![file],
+            request: RequestOptions::default(),
+            checksum: None,
+            revision: None,
+            metadata: BTreeMap::new(),
+        };
+        let request = DownloadRequest {
+            task_id: TaskId::nil(),
+            resource,
+            destination: dir.path().to_path_buf(),
+            options,
+            resume: None,
+            cancel: CancellationToken::new(),
+            events: EventSink::default(),
+            checkpoint: Arc::new(NoopCheckpoint),
+        };
+        let outcome = backend.download(request).await.unwrap();
+        let DownloadOutcome::Completed(files) = outcome else {
+            panic!("expected a completed download");
+        };
+        assert_eq!(std::fs::read(&files[0].path).unwrap(), body);
+        assert_eq!(tunnels.load(Ordering::SeqCst), 2);
+        server.await.unwrap();
+        proxy_handle.abort();
     }
 
     #[tokio::test]

@@ -41,8 +41,9 @@ backend is protocol-isolated: `shaul-core` does not depend on FTP or
   connections. Certificates are verified against the operating-system trust
   store; `FtpBackend::with_ca_certificate` (or `network.ca_certificate` in the
   CLI) adds private PEM roots.
-- Implicit FTPS (TLS from the first byte, typically port 990) and FTP proxies
-  are not enabled.
+- Control and passive-mode data connections honor `network.proxy` /
+  `no_proxy` (`http://` CONNECT or `socks5://`), including FTPS over a proxy.
+- Implicit FTPS (TLS from the first byte, typically port 990) is not enabled.
 
 ## Live-network test
 
