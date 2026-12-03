@@ -657,12 +657,6 @@ impl DownloadBackend for DashBackend {
             ));
         }
         let file = request.resource.files[0].clone();
-        if !request.options.mirrors.is_empty() {
-            request.events.emit(EventKind::Warning {
-                task_id: Some(request.task_id),
-                message: "mirror fallback is not supported for DASH tasks".to_string(),
-            });
-        }
         let key = file.url.as_str().to_string();
         let checksum = request
             .options
@@ -679,11 +673,21 @@ impl DownloadBackend for DashBackend {
             .get(ORIGIN_KEY)
             .and_then(|value| Url::parse(value).ok())
             .unwrap_or_else(|| origin_url(&file.url));
-        let manifest_request =
-            request_for_origin(&request.options.request, &trust_origin, &file.url);
         let (text, manifest_url) = self
             .client
-            .fetch_text(&file.url, &manifest_request, &request.cancel)
+            .fetch_text_with_mirrors(
+                &file.url,
+                &request.options.mirrors,
+                &request.options.request,
+                &trust_origin,
+                &request.cancel,
+                |message| {
+                    request.events.emit(EventKind::Warning {
+                        task_id: Some(request.task_id),
+                        message,
+                    });
+                },
+            )
             .await?;
         let manifest = DashManifest::parse(&manifest_url, &text)?;
         let period = request
@@ -1770,6 +1774,17 @@ mod tests {
       </Period>
     </MPD>"#;
 
+    const MIRROR_MANIFEST: &str = r#"<MPD type="static">
+      <Period>
+        <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+          <SegmentTemplate media="m-$Number$.m4s" initialization="m-init.mp4"
+              timescale="1000" startNumber="1">
+            <SegmentTimeline><S t="0" d="2000" r="1"/></SegmentTimeline>
+          </SegmentTemplate>
+        </Representation></AdaptationSet>
+      </Period>
+    </MPD>"#;
+
     struct NoopCheckpoint;
 
     #[async_trait]
@@ -1963,6 +1978,54 @@ mod tests {
                         "/v-2.m4s" => ("200 OK", "video/mp4", b"V2".to_vec()),
                         "/t-1.jpg" => ("200 OK", "image/jpeg", b"J1".to_vec()),
                         "/t-2.jpg" => ("200 OK", "image/jpeg", b"J2".to_vec()),
+                        _ => ("404 Not Found", "text/plain", Vec::new()),
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+        (origin, handle, requests)
+    }
+
+    async fn spawn_manifest_mirror_server()
+    -> (String, tokio::task::JoinHandle<()>, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let server_requests = requests.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let requests = server_requests.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 4096];
+                    let read = stream.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..read]);
+                    let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    requests.lock().await.push(path.clone());
+                    if path == "/primary.mpd" {
+                        let response = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 6\r\nConnection: close\r\n\r\nbroken";
+                        let _ = stream.write_all(response.as_bytes()).await;
+                        let _ = stream.flush().await;
+                        return;
+                    }
+                    let (status, content_type, body): (&str, &str, Vec<u8>) = match path.as_str() {
+                        "/mirror.mpd" => (
+                            "200 OK",
+                            "application/dash+xml",
+                            MIRROR_MANIFEST.as_bytes().to_vec(),
+                        ),
+                        "/m-init.mp4" => ("200 OK", "video/mp4", b"MI".to_vec()),
+                        "/m-1.m4s" => ("200 OK", "video/mp4", b"M1".to_vec()),
+                        "/m-2.m4s" => ("200 OK", "video/mp4", b"M2".to_vec()),
                         _ => ("404 Not Found", "text/plain", Vec::new()),
                     };
                     let response = format!(
@@ -2603,6 +2666,69 @@ mod tests {
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].relative_path, "out.mp4");
         assert!(!requests.iter().any(|path| path.ends_with(".jpg")));
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_a_manifest_mirror_in_the_backend() {
+        let (origin, server, requests) = spawn_manifest_mirror_server().await;
+        let destination = tempfile::tempdir().unwrap();
+        let mut core = CoreConfig::default();
+        core.network.retries = 0;
+        let client = Arc::new(DashClient::new(&core).unwrap());
+        let http = HttpBackend::new(&core).unwrap();
+        let backend = DashBackend::new(client, http);
+
+        let metadata = BTreeMap::from([(ORIGIN_KEY.to_string(), origin.clone())]);
+        let file = ResourceFile {
+            path: "out".to_string(),
+            url: format!("{origin}/primary.mpd").parse().unwrap(),
+            size: None,
+            checksum: None,
+            headers: Vec::new(),
+            metadata: metadata.clone(),
+            use_response_filename: false,
+        };
+        let resource = Resource {
+            kind: ResourceKind::Custom {
+                protocol: DASH_PROTOCOL.to_string(),
+            },
+            name: "out".to_string(),
+            files: vec![file],
+            request: Default::default(),
+            checksum: None,
+            revision: None,
+            metadata,
+        };
+        let options = core
+            .resolve(
+                destination.path(),
+                &TaskOptions {
+                    mirrors: vec![format!("{origin}/mirror.mpd").parse().unwrap()],
+                    ..TaskOptions::default()
+                },
+            )
+            .unwrap();
+        let request = DownloadRequest {
+            task_id: TaskId::nil(),
+            resource,
+            destination: destination.path().to_path_buf(),
+            options,
+            resume: None,
+            cancel: CancellationToken::new(),
+            events: EventSink::default(),
+            checkpoint: Arc::new(NoopCheckpoint),
+        };
+
+        let outcome = backend.download(request).await.unwrap();
+        let DownloadOutcome::Completed(files) = outcome else {
+            panic!("expected a completed download");
+        };
+        assert_eq!(std::fs::read(&files[0].path).unwrap(), b"MIM1M2");
+        let requested = std::mem::take(&mut *requests.lock().await);
+        assert!(requested.iter().any(|path| path == "/primary.mpd"));
+        assert!(requested.iter().any(|path| path == "/mirror.mpd"));
+        assert!(requested.iter().any(|path| path == "/m-1.m4s"));
+        server.abort();
     }
 
     #[test]

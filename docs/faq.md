@@ -133,7 +133,9 @@ Yes. Repeat `--mirror URL` (or set `TaskOptions::mirrors`) to add alternate
 full URLs for the same file. Mirrors are tried only after the primary URL
 fails. A mirror must match the primary's size and, when no checksum is known,
 must not expose a different strong ETag; incompatible mirrors are skipped with
-a warning. Cross-origin auth stripping still applies.
+a warning. Cross-origin auth stripping still applies. For DASH, each mirror is
+an alternate `.mpd` URL; the successful manifest's URL becomes the base for
+segment resolution.
 
 ## Does shaul use Hugging Face Xet?
 
@@ -270,8 +272,9 @@ supported when all periods use compatible representations (see below), and
 `ffmpeg`. `--subtitles` downloads static text AdaptationSets as sidecar files
 named `<output>.<lang>.<ext>`, and `--thumbnails` saves image segments under
 `<output>.thumbnails/`. DRM (`ContentProtection`), `sidx` parsing and
-low-latency `availabilityTimeOffset` are not supported yet. `--mirror` and the
-final-output content cache do not apply. Completed
+low-latency `availabilityTimeOffset` are not supported yet. `--mirror` URLs are
+alternate DASH manifest sources; the final-output content cache does not apply.
+Completed
 segments live in `<output>.shaul.dash.parts/`; `shaul clean --orphans` removes
 that directory for completed or cancelled tasks, along with the concatenation
 `.part`.

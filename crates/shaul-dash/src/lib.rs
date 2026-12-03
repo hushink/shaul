@@ -18,9 +18,10 @@
 //! live) downloads the best audio AdaptationSet and invokes an external
 //! `ffmpeg` when `TaskOptions::mux_audio` is enabled. Static text and image
 //! tracks are downloaded as sidecar files when `TaskOptions::subtitles` or
-//! `TaskOptions::thumbnails` is enabled. DRM, low-latency
-//! `availabilityTimeOffset` and explicit multi-track selection are not
-//! supported.
+//! `TaskOptions::thumbnails` is enabled. `--mirror` URLs are alternate
+//! manifest sources and are tried when the primary manifest fails. DRM,
+//! low-latency `availabilityTimeOffset` and explicit multi-track selection are
+//! not supported.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

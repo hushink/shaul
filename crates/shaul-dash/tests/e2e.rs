@@ -212,6 +212,10 @@ async fn handle(
         respond(&mut socket, "500 Internal Server Error", b"failed").await;
         return;
     }
+    if path == "/broken.mpd" {
+        respond(&mut socket, "500 Internal Server Error", b"broken").await;
+        return;
+    }
 
     let mut headers = HashMap::new();
     for line in request.lines().skip(1) {
@@ -622,6 +626,91 @@ async fn downloads_a_segment_template_vod() {
     assert!(requests.iter().any(|path| path == "/init-1080p.mp4"));
     assert!(requests.iter().any(|path| path == "/seg-1080p-00001.m4s"));
     assert!(!requests.iter().any(|path| path == "/audio-init.mp4"));
+}
+
+#[tokio::test]
+async fn falls_back_to_a_manifest_mirror() {
+    let server = DashServer::spawn(None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let engine = engine(&config);
+    let mirror = url::Url::parse(&server.url("/manifest.mpd")).unwrap();
+
+    let task = download(
+        &engine,
+        &config,
+        server.url("/broken.mpd"),
+        TaskOptions {
+            mirrors: vec![mirror],
+            ..TaskOptions::default()
+        },
+    )
+    .await;
+    assert_eq!(task.state, TaskState::Completed);
+    assert_eq!(
+        tokio::fs::read(config.download.dir.join("broken.mp4"))
+            .await
+            .unwrap(),
+        b"INIT-1080H1H2H3".to_vec()
+    );
+
+    let requests = server.take_requests();
+    // Parsing and the backend each retry the broken primary before falling
+    // back to the mirror manifest.
+    assert!(
+        requests
+            .iter()
+            .filter(|path| path.as_str() == "/broken.mpd")
+            .count()
+            >= 2
+    );
+    assert!(requests.iter().any(|path| path == "/manifest.mpd"));
+    assert!(requests.iter().any(|path| path == "/seg-1080p-00001.m4s"));
+}
+
+#[tokio::test]
+async fn uses_the_primary_manifest_without_fetching_mirrors() {
+    let server = DashServer::spawn(None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let engine = engine(&config);
+    let mirror = url::Url::parse(&server.url("/broken.mpd")).unwrap();
+
+    let task = download(
+        &engine,
+        &config,
+        server.url("/manifest.mpd"),
+        TaskOptions {
+            mirrors: vec![mirror],
+            ..TaskOptions::default()
+        },
+    )
+    .await;
+    assert_eq!(task.state, TaskState::Completed);
+
+    let requests = server.take_requests();
+    assert!(!requests.iter().any(|path| path == "/broken.mpd"));
+}
+
+#[tokio::test]
+async fn fails_when_every_manifest_source_fails() {
+    let server = DashServer::spawn(None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let engine = engine(&config);
+    let mirror = url::Url::parse(&server.url("/broken.mpd?mirror=1")).unwrap();
+
+    let result = engine
+        .add(
+            Link::new(server.url("/broken.mpd")).unwrap(),
+            config.download.dir.clone(),
+            TaskOptions {
+                mirrors: vec![mirror],
+                ..TaskOptions::default()
+            },
+        )
+        .await;
+    assert!(result.is_err());
 }
 
 #[tokio::test]

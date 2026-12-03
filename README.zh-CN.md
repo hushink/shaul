@@ -259,6 +259,8 @@ DASH 链接用 `--include`/`--exclude` 选择变体或 Representation。
 - `--thumbnails` 把静态图片 AdaptationSet 下载到 `<output>.thumbnails/`，
   每个分片保存为独立的 `NNNNN.jpg`/`.png`/`.webp` 文件；多个图片轨使用
   `<output>.thumbnails.<label>/`。
+- `--mirror` URL 作为 DASH 备用清单源：先尝试主清单，分片相对于成功的清单
+  解析；跨源镜像默认不会收到主清单凭据。
 - 动态（直播）清单在 `SegmentTemplate` + `SegmentTimeline`，或
   constant-duration `SegmentTemplate` + `availabilityStartTime` 下可用
   `--live-duration` 或 `--live-segments` 录制。后端按 `minimumUpdatePeriod`
@@ -417,7 +419,8 @@ provider token 在运行时解析，不会写入任务 sidecar。Unix 上 sideca
 - HLS 和 DASH 任务只产生一个输出文件。分片写入 `<output>.shaul.hls.parts/`
   或 `<output>.shaul.dash.parts/`，通过 `<output>.shaul.part` 拼接，成功后
   删除临时目录。续传是分片级的；playlist 或清单指纹变化会从零开始。
-  `--mirror` 和最终输出的内容寻址缓存不适用于 HLS/DASH。
+  `--mirror` 适用于 DASH 清单但不适用于 HLS playlist；最终输出的内容寻址缓存
+  不适用。
   跨源 playlist/密钥/分片 URL 默认剥离敏感请求头，除非开启
   `allow_cross_origin_auth`。直播 HLS 和动态 DASH 每次都从新窗口开始，不支持
   续传；取消或失败会保留已录分片供检查，`clean --orphans` 也会清理失败直播

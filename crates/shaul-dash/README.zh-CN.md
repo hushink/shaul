@@ -112,6 +112,9 @@ $ shaul download https://example.com/video/manifest.mpd --thumbnails
   `<output>.thumbnails/NNNNN.jpg`（`png`、`webp` 等）。多个图片轨使用
   `<output>.thumbnails.<label>/`。图片分片保持独立文件，不做拼接。直播录制
   不包含缩略图
+- `--mirror` URL 作为备用清单源：先请求主清单，失败后按顺序尝试镜像，分片
+  相对于成功的清单 URL 解析。跨源镜像默认不会收到主清单的凭据，除非开启
+  `allow_cross_origin_auth`
 
 ## TODO / future work
 
@@ -124,7 +127,6 @@ $ shaul download https://example.com/video/manifest.mpd --thumbnails
 - DRM（`ContentProtection`、CENC）与 `xlink:href`
 - `sidx` 解析和分片内字节级续传
 - 最终输出的内容寻址缓存
-- `--mirror` 支持（当前 DASH 任务会忽略）
 
 输出扩展名：WebM Representation 为 `.webm`，其余为 `.mp4`。`--output` 优先。
 

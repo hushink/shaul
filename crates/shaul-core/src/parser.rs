@@ -26,6 +26,8 @@ pub struct ParseOptions {
     pub period: Option<String>,
     /// Allow incompatible static DASH Periods to be remuxed.
     pub remux_periods: bool,
+    /// Alternate HTTP(S) sources for a manifest or playlist.
+    pub mirrors: Vec<url::Url>,
     /// Glob patterns selecting an HLS/DASH audio rendition.
     pub audio_include: Vec<String>,
     /// Glob patterns excluding HLS/DASH audio renditions.

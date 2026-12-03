@@ -126,6 +126,11 @@ backend is protocol-isolated: `shaul-core` does not depend on DASH.
   `<output>.thumbnails/NNNNN.jpg` (`png`, `webp`, ...). Multiple image tracks
   use `<output>.thumbnails.<label>/`. Image segments stay separate files and
   are never concatenated. Live captures do not record thumbnails
+- `--mirror` URLs are alternate manifest sources. The primary manifest is
+  tried first; on failure mirrors are tried in order and segments resolve
+  relative to the successful manifest. Mirrors on other origins do not receive
+  the primary manifest's credentials unless `allow_cross_origin_auth` is
+  enabled
 
 ## TODO / future work
 
@@ -140,7 +145,6 @@ roadmap:
 - DRM (`ContentProtection`, CENC) and `xlink:href`
 - `sidx` parsing and segment-internal byte-level resume
 - Content-addressed cache for the final output
-- `--mirror` support (currently ignored for DASH tasks)
 
 The output extension is `.webm` for WebM representations, otherwise `.mp4`.
 `--output` overrides it.

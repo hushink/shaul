@@ -195,7 +195,9 @@ pub struct TaskOptions {
     #[serde(default)]
     pub file_jobs: Option<usize>,
     /// Alternate HTTP(S) URLs for the same file. They are tried after the
-    /// primary URL fails and must pass a size/validator compatibility check.
+    /// primary URL fails; direct HTTP files must pass a size/validator
+    /// compatibility check, while DASH treats each mirror as an alternate
+    /// manifest source.
     #[serde(default)]
     pub mirrors: Vec<Url>,
     /// Queue priority; larger values are scheduled first.

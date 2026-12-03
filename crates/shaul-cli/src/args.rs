@@ -647,6 +647,7 @@ impl InfoArgs {
             exclude: self.exclude.clone(),
             period: self.period.clone(),
             remux_periods: self.remux_periods,
+            mirrors: Vec::new(),
             audio_include: self.audio_include.clone(),
             audio_exclude: self.audio_exclude.clone(),
         })

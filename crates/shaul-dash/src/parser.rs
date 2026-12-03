@@ -58,7 +58,14 @@ impl LinkParser for DashParser {
         }
         let (text, final_url) = self
             .client
-            .fetch_text(&url, &options.request, &CancellationToken::new())
+            .fetch_text_with_mirrors(
+                &url,
+                &options.mirrors,
+                &options.request,
+                &url,
+                &CancellationToken::new(),
+                |message| tracing::warn!("{message}"),
+            )
             .await?;
         let manifest = DashManifest::parse(&final_url, &text)?;
         let period = options
@@ -132,7 +139,9 @@ impl LinkParser for DashParser {
         let filename = output_name(&url);
         let file = ResourceFile {
             path: filename.clone(),
-            url: final_url,
+            // Keep the user-supplied source so the backend can retry the
+            // primary URL and mirrors on its own.
+            url: url.clone(),
             size: None,
             checksum: options.checksum.clone(),
             headers: Vec::new(),
