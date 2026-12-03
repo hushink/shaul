@@ -77,8 +77,13 @@ impl HttpBackend {
     /// Build a backend using the connection, proxy and user-agent settings
     /// from `config`.
     pub fn new(config: &CoreConfig) -> Result<Self> {
+        // Bulk file transfers use HTTP/1.1. Some CDNs (notably the Hugging
+        // Face mirror -> Xet CAS bridge path) throttle many range requests
+        // multiplexed on one HTTP/2 connection; HTTP/1.1 gives each segment
+        // its own connection and is substantially faster there.
         let mut builder = Client::builder()
             .redirect(Policy::none())
+            .http1_only()
             .connect_timeout(Duration::from_secs(
                 config.network.connect_timeout_secs.max(1),
             ))

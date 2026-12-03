@@ -155,6 +155,12 @@ from the current endpoint at run time, so changing `HF_ENDPOINT` also applies
 to tasks created earlier. If a task was started with the wrong endpoint, cancel
 it and run it again.
 
+File transfers use HTTP/1.1. Some CDNs throttle many range requests
+multiplexed over one HTTP/2 connection; HTTP/1.1 gives each segment its own
+connection. On a slow mirror, combine `--no-xet` with multiple connections,
+for example `shaul --no-xet download ... -n 16` (raise `--per-host-active` if
+you use more than 16).
+
 The Xet path currently has unit coverage for metadata/header construction and
 fallback, but no external-network test; Xet CAS downloads are verified through
 `hf-xet` and the normal checksum finalizer.

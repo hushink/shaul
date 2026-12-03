@@ -312,8 +312,10 @@ DASH 链接用 `--include`/`--exclude` 选择变体或 Representation。
 - 可选 Xet：带 `xetHash` 的 Hugging Face 文件走 Xet CAS；token 或协议失败
   自动回退普通 HTTP。可用 `--no-xet`、`hub.xet = false`、
   `SHAUL_HUB_XET=0` 或 `HF_HUB_DISABLE_XET=1` 关闭 Xet。Xet 在重建块完成
-  前按网络已传输字节数估算进度；普通 HTTP 使用当前 endpoint。下载 URL 会在
-  运行时按当前 endpoint 重建，因此修改 `HF_ENDPOINT` 也会作用于已创建的任务。
+  前按网络已传输字节数估算进度。文件传输使用 HTTP/1.1，避免部分 CDN 对
+  HTTP/2 多路复用 Range 请求限速；慢镜像上可组合 `--no-xet -n 16`。下载 URL
+  会在运行时按当前 endpoint 重建，因此修改 `HF_ENDPOINT` 也会作用于已创建的
+  任务。
 
 ### 队列与自动化
 

@@ -341,9 +341,10 @@ HTTPS URLs also accept `/tree/<rev>`, `/blob/<rev>/<path>` and
   Token or protocol failures fall back to regular HTTP. Disable Xet with
   `--no-xet`, `hub.xet = false`, `SHAUL_HUB_XET=0`, or
   `HF_HUB_DISABLE_XET=1`. Xet progress is estimated from network transfer bytes
-  until reconstructed blocks complete; HTTP uses the configured endpoint.
-  Download URLs are rebuilt from the current endpoint at run time, so changing
-  `HF_ENDPOINT` also applies to existing tasks.
+  until reconstructed blocks complete. File transfers use HTTP/1.1 because
+  some CDNs throttle HTTP/2 range requests; combine `--no-xet` with `-n 16`
+  on a slow mirror. Download URLs are rebuilt from the current endpoint at run
+  time, so changing `HF_ENDPOINT` also applies to existing tasks.
 
 ### Queue and automation
 
