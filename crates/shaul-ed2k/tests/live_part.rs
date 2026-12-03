@@ -12,6 +12,7 @@
 //! cargo test -p shaul-ed2k --test live_part -- --ignored --nocapture
 //! ```
 
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use shaul_ed2k::hash::{BLOCK_SIZE, PART_SIZE, md4_bytes};
@@ -20,10 +21,10 @@ use shaul_ed2k::peer::{PeerSession, PeerSessionConfig};
 #[tokio::test]
 #[ignore = "requires SHAUL_ED2K_TEST_PEER, SHAUL_ED2K_TEST_HASH, SHAUL_ED2K_TEST_SIZE and network access"]
 async fn downloads_and_verifies_the_first_live_part() {
-    let address = std::env::var("SHAUL_ED2K_TEST_PEER")
+    let address: SocketAddr = std::env::var("SHAUL_ED2K_TEST_PEER")
         .expect("set SHAUL_ED2K_TEST_PEER to a reachable ED2K peer")
         .parse()
-        .expect("SHAUL_ED2K_TEST_PEER must be an IPv4 host:port");
+        .expect("SHAUL_ED2K_TEST_PEER must be a host:port");
     let hash_text = std::env::var("SHAUL_ED2K_TEST_HASH")
         .expect("set SHAUL_ED2K_TEST_HASH to the file's 32-character ED2K hash");
     let mut hash = [0_u8; 16];

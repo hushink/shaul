@@ -7,7 +7,7 @@
 //!
 //! This is not Kad: Kad is the separate Kademlia DHT on its own UDP port.
 
-use std::net::{SocketAddr, SocketAddrV4};
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use tokio::net::UdpSocket;
@@ -32,11 +32,12 @@ const MAX_DATAGRAM: usize = 64 * 1024;
 ///
 /// Returns an empty list when the server does not answer before `wait`.
 pub async fn query_sources_udp(
-    server: SocketAddrV4,
+    server: impl Into<SocketAddr>,
     hash: [u8; 16],
     size: u64,
     wait: Duration,
 ) -> std::io::Result<Vec<SourceEntry>> {
+    let server = server.into();
     let udp_port = server
         .port()
         .checked_add(SERVER_UDP_PORT_OFFSET)
@@ -46,8 +47,13 @@ pub async fn query_sources_udp(
                 "ED2K server UDP port overflows",
             )
         })?;
-    let target = SocketAddrV4::new(*server.ip(), udp_port);
-    let socket = UdpSocket::bind("0.0.0.0:0").await?;
+    let target = SocketAddr::new(server.ip(), udp_port);
+    let bind = if target.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let socket = UdpSocket::bind(bind).await?;
     let mut request = vec![PROTOCOL_EDONKEY];
     if size <= u64::from(u32::MAX) {
         request.push(OP_GLOBGETSOURCES2);
@@ -71,9 +77,6 @@ pub async fn query_sources_udp(
             Ok(Ok(received)) => received,
             Ok(Err(error)) => return Err(error),
             Err(_) => break,
-        };
-        let SocketAddr::V4(from) = from else {
-            continue;
         };
         if from.ip() != target.ip() {
             continue;
@@ -133,6 +136,8 @@ fn parse_found_sources_payload(payload: &[u8], expected: &[u8; 16]) -> Vec<Sourc
 
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddrV4;
+
     use super::*;
 
     const HASH: [u8; 16] = [0xAB; 16];
@@ -171,6 +176,37 @@ mod tests {
                 port: 4662,
             }]
         );
+        responder.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn queries_sources_over_ipv6_udp() {
+        let Ok(listener) = UdpSocket::bind("[::1]:0").await else {
+            return;
+        };
+        let udp_port = listener.local_addr().unwrap().port();
+        let server = SocketAddr::from((
+            std::net::Ipv6Addr::LOCALHOST,
+            udp_port - SERVER_UDP_PORT_OFFSET,
+        ));
+        let responder = tokio::spawn(async move {
+            let mut buffer = [0_u8; 64];
+            let (_, from) = listener.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(buffer[0], PROTOCOL_EDONKEY);
+            assert_eq!(buffer[1], OP_GLOBGETSOURCES2);
+            assert_eq!(&buffer[2..18], &HASH);
+            let mut response = vec![PROTOCOL_EDONKEY, OP_GLOBFOUNDSOURCES];
+            response.extend_from_slice(&HASH);
+            response.push(1);
+            response.extend_from_slice(&[10, 0, 0, 1]);
+            response.extend_from_slice(&4662_u16.to_le_bytes());
+            listener.send_to(&response, from).await.unwrap();
+        });
+
+        let sources = query_sources_udp(server, HASH, 1234, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(sources.len(), 1);
         responder.await.unwrap();
     }
 

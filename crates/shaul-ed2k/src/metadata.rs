@@ -1,7 +1,7 @@
 //! Decoding ED2K fields from a shaul resource's metadata map.
 
 use std::collections::BTreeMap;
-use std::net::SocketAddrV4;
+use std::net::SocketAddr;
 use std::str::FromStr;
 
 use shaul_core::{Error, Result};
@@ -23,7 +23,7 @@ pub struct Ed2kMetadata {
     /// Optional part hashes carried by the link.
     pub part_hashes: Vec<Ed2kHash>,
     /// Optional initial peer addresses carried by the link.
-    pub sources: Vec<SocketAddrV4>,
+    pub sources: Vec<SocketAddr>,
 }
 
 /// Decodes and validates ED2K metadata written by the link parser.
@@ -77,7 +77,7 @@ pub fn parse_metadata(metadata: &BTreeMap<String, String>) -> Result<Ed2kMetadat
         Some(value) if !value.is_empty() => value
             .split(',')
             .map(|source| {
-                SocketAddrV4::from_str(source.trim())
+                SocketAddr::from_str(source.trim())
                     .map_err(|_| backend(format!("invalid ED2K source address: {source:?}")))
             })
             .collect::<Result<Vec<_>>>()?,
@@ -108,7 +108,7 @@ fn backend(message: String) -> Error {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::net::SocketAddrV4;
+    use std::net::SocketAddr;
     use std::str::FromStr;
 
     use super::*;
@@ -155,8 +155,25 @@ mod tests {
         assert_eq!(
             parsed.sources,
             vec![
-                SocketAddrV4::from_str("1.2.3.4:4662").unwrap(),
-                SocketAddrV4::from_str("5.6.7.8:5000").unwrap()
+                SocketAddr::from_str("1.2.3.4:4662").unwrap(),
+                SocketAddr::from_str("5.6.7.8:5000").unwrap()
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_ipv6_sources() {
+        let mut metadata = base();
+        metadata.insert(
+            META_SOURCES.to_string(),
+            "[2001:db8::1]:4662,1.2.3.4:4662".to_string(),
+        );
+        let parsed = parse_metadata(&metadata).unwrap();
+        assert_eq!(
+            parsed.sources,
+            vec![
+                SocketAddr::from_str("[2001:db8::1]:4662").unwrap(),
+                SocketAddr::from_str("1.2.3.4:4662").unwrap()
             ]
         );
     }

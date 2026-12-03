@@ -1,7 +1,7 @@
 //! ED2K server TCP session: login and source queries.
 
 use std::io;
-use std::net::{SocketAddr, SocketAddrV4};
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use thiserror::Error;
@@ -57,7 +57,7 @@ pub struct ServerSession {
 impl ServerSession {
     /// Connects to `address` without sending a login yet.
     pub async fn connect(
-        address: SocketAddrV4,
+        address: impl Into<SocketAddr>,
         config: ServerSessionConfig,
     ) -> Result<Self, ServerError> {
         Self::connect_with_proxy(address, config, None, &[]).await
@@ -65,38 +65,35 @@ impl ServerSession {
 
     /// Connects to `address`, optionally through `proxy`.
     pub async fn connect_with_proxy(
-        address: SocketAddrV4,
+        address: impl Into<SocketAddr>,
         config: ServerSessionConfig,
         proxy: Option<&Url>,
         no_proxy: &[String],
     ) -> Result<Self, ServerError> {
-        Self::connect_inner(address, config, proxy, no_proxy, false).await
+        Self::connect_inner(address.into(), config, proxy, no_proxy, false).await
     }
 
     /// Connects and performs the server-connection DH obfuscation handshake.
     pub async fn connect_with_proxy_obfuscated(
-        address: SocketAddrV4,
+        address: impl Into<SocketAddr>,
         config: ServerSessionConfig,
         proxy: Option<&Url>,
         no_proxy: &[String],
     ) -> Result<Self, ServerError> {
-        Self::connect_inner(address, config, proxy, no_proxy, true).await
+        Self::connect_inner(address.into(), config, proxy, no_proxy, true).await
     }
 
     async fn connect_inner(
-        address: SocketAddrV4,
+        address: SocketAddr,
         config: ServerSessionConfig,
         proxy: Option<&Url>,
         no_proxy: &[String],
         obfuscated: bool,
     ) -> Result<Self, ServerError> {
         let stream = if proxy.is_none() {
-            timeout(
-                config.connect_timeout,
-                TcpStream::connect(SocketAddr::V4(address)),
-            )
-            .await
-            .map_err(|_| ServerError::Timeout("connecting to the server"))??
+            timeout(config.connect_timeout, TcpStream::connect(address))
+                .await
+                .map_err(|_| ServerError::Timeout("connecting to the server"))??
         } else {
             timeout(
                 config.connect_timeout,
@@ -412,6 +409,29 @@ mod tests {
             }]
         );
         drop(session);
+        mock.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn logs_in_over_an_ipv6_server_connection() {
+        let Ok(listener) = TcpListener::bind("[::1]:0").await else {
+            return;
+        };
+        let address = listener.local_addr().unwrap();
+        let mock = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let login = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(login.opcode, crate::wire::opcode::LOGIN_REQUEST);
+            wire::write_packet(&mut stream, &id_change(0x0102_0304))
+                .await
+                .unwrap();
+        });
+
+        let mut session = ServerSession::connect(address, config([7_u8; 16]))
+            .await
+            .unwrap();
+        let outcome = session.login().await.unwrap();
+        assert_eq!(outcome.client_id, 0x0102_0304);
         mock.await.unwrap();
     }
 

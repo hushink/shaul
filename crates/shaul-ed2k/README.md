@@ -10,7 +10,7 @@ server, and never sends source-exchange answers.
 ## Features
 
 - `ed2k://|file|...` links, including optional AICH roots (`h=`), part hashes
-  (`p=`) and initial sources.
+  (`p=`) and initial IPv4 or IPv6 sources such as `[2001:db8::1]:4662`.
 - eD2K server TCP login and source queries, plus `server.met` parsing for
   configured server lists.
 - Direct peer downloads with MD4 part verification and the eMule Red ED2K file
@@ -72,8 +72,8 @@ Library users opt in with `features = ["ed2k"]` and configure the backend with
 use shaul::{Config, Ed2kConfig};
 
 let ed2k = Ed2kConfig::builder()
-    .servers(["1.2.3.4:4661"])
-    .server_list("~/.config/shaul/server.met") // optional
+    .servers(["1.2.3.4:4661", "[2001:db8::1]:4661"])
+    .server_list("~/.config/shaul/server.met") // optional, IPv4-only format
     .kad_nodes("~/.config/shaul/nodes.dat")    // optional Kad contact list
     .kad_bootstrap(["1.2.3.4:5000"])           // optional UDP seeds
     .peer_limit(8)
@@ -86,14 +86,15 @@ CLI owns the `[ed2k]` table in `config.toml` and maps it to this type.
 
 ## Limits
 
-- IPv4 only. HighID peers are dialled directly; LowID peers are reached
-  through server callbacks when `callback` is enabled and the advertised
-  `listen_port` (zero picks an ephemeral port) is reachable.
+- IPv4 and IPv6 HighID peers and configured servers are dialled directly.
+  LowID peers are reached through server callbacks when `callback` is enabled
+  and the advertised `listen_port` (zero picks an ephemeral port) is
+  reachable. LowID callbacks, SX2, `server.met` and Kad remain IPv4-only.
 - Server and peer TCP connections honor `network.proxy` / `no_proxy`
   (`http://` CONNECT or `socks5://`) and the global/task bandwidth limits.
-- Kad is query-only: publishing sources, keywords and notes, answering Kad
-  requests, IPv6 and seeding are not implemented. A Kad lookup can take tens of
-  seconds on a lossy network.
+- Kad is query-only and IPv4-only: publishing sources, keywords and notes,
+  answering Kad requests, and seeding are not implemented. A Kad lookup can
+  take tens of seconds on a lossy network.
 - Server-connection obfuscation is used only when `server.met` advertises an
   obfuscation port. Manually configured `servers` entries are connected
   plainly.

@@ -290,9 +290,11 @@ HTTPS URLs also accept `/tree/<rev>`, `/blob/<rev>/<path>` and
 - Servers come from `[ed2k]` configuration (`servers` / `server_list`) and are
   never bundled. `shaul ed2k add-server` and `shaul ed2k update-serverlist`
   manage the list explicitly.
-- IPv4 only. LowID peers are reached through server callbacks when a reachable
-  listen port is configured; peer TCP streams support eMule CryptLayer
-  obfuscation when SX2 supplies the peer's user hash. Servers advertising
+- IPv4 and IPv6 peers and configured servers are dialled directly. Link sources
+  may use `[2001:db8::1]:4662`, and IPv6 server links and `servers` entries are
+  accepted. LowID callbacks, SX2 source exchange, `server.met` entries and Kad
+  remain IPv4-only. Peer TCP streams support eMule CryptLayer obfuscation when
+  SX2 supplies the peer's user hash. Servers advertising
   `ST_TCPPORTOBFUSCATION` are reached with eMule's 768-bit Diffie-Hellman
   handshake, and configured servers are also queried for sources over UDP.
 - Query-only Kad (the Kademlia DHT): loads an eMule `nodes.dat` (v1/v2/v3)
@@ -300,7 +302,7 @@ HTTPS URLs also accept `/tree/<rev>`, `/blob/<rev>/<path>` and
   closest nodes for sources. Outgoing requests use Kad2 UDP obfuscation and
   compressed Kad responses are accepted. Kad is never written to: sources,
   keywords, notes and request answers are not published. Compression of file
-  data and IPv6 are not implemented.
+  data is not implemented.
 
 ### Integrity and post-processing
 

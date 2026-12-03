@@ -1,6 +1,6 @@
 //! Parsing of `ed2k://` file, server and server-list links.
 
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 
 use thiserror::Error;
@@ -35,14 +35,14 @@ pub struct Ed2kFile {
     /// Optional MD4 part hashes carried by a `p=` field.
     pub part_hashes: Vec<Ed2kHash>,
     /// Optional initial peer addresses carried by a `sources,` field.
-    pub sources: Vec<SocketAddrV4>,
+    pub sources: Vec<SocketAddr>,
 }
 
 /// A parsed `ed2k://|server|...|...|/` link.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ed2kServer {
     /// Server address and port.
-    pub address: SocketAddrV4,
+    pub address: SocketAddr,
 }
 
 /// Errors produced while parsing `ed2k://` links.
@@ -61,10 +61,6 @@ pub enum LinkError {
     /// A hash field was malformed.
     #[error("invalid hash in ed2k link: {0}")]
     Hash(#[from] HashError),
-    /// An IPv6 address appeared in a protocol that is IPv4-only in this
-    /// implementation.
-    #[error("IPv6 is not supported in ed2k links: {0}")]
-    Ipv6Unsupported(String),
 }
 
 /// Parses an `ed2k://` link into its file, server or server-list form.
@@ -195,21 +191,18 @@ fn normalize_part_hashes(mut hashes: Vec<Ed2kHash>, size: u64) -> Result<Vec<Ed2
     )))
 }
 
-fn parse_sources(value: &str) -> Result<Vec<SocketAddrV4>, LinkError> {
+fn parse_sources(value: &str) -> Result<Vec<SocketAddr>, LinkError> {
     if value.is_empty() {
         return Err(LinkError::Malformed("empty source list".to_string()));
     }
     value.split(',').map(parse_source).collect()
 }
 
-fn parse_source(token: &str) -> Result<SocketAddrV4, LinkError> {
+fn parse_source(token: &str) -> Result<SocketAddr, LinkError> {
     if token.is_empty() {
         return Err(LinkError::Malformed("empty source address".to_string()));
     }
-    if token.starts_with('[') || token.matches(':').count() > 1 {
-        return Err(LinkError::Ipv6Unsupported(token.to_string()));
-    }
-    let address = SocketAddrV4::from_str(token)
+    let address = SocketAddr::from_str(token)
         .map_err(|_| LinkError::Malformed(format!("invalid source address {token:?}")))?;
     if address.port() == 0 {
         return Err(LinkError::Malformed(format!(
@@ -225,7 +218,7 @@ fn parse_server(tokens: &[&str]) -> Result<Ed2kLink, LinkError> {
             "server link needs an address and a port".to_string(),
         ));
     }
-    let ip = parse_ipv4(tokens[1])?;
+    let ip = parse_ip(tokens[1])?;
     let port = tokens[2]
         .parse::<u16>()
         .map_err(|_| LinkError::Malformed(format!("invalid server port {:?}", tokens[2])))?;
@@ -235,16 +228,16 @@ fn parse_server(tokens: &[&str]) -> Result<Ed2kLink, LinkError> {
         ));
     }
     Ok(Ed2kLink::Server(Ed2kServer {
-        address: SocketAddrV4::new(ip, port),
+        address: SocketAddr::new(ip, port),
     }))
 }
 
-fn parse_ipv4(raw: &str) -> Result<Ipv4Addr, LinkError> {
-    if raw.starts_with('[') || raw.contains(':') {
-        return Err(LinkError::Ipv6Unsupported(raw.to_string()));
-    }
-    Ipv4Addr::from_str(raw)
-        .map_err(|_| LinkError::Malformed(format!("invalid IPv4 address {raw:?}")))
+fn parse_ip(raw: &str) -> Result<IpAddr, LinkError> {
+    let raw = raw
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(raw);
+    IpAddr::from_str(raw).map_err(|_| LinkError::Malformed(format!("invalid IP address {raw:?}")))
 }
 
 fn parse_server_list(tokens: &[&str]) -> Result<Ed2kLink, LinkError> {
@@ -258,7 +251,7 @@ fn parse_server_list(tokens: &[&str]) -> Result<Ed2kLink, LinkError> {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{Ipv4Addr, SocketAddrV4};
+    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
     use super::*;
     use crate::hash::{Ed2kHash, MAX_FILE_SIZE, PART_SIZE};
@@ -374,8 +367,8 @@ mod tests {
         assert_eq!(
             file(link).sources,
             vec![
-                SocketAddrV4::new(Ipv4Addr::new(1, 2, 3, 4), 4662),
-                SocketAddrV4::new(Ipv4Addr::new(5, 6, 7, 8), 5000)
+                SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(1, 2, 3, 4), 4662)),
+                SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(5, 6, 7, 8), 5000))
             ]
         );
     }
@@ -388,7 +381,10 @@ mod tests {
         .unwrap();
         assert_eq!(
             file(link).sources,
-            vec![SocketAddrV4::new(Ipv4Addr::new(1, 2, 3, 4), 4662)]
+            vec![SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::new(1, 2, 3, 4),
+                4662
+            ))]
         );
     }
 
@@ -402,9 +398,12 @@ mod tests {
     }
 
     #[test]
-    fn rejects_ipv6_sources() {
+    fn parses_ipv6_sources() {
         let link = format!("ed2k://|file|example.bin|1|{HASH}|sources,[2001:db8::1]:4662|/");
-        assert!(matches!(parse(&link), Err(LinkError::Ipv6Unsupported(_))));
+        assert_eq!(
+            file(parse(&link).unwrap()).sources,
+            vec![SocketAddr::from_str("[2001:db8::1]:4662").unwrap()]
+        );
     }
 
     #[test]
@@ -413,15 +412,20 @@ mod tests {
         assert_eq!(
             link,
             Ed2kLink::Server(Ed2kServer {
-                address: SocketAddrV4::new(Ipv4Addr::new(176, 123, 5, 89), 4661)
+                address: SocketAddrV4::new(Ipv4Addr::new(176, 123, 5, 89), 4661).into()
             })
         );
     }
 
     #[test]
-    fn rejects_ipv6_server_links() {
+    fn parses_ipv6_server_links() {
         let link = "ed2k://|server|[2001:db8::1]|4661|/";
-        assert!(matches!(parse(link), Err(LinkError::Ipv6Unsupported(_))));
+        assert_eq!(
+            parse(link).unwrap(),
+            Ed2kLink::Server(Ed2kServer {
+                address: SocketAddr::from_str("[2001:db8::1]:4661").unwrap()
+            })
+        );
     }
 
     #[test]

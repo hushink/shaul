@@ -1,7 +1,7 @@
 //! ED2K peer TCP session for downloading file ranges.
 
 use std::io;
-use std::net::{SocketAddr, SocketAddrV4};
+use std::net::SocketAddr;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -91,7 +91,7 @@ pub struct PeerSession {
 impl PeerSession {
     /// Connects to `address` without sending a hello yet.
     pub async fn connect(
-        address: SocketAddrV4,
+        address: impl Into<SocketAddr>,
         config: PeerSessionConfig,
     ) -> Result<Self, PeerError> {
         Self::connect_with_proxy(address, config, None, &[]).await
@@ -100,18 +100,16 @@ impl PeerSession {
     /// Connects to `address`, optionally through `proxy`, without sending a
     /// hello yet.
     pub async fn connect_with_proxy(
-        address: SocketAddrV4,
+        address: impl Into<SocketAddr>,
         config: PeerSessionConfig,
         proxy: Option<&Url>,
         no_proxy: &[String],
     ) -> Result<Self, PeerError> {
+        let address = address.into();
         let stream = if proxy.is_none() {
-            timeout(
-                config.connect_timeout,
-                TcpStream::connect(SocketAddr::V4(address)),
-            )
-            .await
-            .map_err(|_| PeerError::Timeout("connecting to the peer"))??
+            timeout(config.connect_timeout, TcpStream::connect(address))
+                .await
+                .map_err(|_| PeerError::Timeout("connecting to the peer"))??
         } else {
             timeout(
                 config.connect_timeout,
@@ -641,6 +639,30 @@ mod tests {
             handler(stream).await;
         });
         (address, handle)
+    }
+
+    #[tokio::test]
+    async fn connects_to_an_ipv6_peer() {
+        let Ok(listener) = TcpListener::bind("[::1]:0").await else {
+            return;
+        };
+        let address = listener.local_addr().unwrap();
+        let mock = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let hello = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(hello.opcode, opcode::HELLO);
+            wire::write_packet(&mut stream, &build_hello_answer(&hello_answer()).unwrap())
+                .await
+                .unwrap();
+            let info = wire::read_packet(&mut stream).await.unwrap();
+            assert_eq!(info.opcode, opcode::EMULE_INFO);
+        });
+
+        let mut session = PeerSession::connect(address, config([9_u8; 16]))
+            .await
+            .unwrap();
+        session.handshake().await.unwrap();
+        mock.await.unwrap();
     }
 
     #[tokio::test]

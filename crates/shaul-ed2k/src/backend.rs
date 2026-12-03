@@ -1,7 +1,7 @@
 //! ED2K download backend for shaul.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::SocketAddrV4;
+use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -54,13 +54,13 @@ const MAX_ED2K_SOURCES: usize = 512;
 /// A directly dialable peer, optionally with the SX2 data needed to obfuscate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct DirectSource {
-    address: SocketAddrV4,
+    address: SocketAddr,
     user_hash: Option<[u8; 16]>,
     crypt_options: Option<u8>,
 }
 
 impl DirectSource {
-    fn plain(address: SocketAddrV4) -> Self {
+    fn plain(address: SocketAddr) -> Self {
         Self {
             address,
             user_hash: None,
@@ -72,7 +72,7 @@ impl DirectSource {
 /// A configured server with its optional TCP obfuscation port.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ConfiguredServer {
-    address: SocketAddrV4,
+    address: SocketAddr,
     obfuscation_port: Option<u16>,
 }
 
@@ -80,7 +80,7 @@ struct ConfiguredServer {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct LowIdSource {
     client_id: u32,
-    server: SocketAddrV4,
+    server: SocketAddr,
 }
 
 impl LowIdSource {
@@ -156,7 +156,7 @@ impl Ed2kBackend {
         let mut servers = Vec::new();
         let mut seen = HashMap::new();
         for raw in &self.config.servers {
-            match SocketAddrV4::from_str(raw.trim()) {
+            match SocketAddr::from_str(raw.trim()) {
                 Ok(address) => {
                     if let std::collections::hash_map::Entry::Vacant(slot) = seen.entry(address) {
                         slot.insert(servers.len());
@@ -176,7 +176,7 @@ impl Ed2kBackend {
             match read_server_met_details(path) {
                 Ok(entries) => {
                     for details in entries {
-                        let address = details.entry.address;
+                        let address: SocketAddr = details.entry.address.into();
                         if let Some(index) = seen.get(&address).copied() {
                             if servers[index].obfuscation_port.is_none() {
                                 servers[index].obfuscation_port = details.obfuscation_port;
@@ -211,7 +211,7 @@ impl Ed2kBackend {
         &self,
         metadata: &Ed2kMetadata,
         sources: &mut Vec<DirectSource>,
-        seen: &mut HashSet<SocketAddrV4>,
+        seen: &mut HashSet<SocketAddr>,
     ) {
         if !self.kad_configured() {
             return;
@@ -268,7 +268,7 @@ impl Ed2kBackend {
         {
             Ok(found) => {
                 for source in found {
-                    let address = source.tcp_addr();
+                    let address: SocketAddr = source.tcp_addr().into();
                     if address.port() != 0 && seen.insert(address) {
                         sources.push(DirectSource::plain(address));
                     }
@@ -340,6 +340,7 @@ impl Ed2kBackend {
                     Ok(entries) => {
                         for entry in entries {
                             if let Some(address) = entry.socket_addr() {
+                                let address: SocketAddr = address.into();
                                 if address.port() != 0 && seen.insert(address) {
                                     sources.push(DirectSource::plain(address));
                                 }
@@ -397,17 +398,15 @@ impl Ed2kBackend {
 
     async fn query_server(
         &self,
-        server: SocketAddrV4,
+        server: SocketAddr,
         obfuscation_port: Option<u16>,
         metadata: &Ed2kMetadata,
         options: &ResolvedOptions,
     ) -> Result<(Vec<DirectSource>, Vec<LowIdSource>)> {
         let obfuscated = self.config.server_obfuscation && obfuscation_port.is_some();
         let mut session = if obfuscated {
-            let connect_address = SocketAddrV4::new(
-                *server.ip(),
-                obfuscation_port.expect("checked obfuscation port"),
-            );
+            let connect_address =
+                with_port(server, obfuscation_port.expect("checked obfuscation port"));
             tracing::debug!(%server, %connect_address, "connecting to the ED2K server obfuscation port");
             ServerSession::connect_with_proxy_obfuscated(
                 connect_address,
@@ -439,7 +438,7 @@ impl Ed2kBackend {
         for entry in entries {
             if let Some(address) = entry.socket_addr() {
                 if address.port() != 0 {
-                    direct.push(DirectSource::plain(address));
+                    direct.push(DirectSource::plain(address.into()));
                 }
             } else {
                 low.push(LowIdSource {
@@ -965,8 +964,7 @@ impl DownloadBackend for Ed2kBackend {
             .collect_sources(&metadata, &request.options, &request.cancel)
             .await?;
         let mut sources: VecDeque<DirectSource> = direct_sources.into();
-        let mut known: HashSet<SocketAddrV4> =
-            sources.iter().map(|source| source.address).collect();
+        let mut known: HashSet<SocketAddr> = sources.iter().map(|source| source.address).collect();
         let mut low_sources: VecDeque<LowIdSource> = low_sources.into();
         let mut known_low: HashSet<LowIdSource> = low_sources.iter().copied().collect();
         let source_sink = SourceSink::default();
@@ -1183,7 +1181,7 @@ fn enqueue_discovered_sources(
     sink: &SourceSink,
     file_hash: &[u8; 16],
     sources: &mut VecDeque<DirectSource>,
-    known: &mut HashSet<SocketAddrV4>,
+    known: &mut HashSet<SocketAddr>,
     low_sources: &mut VecDeque<LowIdSource>,
     known_low: &mut HashSet<LowIdSource>,
 ) {
@@ -1193,6 +1191,7 @@ fn enqueue_discovered_sources(
         }
         for entry in answer.sources {
             if let Some(address) = entry.socket_addr() {
+                let address: SocketAddr = address.into();
                 if address.port() == 0 || known.len() >= MAX_ED2K_SOURCES {
                     continue;
                 }
@@ -1214,7 +1213,7 @@ fn enqueue_discovered_sources(
             };
             let low = LowIdSource {
                 client_id: entry.client_id,
-                server,
+                server: server.into(),
             };
             if known_low.insert(low) {
                 tracing::debug!(
@@ -1315,10 +1314,19 @@ fn backend_error(message: String) -> Error {
     Error::Backend(message)
 }
 
+fn with_port(address: SocketAddr, port: u16) -> SocketAddr {
+    match address {
+        SocketAddr::V4(address) => SocketAddrV4::new(*address.ip(), port).into(),
+        SocketAddr::V6(address) => {
+            SocketAddrV6::new(*address.ip(), port, address.flowinfo(), address.scope_id()).into()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1336,7 +1344,9 @@ mod tests {
     use crate::aich;
     use crate::hash::{BLOCK_SIZE, PART_SIZE, hash_bytes, md4_bytes, part_count};
     use crate::kad::kad_target;
-    use crate::parser::{META_AICH, META_HASH, META_NAME, META_PART_HASHES, META_SIZE};
+    use crate::parser::{
+        META_AICH, META_HASH, META_NAME, META_PART_HASHES, META_SIZE, META_SOURCES,
+    };
     use crate::protocol::{
         EmuleInfo, Hello, HelloAnswer, build_emule_info, build_hello, build_hello_answer,
     };
@@ -1922,7 +1932,7 @@ mod tests {
     #[test]
     fn only_obfuscates_sources_that_advertise_support() {
         let source = DirectSource {
-            address: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4662),
+            address: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4662)),
             user_hash: Some([0x42; 16]),
             crypt_options: Some(0x03),
         };
@@ -1988,10 +1998,9 @@ mod tests {
             .unwrap();
         assert_eq!(
             direct,
-            vec![DirectSource::plain(SocketAddrV4::new(
-                Ipv4Addr::new(10, 0, 0, 1),
-                4662
-            ))]
+            vec![DirectSource::plain(
+                SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 4662).into()
+            )]
         );
         assert!(low.is_empty());
         responder.await.unwrap();
@@ -2049,6 +2058,45 @@ mod tests {
     }
 
     #[test]
+    fn accepts_ipv6_server_addresses() {
+        let backend = Ed2kBackend::new(&Ed2kConfig::builder().servers(["[::1]:4661"]).build());
+        let servers = backend.configured_servers();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(
+            servers[0].address,
+            SocketAddr::from((Ipv6Addr::LOCALHOST, 4661))
+        );
+    }
+
+    #[tokio::test]
+    async fn collects_an_ipv6_source_from_link_metadata() {
+        let data: Vec<u8> = (0..1000).map(|index| (index % 251) as u8).collect();
+        let mut resource = resource(&data);
+        resource
+            .metadata
+            .insert(META_SOURCES.to_string(), "[::1]:4662".to_string());
+        let metadata = parse_metadata(&resource.metadata).unwrap();
+
+        let backend = Ed2kBackend::new(&Ed2kConfig::builder().kad(false).build());
+        let core = CoreConfig::default();
+        let options = core
+            .resolve(Path::new("."), &TaskOptions::default())
+            .unwrap();
+        let (direct, low) = backend
+            .collect_sources(&metadata, &options, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            direct,
+            vec![DirectSource::plain(SocketAddr::from((
+                Ipv6Addr::LOCALHOST,
+                4662
+            )))]
+        );
+        assert!(low.is_empty());
+    }
+
+    #[test]
     fn reads_server_obfuscation_ports_from_the_server_list() {
         let directory = tempdir().unwrap();
         let path = directory.path().join("server.met");
@@ -2068,7 +2116,7 @@ mod tests {
         assert_eq!(servers.len(), 1);
         assert_eq!(
             servers[0].address,
-            SocketAddrV4::new(Ipv4Addr::new(1, 2, 3, 4), 4661)
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(1, 2, 3, 4), 4661))
         );
         assert_eq!(servers[0].obfuscation_port, Some(5000));
     }
@@ -2132,7 +2180,9 @@ mod tests {
 
         assert_eq!(
             direct,
-            vec![DirectSource::plain(SocketAddrV4::new(source_ip, 4662))]
+            vec![DirectSource::plain(
+                SocketAddrV4::new(source_ip, 4662).into()
+            )]
         );
         assert!(low.is_empty());
     }
@@ -2675,7 +2725,7 @@ mod tests {
         backend
             .download_from_peer(
                 DirectSource {
-                    address,
+                    address: address.into(),
                     user_hash: Some(target_user_hash),
                     crypt_options: Some(0x01),
                 },
