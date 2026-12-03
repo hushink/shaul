@@ -249,7 +249,8 @@ DASH 链接用 `--include`/`--exclude` 选择变体或 Representation。
 - 静态多 Period 清单在 MIME/codecs 一致、且所有 Period 都没有 init 或使用
   同一 init 时按顺序拼接；公共 init 只写一次。Period 互不兼容时，可用
   `--period <id|1 起始索引>` 只下载其中一个 Period（视频和，在启用
-  `--mux-audio` 时的同一 Period 音轨）；跨 Period 转封装尚未实现。
+  `--mux-audio` 时的同一 Period 音轨），或用 `--remux-periods` 分别下载
+  每个 Period，再通过外部 `ffmpeg` 流拷贝拼接。
 - 独立音频 AdaptationSet 可通过外部 `ffmpeg` 以 `--mux-audio` 混流；
   `--audio-include`/`--audio-exclude` 用于选择音轨。
 - 动态（直播）清单在 `SegmentTemplate` + `SegmentTimeline`，或
@@ -258,8 +259,8 @@ DASH 链接用 `--include`/`--exclude` 选择变体或 Representation。
   轮询、按 presentation time 去重，达到上限、清单变为静态或 Period 结束时
   停止。constant-duration 录制从 live edge 开始，用 `publishTime`（缺失时用
   本机时钟）计算可用窗口。动态录制不支持续传。
-- 暂不支持 DRM（`ContentProtection`）、init/MIME/codecs 不一致的多 Period 跨
-  Period 转封装、`availabilityTimeOffset` 与低延迟分块，以及字幕。
+- 暂不支持 DRM（`ContentProtection`）、无法用 ffmpeg 流拷贝拼接而必须转码的
+  Period codecs、`availabilityTimeOffset` 与低延迟分块，以及字幕。
 
 ### ED2K
 

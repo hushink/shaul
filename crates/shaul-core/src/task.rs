@@ -214,6 +214,11 @@ pub struct TaskOptions {
     /// multi-Period manifest instead of downloading all of them.
     #[serde(default)]
     pub period: Option<String>,
+    /// Allow static DASH Periods with different initialization segments,
+    /// MIME types or codecs to be downloaded separately and remuxed with an
+    /// external `ffmpeg`.
+    #[serde(default)]
+    pub remux_periods: Option<bool>,
     /// Mux a separate HLS/DASH audio rendition into the video output with an
     /// external `ffmpeg`.
     #[serde(default)]

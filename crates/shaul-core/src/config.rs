@@ -219,6 +219,8 @@ pub struct ResolvedOptions {
     pub live_segments: Option<usize>,
     /// DASH Period id or 1-based index selecting a single Period.
     pub period: Option<String>,
+    /// Whether incompatible static DASH Periods may be remuxed with ffmpeg.
+    pub remux_periods: bool,
     /// Whether to mux a separate HLS/DASH audio rendition with ffmpeg.
     pub mux_audio: bool,
     /// Effective checksum verification policy.
@@ -387,6 +389,7 @@ impl CoreConfig {
             live_duration_secs: options.live_duration_secs,
             live_segments: options.live_segments,
             period: options.period.clone(),
+            remux_periods: options.remux_periods.unwrap_or(false),
             mux_audio: options.mux_audio.unwrap_or(false),
             verify: options.verify.unwrap_or(self.download.verify),
             checksum: options.checksum.clone(),
@@ -841,6 +844,22 @@ mod tests {
         };
         let resolved = config.resolve(Path::new("."), &options).unwrap();
         assert_eq!(resolved.period.as_deref(), Some("p2"));
+    }
+
+    #[test]
+    fn resolves_period_remux_opt_in() {
+        let config = CoreConfig::default();
+        let resolved = config
+            .resolve(Path::new("."), &TaskOptions::default())
+            .unwrap();
+        assert!(!resolved.remux_periods);
+
+        let options = TaskOptions {
+            remux_periods: Some(true),
+            ..TaskOptions::default()
+        };
+        let resolved = config.resolve(Path::new("."), &options).unwrap();
+        assert!(resolved.remux_periods);
     }
 
     #[test]

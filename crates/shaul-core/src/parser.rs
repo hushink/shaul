@@ -24,6 +24,8 @@ pub struct ParseOptions {
     pub exclude: Vec<String>,
     /// DASH Period id or 1-based index.
     pub period: Option<String>,
+    /// Allow incompatible static DASH Periods to be remuxed.
+    pub remux_periods: bool,
     /// Glob patterns selecting an HLS/DASH audio rendition.
     pub audio_include: Vec<String>,
     /// Glob patterns excluding HLS/DASH audio renditions.

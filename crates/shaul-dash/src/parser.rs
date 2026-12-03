@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::client::DashClient;
-use crate::mpd::DashManifest;
+use crate::mpd::{DashManifest, ManifestSelection};
 
 /// Protocol identifier stored in [`ResourceKind::Custom`] for DASH resources.
 pub const DASH_PROTOCOL: &str = "dash";
@@ -71,23 +71,37 @@ impl LinkParser for DashParser {
                 "DASH Period selection is not supported for live manifests".to_string(),
             ));
         }
-        let selected = match period {
-            Some(index) => manifest.select_in_period(
-                index,
-                None,
+        let selection = match period {
+            Some(index) => ManifestSelection {
+                representation: manifest.select_in_period(
+                    index,
+                    None,
+                    &options.include,
+                    &options.exclude,
+                    None,
+                )?,
+                requires_remux: false,
+            },
+            None => manifest.select_with_remux(
                 &options.include,
                 &options.exclude,
-                None,
+                options.remux_periods,
             )?,
-            None => manifest.select(&options.include, &options.exclude)?,
         };
+        let selected = &selection.representation;
         let audio = match period {
             Some(index) => manifest.select_audio_in_period(
                 index,
                 &options.audio_include,
                 &options.audio_exclude,
             )?,
-            None => manifest.select_audio(&options.audio_include, &options.audio_exclude)?,
+            None => manifest
+                .select_audio_with_remux(
+                    &options.audio_include,
+                    &options.audio_exclude,
+                    options.remux_periods,
+                )?
+                .map(|selection| selection.representation),
         };
 
         let mut metadata = BTreeMap::new();

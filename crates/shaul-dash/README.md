@@ -49,6 +49,14 @@ $ shaul download https://example.com/video/manifest.mpd --period p2
 $ shaul download https://example.com/video/manifest.mpd --period 2
 ```
 
+When the Periods use different initialization segments, MIME types or codecs,
+`--remux-periods` downloads each Period separately and joins them with an
+external `ffmpeg` stream copy:
+
+```console
+$ shaul download https://example.com/video/manifest.mpd --remux-periods
+```
+
 `DashParser` and `DashBackend` can also be registered in a custom router. The
 backend is protocol-isolated: `shaul-core` does not depend on DASH.
 
@@ -63,7 +71,9 @@ backend is protocol-isolated: `shaul-core` does not depend on DASH.
   initialization segment in every Period. The common init is written once.
   When the Periods are incompatible, `--period <id|1-based index>` downloads
   only one Period; `--mux-audio` then selects audio from that same Period.
-  Period selection is not supported for live captures
+  Alternatively, `--remux-periods` (or `TaskOptions::remux_periods`) downloads
+  each Period into its own temp directory and joins them with an external
+  `ffmpeg` stream copy. Period selection is not supported for live captures
 - `SegmentTemplate` with `$Number$`, `$Time$`, `$RepresentationID$`,
   `$Bandwidth$`, `%0Nd` formatting, constant `duration`, `endNumber` or
   `SegmentTimeline` (non-negative repeat counts)
@@ -100,8 +110,8 @@ These items are not implemented and do not change the currently supported
 behavior. DASH-specific follow-ups are tracked here instead of the project
 roadmap:
 
-- Static Periods with different initialization segments, MIME types or codecs
-  (these need remuxing; `--period` selects one Period without remuxing)
+- Transcoding Periods whose codecs cannot be joined with an ffmpeg stream copy
+  (`--remux-periods` only copies streams; it does not re-encode)
 - `availabilityTimeOffset`, low-latency chunked delivery and DVR-window start
   selection
 - DRM (`ContentProtection`, CENC) and `xlink:href`
@@ -122,6 +132,10 @@ The output extension is `.webm` for WebM representations, otherwise `.mp4`.
   through `<output>.shaul.part`; the temporary directory is removed on success.
   `shaul clean --orphans` removes the directory (and the concatenation
   `.part`) left by completed or cancelled tasks.
+- With `--remux-periods`, each static Period is downloaded into
+  `<output>.shaul.dash.parts/period-NNNNN/` (audio in
+  `period-NNNNN.audio/`), materialized as `period-NNNNN.<ext>`, and joined by
+  ffmpeg into the final output.
 - Cross-origin manifest and segment URLs have sensitive headers stripped unless
   `allow_cross_origin_auth` is enabled.
 - A video-only representation will produce a video-only output when the

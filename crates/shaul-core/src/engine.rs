@@ -146,6 +146,7 @@ impl DownloadEngine {
             include: options.include.clone(),
             exclude: options.exclude.clone(),
             period: options.period.clone(),
+            remux_periods: options.remux_periods.unwrap_or(false),
             audio_include: options.audio_include.clone(),
             audio_exclude: options.audio_exclude.clone(),
         };

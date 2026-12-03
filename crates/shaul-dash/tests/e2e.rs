@@ -775,6 +775,27 @@ async fn rejects_an_unknown_period_selector() {
 }
 
 #[tokio::test]
+async fn accepts_incompatible_periods_when_remuxing_is_enabled() {
+    let server = DashServer::spawn(None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let engine = engine(&config);
+
+    let task = engine
+        .add(
+            Link::new(server.url("/multi-different-init.mpd")).unwrap(),
+            config.download.dir.clone(),
+            TaskOptions {
+                remux_periods: Some(true),
+                ..TaskOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(task.state, TaskState::Pending);
+}
+
+#[tokio::test]
 async fn rejects_period_selection_for_live_manifests() {
     let server = LiveDashServer::spawn().await;
     let dir = tempfile::tempdir().unwrap();

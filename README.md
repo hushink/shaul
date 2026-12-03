@@ -265,8 +265,9 @@ HTTPS URLs also accept `/tree/<rev>`, `/blob/<rev>/<path>` and
   Periods must share MIME/codecs and either have no initialization segment or
   the same initialization segment. The common init is written once. When the
   Periods are incompatible, `--period <id|1-based index>` downloads one Period
-  (video and, with `--mux-audio`, audio from that same Period); cross-Period
-  remuxing is not implemented.
+  (video and, with `--mux-audio`, audio from that same Period), or
+  `--remux-periods` downloads each Period separately and joins them with an
+  external `ffmpeg` stream copy.
 - Separate audio AdaptationSets can be muxed with `--mux-audio` through an
   external `ffmpeg`; `--audio-include`/`--audio-exclude` select the rendition.
 - Dynamic (live) manifests can be recorded with `--live-duration` or
@@ -276,8 +277,8 @@ HTTPS URLs also accept `/tree/<rev>`, `/blob/<rev>/<path>` and
   at the limit, when the MPD becomes static, or when the Period ends.
   Constant-duration captures start at the live edge and use `publishTime` (or
   the local clock) to compute availability. Dynamic captures are not resumable.
-- DRM (`ContentProtection`), cross-Period remuxing for manifests with different
-  init segments/MIME/codecs, `availabilityTimeOffset` and low-latency chunked
+- DRM (`ContentProtection`), transcoding Period codecs that cannot be joined
+  with an ffmpeg stream copy, `availabilityTimeOffset` and low-latency chunked
   delivery, and subtitles are not supported yet.
 
 ### ED2K

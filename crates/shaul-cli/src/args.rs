@@ -192,6 +192,10 @@ pub struct DownloadArgs {
     #[arg(long, value_name = "ID|INDEX")]
     pub period: Option<String>,
 
+    /// Remux static DASH Periods with different init/MIME/codecs via ffmpeg
+    #[arg(long)]
+    pub remux_periods: bool,
+
     /// Require checksum verification (fails if no checksum is known)
     #[arg(long, conflicts_with = "no_verify")]
     pub verify: bool,
@@ -321,6 +325,10 @@ pub struct InfoArgs {
     /// DASH Period id or 1-based index
     #[arg(long, value_name = "ID|INDEX")]
     pub period: Option<String>,
+
+    /// Allow incompatible static DASH Periods to be remuxed
+    #[arg(long)]
+    pub remux_periods: bool,
 
     /// Include glob for HLS/DASH audio renditions (repeatable)
     #[arg(long)]
@@ -593,6 +601,7 @@ impl DownloadArgs {
             live_duration_secs,
             live_segments,
             period: self.period.clone(),
+            remux_periods: self.remux_periods.then_some(true),
             mux_audio: self.mux_audio.then_some(true),
             verify,
             checksum,
@@ -627,6 +636,7 @@ impl InfoArgs {
             include: self.include.clone(),
             exclude: self.exclude.clone(),
             period: self.period.clone(),
+            remux_periods: self.remux_periods,
             audio_include: self.audio_include.clone(),
             audio_exclude: self.audio_exclude.clone(),
         })

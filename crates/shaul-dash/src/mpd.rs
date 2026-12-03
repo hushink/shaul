@@ -87,6 +87,19 @@ pub struct SelectedRepresentation {
     pub parts: Vec<RepresentationPart>,
 }
 
+/// A manifest selection and whether its static Periods can be concatenated
+/// directly.
+#[derive(Clone, Debug)]
+pub struct ManifestSelection {
+    /// Selected representation. For static multi-Period manifests,
+    /// `parts` carries each Period's initialization and media segments.
+    pub representation: SelectedRepresentation,
+    /// True when the static Periods use different initialization segments,
+    /// MIME types or codecs and must be materialized separately before an
+    /// external remux.
+    pub requires_remux: bool,
+}
+
 /// One Period's initialization and media segments within a selected
 /// representation.
 #[derive(Clone, Debug)]
@@ -401,7 +414,21 @@ impl DashManifest {
     /// prefer the first Period's representation id when it is available, and
     /// require compatible MIME/codecs and identical initialization segments.
     pub fn select(&self, include: &[String], exclude: &[String]) -> Result<SelectedRepresentation> {
-        self.select_with_category(include, exclude, None)
+        self.select_with_remux(include, exclude, false)
+            .map(|selection| selection.representation)
+    }
+
+    /// Selects the best representation. When `allow_remux` is true, static
+    /// Periods with different initialization segments, MIME types or codecs
+    /// are selected separately and [`ManifestSelection::requires_remux`] is
+    /// set instead of failing.
+    pub fn select_with_remux(
+        &self,
+        include: &[String],
+        exclude: &[String],
+        allow_remux: bool,
+    ) -> Result<ManifestSelection> {
+        self.select_with_category(include, exclude, None, allow_remux)
     }
 
     /// Selects the best audio Representation, or `None` when the manifest has
@@ -411,10 +438,23 @@ impl DashManifest {
         include: &[String],
         exclude: &[String],
     ) -> Result<Option<SelectedRepresentation>> {
+        Ok(self
+            .select_audio_with_remux(include, exclude, false)?
+            .map(|selection| selection.representation))
+    }
+
+    /// Selects the best audio Representation, allowing static Periods that
+    /// require remuxing when `allow_remux` is true.
+    pub fn select_audio_with_remux(
+        &self,
+        include: &[String],
+        exclude: &[String],
+        allow_remux: bool,
+    ) -> Result<Option<ManifestSelection>> {
         if !self.has_audio() {
             return Ok(None);
         }
-        self.select_with_category(include, exclude, Some(1))
+        self.select_with_category(include, exclude, Some(1), allow_remux)
             .map(Some)
     }
 
@@ -434,7 +474,8 @@ impl DashManifest {
         include: &[String],
         exclude: &[String],
         required_category: Option<u8>,
-    ) -> Result<SelectedRepresentation> {
+        allow_remux: bool,
+    ) -> Result<ManifestSelection> {
         let include = glob_set(include)?;
         let exclude = glob_set(exclude)?;
         if self.dynamic {
@@ -444,13 +485,16 @@ impl DashManifest {
             let period = &self.periods[index];
             let (set, representation) =
                 best_representation(period, &include, &exclude, None, required_category)?;
-            return resolve_selected(
-                self,
-                period,
-                set,
-                representation,
-                self.period_total_duration(index),
-            );
+            return Ok(ManifestSelection {
+                representation: resolve_selected(
+                    self,
+                    period,
+                    set,
+                    representation,
+                    self.period_total_duration(index),
+                )?,
+                requires_remux: false,
+            });
         }
 
         let mut parts = Vec::new();
@@ -460,6 +504,7 @@ impl DashManifest {
         let mut first: Option<SelectedRepresentation> = None;
         let mut selected_id: Option<String> = None;
         let mut total_segments = 0u64;
+        let mut requires_remux = false;
         for (index, period) in self.periods.iter().enumerate() {
             let (set, representation) = best_representation(
                 period,
@@ -482,35 +527,34 @@ impl DashManifest {
                 )));
             }
             if let Some(first) = &first {
-                if first.extension != resolved.extension {
-                    return Err(Error::Backend(
-                        "multi-period DASH MIME types differ between Periods".to_string(),
-                    ));
-                }
-                if let (Some(first), Some(next)) = (&first.mime_type, &resolved.mime_type)
+                let initialization_mismatch = match (&initialization, &resolved.initialization) {
+                    (None, None) => false,
+                    (Some(first), Some(next)) => first != next,
+                    _ => true,
+                };
+                let incompatible = if first.extension != resolved.extension {
+                    Some("multi-period DASH MIME types differ between Periods")
+                } else if let (Some(first), Some(next)) = (&first.mime_type, &resolved.mime_type)
                     && first != next
                 {
-                    return Err(Error::Backend(
-                        "multi-period DASH MIME types differ between Periods".to_string(),
-                    ));
-                }
-                if let (Some(first), Some(next)) = (&first.codecs, &resolved.codecs)
+                    Some("multi-period DASH MIME types differ between Periods")
+                } else if let (Some(first), Some(next)) = (&first.codecs, &resolved.codecs)
                     && first != next
                 {
-                    return Err(Error::Backend(
-                        "multi-period DASH codecs differ between Periods".to_string(),
-                    ));
-                }
-                match (&initialization, &resolved.initialization) {
-                    (None, None) => {}
-                    (Some(first), Some(next)) if first == next => {}
-                    _ => {
-                        return Err(Error::Backend(
-                            "multi-period DASH requires identical initialization segments \
-                             across Periods; different init segments require remuxing"
-                                .to_string(),
-                        ));
+                    Some("multi-period DASH codecs differ between Periods")
+                } else if initialization_mismatch {
+                    Some(
+                        "multi-period DASH requires identical initialization segments \
+                         across Periods; different init segments require remuxing",
+                    )
+                } else {
+                    None
+                };
+                if let Some(message) = incompatible {
+                    if !allow_remux {
+                        return Err(Error::Backend(message.to_string()));
                     }
+                    requires_remux = true;
                 }
             } else {
                 initialization = resolved.initialization.clone();
@@ -525,19 +569,26 @@ impl DashManifest {
             ids.push(resolved.id.clone());
         }
         let first = first.expect("a manifest always has at least one Period");
-        Ok(SelectedRepresentation {
-            id: ids.join("|"),
-            bandwidth: first.bandwidth,
-            mime_type: first.mime_type,
-            codecs: first.codecs,
-            lang: first.lang,
-            extension: first.extension,
-            live: false,
-            minimum_update_period_secs: None,
-            dynamic: None,
-            initialization,
-            segments,
-            parts,
+        if requires_remux {
+            // Each part keeps its own init; a single init must not be used.
+            initialization = None;
+        }
+        Ok(ManifestSelection {
+            representation: SelectedRepresentation {
+                id: ids.join("|"),
+                bandwidth: first.bandwidth,
+                mime_type: first.mime_type,
+                codecs: first.codecs,
+                lang: first.lang,
+                extension: first.extension,
+                live: false,
+                minimum_update_period_secs: None,
+                dynamic: None,
+                initialization,
+                segments,
+                parts,
+            },
+            requires_remux,
         })
     }
 
@@ -2175,6 +2226,134 @@ mod tests {
     }
 
     #[test]
+    fn selects_incompatible_static_periods_for_remuxing() {
+        let text = r#"<MPD type="static"><Period id="p1">
+          <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+            <SegmentTemplate media="p1-$Number$.m4s" initialization="a.mp4"
+                timescale="1000" startNumber="1">
+              <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation></AdaptationSet>
+        </Period><Period id="p2">
+          <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+            <SegmentTemplate media="p2-$Number$.m4s" initialization="b.mp4"
+                timescale="1000" startNumber="1">
+              <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation></AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        assert!(manifest.select(&[], &[]).is_err());
+        assert!(manifest.select_with_remux(&[], &[], false).is_err());
+
+        let outcome = manifest.select_with_remux(&[], &[], true).unwrap();
+        assert!(outcome.requires_remux);
+        let selected = outcome.representation;
+        assert_eq!(selected.parts.len(), 2);
+        assert_eq!(selected.segments.len(), 2);
+        assert!(selected.initialization.is_none());
+        assert_eq!(
+            selected.parts[0]
+                .initialization
+                .as_ref()
+                .unwrap()
+                .url
+                .as_str(),
+            "https://example.com/media/a.mp4"
+        );
+        assert_eq!(
+            selected.parts[1]
+                .initialization
+                .as_ref()
+                .unwrap()
+                .url
+                .as_str(),
+            "https://example.com/media/b.mp4"
+        );
+        assert_eq!(
+            selected.parts[1].segments[0].url.as_str(),
+            "https://example.com/media/p2-1.m4s"
+        );
+    }
+
+    #[test]
+    fn selects_compatible_static_periods_without_remuxing() {
+        let text = r#"<MPD type="static"><Period id="p1">
+          <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+            <SegmentTemplate media="p1-$Number$.m4s" initialization="init.mp4"
+                timescale="1000" startNumber="1">
+              <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation></AdaptationSet>
+        </Period><Period id="p2">
+          <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+            <SegmentTemplate media="p2-$Number$.m4s" initialization="init.mp4"
+                timescale="1000" startNumber="1">
+              <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation></AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        let outcome = manifest.select_with_remux(&[], &[], true).unwrap();
+        assert!(!outcome.requires_remux);
+        assert!(outcome.representation.initialization.is_some());
+        assert_eq!(outcome.representation.parts.len(), 2);
+    }
+
+    #[test]
+    fn selects_incompatible_audio_periods_for_remuxing() {
+        let text = r#"<MPD type="static"><Period id="p1">
+          <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+            <SegmentTemplate media="v-$Number$.m4s" initialization="v.mp4"
+                timescale="1000" startNumber="1">
+              <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation></AdaptationSet>
+          <AdaptationSet mimeType="audio/mp4"><Representation id="a" bandwidth="1">
+            <SegmentTemplate media="a1-$Number$.m4s" initialization="a1.mp4"
+                timescale="1000" startNumber="1">
+              <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation></AdaptationSet>
+        </Period><Period id="p2">
+          <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+            <SegmentTemplate media="v-$Number$.m4s" initialization="v.mp4"
+                timescale="1000" startNumber="1">
+              <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation></AdaptationSet>
+          <AdaptationSet mimeType="audio/mp4"><Representation id="a" bandwidth="1">
+            <SegmentTemplate media="a2-$Number$.m4s" initialization="a2.mp4"
+                timescale="1000" startNumber="1">
+              <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation></AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        assert!(manifest.select_audio(&[], &[]).is_err());
+        assert!(manifest.select_audio_with_remux(&[], &[], false).is_err());
+
+        let audio = manifest
+            .select_audio_with_remux(&[], &[], true)
+            .unwrap()
+            .unwrap();
+        assert!(audio.requires_remux);
+        assert_eq!(audio.representation.parts.len(), 2);
+        assert_eq!(
+            audio.representation.parts[1]
+                .initialization
+                .as_ref()
+                .unwrap()
+                .url
+                .as_str(),
+            "https://example.com/media/a2.mp4"
+        );
+
+        let video = manifest.select_with_remux(&[], &[], true).unwrap();
+        assert!(!video.requires_remux);
+    }
+
+    #[test]
     fn rejects_dynamic_multi_period_manifests() {
         let text = r#"<MPD type="dynamic"><Period/><Period/></MPD>"#;
         assert!(DashManifest::parse(&base(), text).is_err());
@@ -2307,7 +2486,12 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(first.id, "a1");
-        assert!(manifest.select_audio_in_period(1, &[], &[]).unwrap().is_none());
+        assert!(
+            manifest
+                .select_audio_in_period(1, &[], &[])
+                .unwrap()
+                .is_none()
+        );
         assert!(manifest.select_audio_in_period(2, &[], &[]).is_err());
     }
 

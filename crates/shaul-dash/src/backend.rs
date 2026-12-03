@@ -25,7 +25,8 @@ use url::Url;
 
 use crate::client::DashClient;
 use crate::mpd::{
-    DashManifest, PeriodKey, SegmentRef, SegmentTiming, SelectedRepresentation, fingerprint,
+    DashManifest, ManifestSelection, PeriodKey, SegmentRef, SegmentTiming, SelectedRepresentation,
+    fingerprint,
 };
 use crate::parser::DASH_PROTOCOL;
 use crate::remux::{FfmpegRemuxer, Remuxer};
@@ -193,11 +194,12 @@ impl DashBackend {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn download_audio_track(
+    async fn download_track(
         &self,
         request: &DownloadRequest,
         trust_origin: &Url,
-        selected: &SelectedRepresentation,
+        initialization: Option<&SegmentRef>,
+        segments: &[SegmentRef],
         temp_dir: &Path,
         completed: &[usize],
         progress: &Arc<AtomicU64>,
@@ -205,15 +207,12 @@ impl DashBackend {
         relative: &str,
         segment_events: &EventSink,
     ) -> Result<()> {
-        let init_path = selected
-            .initialization
-            .as_ref()
-            .map(|_| temp_dir.join(INIT_NAME));
+        let init_path = initialization.map(|_| temp_dir.join(INIT_NAME));
         let init_done = match &init_path {
             Some(path) => tokio::fs::try_exists(path).await.unwrap_or(false),
             None => true,
         };
-        if let Some(init) = &selected.initialization
+        if let Some(init) = initialization
             && !init_done
         {
             let options = options_for_origin(&request.options, trust_origin, &init.url);
@@ -232,7 +231,7 @@ impl DashBackend {
             writer.lock().await.save_progress(request, current).await?;
         }
 
-        let pending: Vec<usize> = (0..selected.segments.len())
+        let pending: Vec<usize> = (0..segments.len())
             .filter(|index| !completed.contains(index))
             .collect();
         if pending.is_empty() {
@@ -246,7 +245,6 @@ impl DashBackend {
         let progress = progress.clone();
         let relative = relative.to_string();
         let writer = writer.clone();
-        let segments = &selected.segments;
         stream::iter(pending)
             .map(|index| {
                 let segment = &segments[index];
@@ -287,6 +285,164 @@ impl DashBackend {
             .await?;
         Ok(())
     }
+
+    /// Downloads each static Period into its own directory, remuxes each
+    /// Period's video and optional audio, then concatenates the Period files.
+    #[allow(clippy::too_many_arguments)]
+    async fn download_remuxed_periods(
+        &self,
+        request: &DownloadRequest,
+        trust_origin: &Url,
+        selected: &SelectedRepresentation,
+        audio: Option<&SelectedRepresentation>,
+        temp_dir: &Path,
+        final_path: &Path,
+        relative: &str,
+        progress: &Arc<AtomicU64>,
+        writer: &Arc<Mutex<CheckpointWriter>>,
+        segment_events: &EventSink,
+    ) -> Result<u64> {
+        let mut period_files = Vec::with_capacity(selected.parts.len());
+        for (index, part) in selected.parts.iter().enumerate() {
+            let period_dir = temp_dir.join(format!("period-{index:05}"));
+            create_dir_all(&period_dir).await?;
+            let completed = scan_completed(&period_dir, part.segments.len()).await;
+            let init_path = part
+                .initialization
+                .as_ref()
+                .map(|_| period_dir.join(INIT_NAME));
+            let resumed = resumed_bytes(&period_dir, &completed, init_path.as_deref()).await?;
+            if resumed > 0 {
+                let current = progress.fetch_add(resumed, Ordering::Relaxed) + resumed;
+                emit_progress(request, relative, progress);
+                writer.lock().await.save_progress(request, current).await?;
+            }
+            self.download_track(
+                request,
+                trust_origin,
+                part.initialization.as_ref(),
+                &part.segments,
+                &period_dir,
+                &completed,
+                progress,
+                writer,
+                relative,
+                segment_events,
+            )
+            .await?;
+            let video_track = period_dir.join(VIDEO_TRACK_NAME);
+            concat(
+                &video_track,
+                &period_dir,
+                init_path.as_deref(),
+                part.segments.len(),
+            )
+            .await?;
+
+            let period_file = if let Some(audio) = audio {
+                let audio_part = audio.parts.get(index).ok_or_else(|| {
+                    Error::Backend(
+                        "DASH audio Period count does not match the video selection".to_string(),
+                    )
+                })?;
+                let audio_dir = temp_dir.join(format!("period-{index:05}.audio"));
+                create_dir_all(&audio_dir).await?;
+                let audio_completed = scan_completed(&audio_dir, audio_part.segments.len()).await;
+                let audio_init = audio_part
+                    .initialization
+                    .as_ref()
+                    .map(|_| audio_dir.join(INIT_NAME));
+                let audio_resumed =
+                    resumed_bytes(&audio_dir, &audio_completed, audio_init.as_deref()).await?;
+                if audio_resumed > 0 {
+                    let current =
+                        progress.fetch_add(audio_resumed, Ordering::Relaxed) + audio_resumed;
+                    emit_progress(request, relative, progress);
+                    writer.lock().await.save_progress(request, current).await?;
+                }
+                self.download_track(
+                    request,
+                    trust_origin,
+                    audio_part.initialization.as_ref(),
+                    &audio_part.segments,
+                    &audio_dir,
+                    &audio_completed,
+                    progress,
+                    writer,
+                    relative,
+                    segment_events,
+                )
+                .await?;
+                let audio_track = audio_dir.join(AUDIO_TRACK_NAME);
+                concat(
+                    &audio_track,
+                    &audio_dir,
+                    audio_init.as_deref(),
+                    audio_part.segments.len(),
+                )
+                .await?;
+
+                let output = temp_dir.join(format!("period-{index:05}.{}", selected.extension));
+                let remuxer = self.remuxer.clone();
+                let video = video_track.clone();
+                let audio_path = audio_track.clone();
+                let output_for_task = output.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    remuxer.remux(&video, &audio_path, &output_for_task)
+                })
+                .await
+                .map_err(|error| Error::Backend(format!("ffmpeg task failed: {error}")))?;
+                if let Err(error) = result {
+                    let _ = remove_if_exists(&output).await;
+                    return Err(error);
+                }
+                output
+            } else {
+                video_track
+            };
+            period_files.push(period_file);
+        }
+
+        let mut total = 0u64;
+        for (index, part) in selected.parts.iter().enumerate() {
+            let period_dir = temp_dir.join(format!("period-{index:05}"));
+            let init_path = part
+                .initialization
+                .as_ref()
+                .map(|_| period_dir.join(INIT_NAME));
+            total += total_bytes(&period_dir, part.segments.len(), init_path.as_deref()).await?;
+            if let Some(audio_part) = audio.and_then(|audio| audio.parts.get(index)) {
+                let audio_dir = temp_dir.join(format!("period-{index:05}.audio"));
+                let audio_init = audio_part
+                    .initialization
+                    .as_ref()
+                    .map(|_| audio_dir.join(INIT_NAME));
+                total += total_bytes(&audio_dir, audio_part.segments.len(), audio_init.as_deref())
+                    .await?;
+            }
+        }
+        if request.options.disk_space_check {
+            ensure_free_space(&request.destination, total)?;
+        }
+
+        let output_part = part_path(final_path);
+        let remuxer = self.remuxer.clone();
+        let inputs = period_files;
+        let output = output_part.clone();
+        let format = selected.extension;
+        let result =
+            tokio::task::spawn_blocking(move || remuxer.concat_periods(&inputs, &output, format))
+                .await
+                .map_err(|error| Error::Backend(format!("ffmpeg task failed: {error}")))?;
+        if let Err(error) = result {
+            let _ = remove_if_exists(&output_part).await;
+            return Err(error);
+        }
+        let written = tokio::fs::metadata(&output_part).await?.len();
+        remove_if_exists(final_path).await?;
+        tokio::fs::rename(&output_part, final_path).await?;
+        Ok(written)
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -298,6 +454,12 @@ struct ResumeState {
     audio_representation: Option<String>,
     #[serde(default)]
     audio_segment_count: usize,
+    #[serde(default)]
+    remuxed: bool,
+    #[serde(default)]
+    period_segment_counts: Vec<usize>,
+    #[serde(default)]
+    period_audio_segment_counts: Vec<usize>,
 }
 
 #[async_trait]
@@ -364,31 +526,50 @@ impl DownloadBackend for DashBackend {
                 "DASH Period selection is not supported for live manifests".to_string(),
             ));
         }
-        let selected = match period {
-            Some(index) => manifest.select_in_period(
-                index,
-                None,
+        let selection = match period {
+            Some(index) => ManifestSelection {
+                representation: manifest.select_in_period(
+                    index,
+                    None,
+                    &request.options.include,
+                    &request.options.exclude,
+                    None,
+                )?,
+                requires_remux: false,
+            },
+            None => manifest.select_with_remux(
                 &request.options.include,
                 &request.options.exclude,
-                None,
+                request.options.remux_periods,
             )?,
-            None => manifest.select(&request.options.include, &request.options.exclude)?,
         };
-        let audio = if request.options.mux_audio {
+        let audio_selection = if request.options.mux_audio {
             match period {
-                Some(index) => manifest.select_audio_in_period(
-                    index,
+                Some(index) => manifest
+                    .select_audio_in_period(
+                        index,
+                        &request.options.audio_include,
+                        &request.options.audio_exclude,
+                    )?
+                    .map(|representation| ManifestSelection {
+                        representation,
+                        requires_remux: false,
+                    }),
+                None => manifest.select_audio_with_remux(
                     &request.options.audio_include,
                     &request.options.audio_exclude,
-                )?,
-                None => manifest.select_audio(
-                    &request.options.audio_include,
-                    &request.options.audio_exclude,
+                    request.options.remux_periods,
                 )?,
             }
         } else {
             None
         };
+        let requires_remux = selection.requires_remux
+            || audio_selection
+                .as_ref()
+                .is_some_and(|audio| audio.requires_remux);
+        let selected = selection.representation;
+        let audio = audio_selection.map(|audio| audio.representation);
         if manifest.is_dynamic() {
             return self
                 .download_live(
@@ -425,6 +606,24 @@ impl DownloadBackend for DashBackend {
             segment_count,
             audio_representation: audio.as_ref().map(|audio| audio.id.clone()),
             audio_segment_count,
+            remuxed: requires_remux,
+            period_segment_counts: if requires_remux {
+                selected
+                    .parts
+                    .iter()
+                    .map(|part| part.segments.len())
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            period_audio_segment_counts: if requires_remux {
+                audio
+                    .as_ref()
+                    .map(|audio| audio.parts.iter().map(|part| part.segments.len()).collect())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            },
         };
         let stored = request
             .resume
@@ -441,6 +640,10 @@ impl DownloadBackend for DashBackend {
                     && state.segment_count == current_state.segment_count
                     && state.audio_representation == current_state.audio_representation
                     && state.audio_segment_count == current_state.audio_segment_count
+                    && state.remuxed == current_state.remuxed
+                    && state.period_segment_counts == current_state.period_segment_counts
+                    && state.period_audio_segment_counts
+                        == current_state.period_audio_segment_counts
             });
         if let Some(stored) = &stored {
             let old_temp = request
@@ -545,143 +748,162 @@ impl DownloadBackend for DashBackend {
 
         let segment_events =
             EventSink::default().with_telemetry(request.events.telemetry().clone());
-        if let Some(init) = &selected.initialization
-            && !init_done
-        {
-            let options = options_for_origin(&request.options, &trust_origin, &init.url);
-            let size = download_one(
-                &self.http,
-                &request,
-                &options,
-                init,
-                &temp_dir,
-                INIT_NAME,
-                &segment_events,
-            )
-            .await?;
-            let current = progress.fetch_add(size, Ordering::Relaxed) + size;
-            emit_progress(&request, &relative, &progress);
-            writer.lock().await.save_progress(&request, current).await?;
-        }
-
-        let pending: Vec<usize> = (0..segment_count)
-            .filter(|index| !completed.contains(index))
-            .collect();
-        if !pending.is_empty() {
-            let concurrency = request.options.connections.max(1).min(pending.len());
-            let http = &self.http;
-            let request_ref = &request;
-            let temp_dir_ref = temp_dir.clone();
-            let segment_events = segment_events.clone();
-            let progress = progress.clone();
-            let relative = relative.clone();
-            let writer = writer.clone();
-            let segments = &selected.segments;
-            let trust_origin = &trust_origin;
-            stream::iter(pending)
-                .map(|index| {
-                    let segment = &segments[index];
-                    let options =
-                        options_for_origin(&request_ref.options, trust_origin, &segment.url);
-                    let segment_events = segment_events.clone();
-                    let progress = progress.clone();
-                    let relative = relative.clone();
-                    let temp_dir = temp_dir_ref.clone();
-                    let writer = writer.clone();
-                    async move {
-                        let size = download_one(
-                            http,
-                            request_ref,
-                            &options,
-                            segment,
-                            &temp_dir,
-                            &segment_name(index),
-                            &segment_events,
-                        )
-                        .await?;
-                        let current = progress.fetch_add(size, Ordering::Relaxed) + size;
-                        request_ref.events.emit(EventKind::Progress {
-                            task_id: request_ref.task_id,
-                            file: relative,
-                            downloaded_bytes: current,
-                            total_bytes: None,
-                        });
-                        writer
-                            .lock()
-                            .await
-                            .save_progress(request_ref, current)
-                            .await?;
-                        Ok::<usize, Error>(index)
-                    }
-                })
-                .buffer_unordered(concurrency)
-                .try_collect::<Vec<_>>()
-                .await?;
-        }
-
-        if let Some(audio) = &audio {
-            let audio_dir = audio_temp_dir.as_ref().expect("audio temp dir");
-            self.download_audio_track(
+        let written = if requires_remux {
+            self.download_remuxed_periods(
                 &request,
                 &trust_origin,
-                audio,
-                audio_dir,
-                &audio_completed,
+                &selected,
+                audio.as_ref(),
+                &temp_dir,
+                &final_path,
+                &relative,
                 &progress,
                 &writer,
-                &relative,
                 &segment_events,
             )
-            .await?;
-        }
-
-        let mut total = total_bytes(&temp_dir, segment_count, init_path.as_deref()).await?;
-        if let Some(audio) = &audio {
-            let audio_dir = audio_temp_dir.as_ref().expect("audio temp dir");
-            let audio_init = audio
-                .initialization
-                .as_ref()
-                .map(|_| audio_dir.join(INIT_NAME));
-            total += total_bytes(audio_dir, audio.segments.len(), audio_init.as_deref()).await?;
-        }
-        if request.options.disk_space_check {
-            ensure_free_space(&request.destination, total)?;
-        }
-        let written = if let Some(audio) = &audio {
-            let audio_dir = audio_temp_dir.as_ref().expect("audio temp dir");
-            let video_track = temp_dir.join(VIDEO_TRACK_NAME);
-            let audio_track = audio_dir.join(AUDIO_TRACK_NAME);
-            concat(&video_track, &temp_dir, init_path.as_deref(), segment_count).await?;
-            let audio_init = audio
-                .initialization
-                .as_ref()
-                .map(|_| audio_dir.join(INIT_NAME));
-            concat(
-                &audio_track,
-                audio_dir,
-                audio_init.as_deref(),
-                audio.segments.len(),
-            )
-            .await?;
-            let output_part = part_path(&final_path);
-            let remuxer = self.remuxer.clone();
-            let video = video_track.clone();
-            let audio_path = audio_track.clone();
-            let output = output_part.clone();
-            let result =
-                tokio::task::spawn_blocking(move || remuxer.remux(&video, &audio_path, &output))
-                    .await
-                    .map_err(|error| Error::Backend(format!("ffmpeg task failed: {error}")))?;
-            if let Err(error) = result {
-                let _ = remove_if_exists(&output_part).await;
-                return Err(error);
-            }
-            let written = tokio::fs::metadata(&output_part).await?.len();
-            remove_if_exists(&final_path).await?;
-            tokio::fs::rename(&output_part, &final_path).await?;
-            written
+            .await?
         } else {
-            concat(&final_path, &temp_dir, init_path.as_deref(), segment_count).await?
+            if let Some(init) = &selected.initialization
+                && !init_done
+            {
+                let options = options_for_origin(&request.options, &trust_origin, &init.url);
+                let size = download_one(
+                    &self.http,
+                    &request,
+                    &options,
+                    init,
+                    &temp_dir,
+                    INIT_NAME,
+                    &segment_events,
+                )
+                .await?;
+                let current = progress.fetch_add(size, Ordering::Relaxed) + size;
+                emit_progress(&request, &relative, &progress);
+                writer.lock().await.save_progress(&request, current).await?;
+            }
+
+            let pending: Vec<usize> = (0..segment_count)
+                .filter(|index| !completed.contains(index))
+                .collect();
+            if !pending.is_empty() {
+                let concurrency = request.options.connections.max(1).min(pending.len());
+                let http = &self.http;
+                let request_ref = &request;
+                let temp_dir_ref = temp_dir.clone();
+                let segment_events = segment_events.clone();
+                let progress = progress.clone();
+                let relative = relative.clone();
+                let writer = writer.clone();
+                let segments = &selected.segments;
+                let trust_origin = &trust_origin;
+                stream::iter(pending)
+                    .map(|index| {
+                        let segment = &segments[index];
+                        let options =
+                            options_for_origin(&request_ref.options, trust_origin, &segment.url);
+                        let segment_events = segment_events.clone();
+                        let progress = progress.clone();
+                        let relative = relative.clone();
+                        let temp_dir = temp_dir_ref.clone();
+                        let writer = writer.clone();
+                        async move {
+                            let size = download_one(
+                                http,
+                                request_ref,
+                                &options,
+                                segment,
+                                &temp_dir,
+                                &segment_name(index),
+                                &segment_events,
+                            )
+                            .await?;
+                            let current = progress.fetch_add(size, Ordering::Relaxed) + size;
+                            request_ref.events.emit(EventKind::Progress {
+                                task_id: request_ref.task_id,
+                                file: relative,
+                                downloaded_bytes: current,
+                                total_bytes: None,
+                            });
+                            writer
+                                .lock()
+                                .await
+                                .save_progress(request_ref, current)
+                                .await?;
+                            Ok::<usize, Error>(index)
+                        }
+                    })
+                    .buffer_unordered(concurrency)
+                    .try_collect::<Vec<_>>()
+                    .await?;
+            }
+
+            if let Some(audio) = &audio {
+                let audio_dir = audio_temp_dir.as_ref().expect("audio temp dir");
+                self.download_track(
+                    &request,
+                    &trust_origin,
+                    audio.initialization.as_ref(),
+                    &audio.segments,
+                    audio_dir,
+                    &audio_completed,
+                    &progress,
+                    &writer,
+                    &relative,
+                    &segment_events,
+                )
+                .await?;
+            }
+
+            let mut total = total_bytes(&temp_dir, segment_count, init_path.as_deref()).await?;
+            if let Some(audio) = &audio {
+                let audio_dir = audio_temp_dir.as_ref().expect("audio temp dir");
+                let audio_init = audio
+                    .initialization
+                    .as_ref()
+                    .map(|_| audio_dir.join(INIT_NAME));
+                total +=
+                    total_bytes(audio_dir, audio.segments.len(), audio_init.as_deref()).await?;
+            }
+            if request.options.disk_space_check {
+                ensure_free_space(&request.destination, total)?;
+            }
+            if let Some(audio) = &audio {
+                let audio_dir = audio_temp_dir.as_ref().expect("audio temp dir");
+                let video_track = temp_dir.join(VIDEO_TRACK_NAME);
+                let audio_track = audio_dir.join(AUDIO_TRACK_NAME);
+                concat(&video_track, &temp_dir, init_path.as_deref(), segment_count).await?;
+                let audio_init = audio
+                    .initialization
+                    .as_ref()
+                    .map(|_| audio_dir.join(INIT_NAME));
+                concat(
+                    &audio_track,
+                    audio_dir,
+                    audio_init.as_deref(),
+                    audio.segments.len(),
+                )
+                .await?;
+                let output_part = part_path(&final_path);
+                let remuxer = self.remuxer.clone();
+                let video = video_track.clone();
+                let audio_path = audio_track.clone();
+                let output = output_part.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    remuxer.remux(&video, &audio_path, &output)
+                })
+                .await
+                .map_err(|error| Error::Backend(format!("ffmpeg task failed: {error}")))?;
+                if let Err(error) = result {
+                    let _ = remove_if_exists(&output_part).await;
+                    return Err(error);
+                }
+                let written = tokio::fs::metadata(&output_part).await?.len();
+                remove_if_exists(&final_path).await?;
+                tokio::fs::rename(&output_part, &final_path).await?;
+                written
+            } else {
+                concat(&final_path, &temp_dir, init_path.as_deref(), segment_count).await?
+            }
         };
 
         {
@@ -1246,6 +1468,37 @@ mod tests {
   </Period>
 </MPD>"#;
 
+    const PERIOD_REMUX_MANIFEST: &str = r#"<MPD type="static">
+      <Period id="p1">
+        <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="2">
+          <SegmentTemplate media="p1-$Number$.m4s" initialization="p1-init.mp4"
+              timescale="1000" startNumber="1">
+            <SegmentTimeline><S t="0" d="2000" r="1"/></SegmentTimeline>
+          </SegmentTemplate>
+        </Representation></AdaptationSet>
+        <AdaptationSet mimeType="audio/mp4"><Representation id="a" bandwidth="1">
+          <SegmentTemplate media="a1-$Number$.m4s" initialization="a1-init.mp4"
+              timescale="1000" startNumber="1">
+            <SegmentTimeline><S t="0" d="2000" r="1"/></SegmentTimeline>
+          </SegmentTemplate>
+        </Representation></AdaptationSet>
+      </Period>
+      <Period id="p2">
+        <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="2">
+          <SegmentTemplate media="p2-$Number$.m4s" initialization="p2-init.mp4"
+              timescale="1000" startNumber="1">
+            <SegmentTimeline><S t="0" d="2000" r="1"/></SegmentTimeline>
+          </SegmentTemplate>
+        </Representation></AdaptationSet>
+        <AdaptationSet mimeType="audio/mp4"><Representation id="a" bandwidth="1">
+          <SegmentTemplate media="a2-$Number$.m4s" initialization="a2-init.mp4"
+              timescale="1000" startNumber="1">
+            <SegmentTimeline><S t="0" d="2000" r="1"/></SegmentTimeline>
+          </SegmentTemplate>
+        </Representation></AdaptationSet>
+      </Period>
+    </MPD>"#;
+
     struct NoopCheckpoint;
 
     #[async_trait]
@@ -1265,6 +1518,15 @@ mod tests {
             self.calls.fetch_add(1, Ordering::Relaxed);
             let mut bytes = std::fs::read(video).map_err(Error::Io)?;
             bytes.extend(std::fs::read(audio).map_err(Error::Io)?);
+            std::fs::write(output, bytes).map_err(Error::Io)
+        }
+
+        fn concat_periods(&self, inputs: &[PathBuf], output: &Path, _format: &str) -> Result<()> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let mut bytes = Vec::new();
+            for input in inputs {
+                bytes.extend(std::fs::read(input).map_err(Error::Io)?);
+            }
             std::fs::write(output, bytes).map_err(Error::Io)
         }
     }
@@ -1294,6 +1556,52 @@ mod tests {
                         "/a-init.mp4" => ("200 OK", "audio/mp4", b"AINIT".to_vec()),
                         "/a0.m4s" => ("200 OK", "audio/mp4", b"A0".to_vec()),
                         "/a1.m4s" => ("200 OK", "audio/mp4", b"A1".to_vec()),
+                        _ => ("404 Not Found", "text/plain", Vec::new()),
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+        (origin, handle)
+    }
+
+    async fn spawn_period_remux_server() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 4096];
+                    let read = stream.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..read]);
+                    let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let (status, content_type, body): (&str, &str, Vec<u8>) = match path.as_str() {
+                        "/manifest.mpd" => (
+                            "200 OK",
+                            "application/dash+xml",
+                            PERIOD_REMUX_MANIFEST.as_bytes().to_vec(),
+                        ),
+                        "/p1-init.mp4" => ("200 OK", "video/mp4", b"P1I".to_vec()),
+                        "/p2-init.mp4" => ("200 OK", "video/mp4", b"P2I".to_vec()),
+                        "/p1-1.m4s" => ("200 OK", "video/mp4", b"A1".to_vec()),
+                        "/p1-2.m4s" => ("200 OK", "video/mp4", b"A2".to_vec()),
+                        "/p2-1.m4s" => ("200 OK", "video/mp4", b"B1".to_vec()),
+                        "/p2-2.m4s" => ("200 OK", "video/mp4", b"B2".to_vec()),
+                        "/a1-init.mp4" => ("200 OK", "audio/mp4", b"AI1".to_vec()),
+                        "/a2-init.mp4" => ("200 OK", "audio/mp4", b"BI1".to_vec()),
+                        "/a1-1.m4s" => ("200 OK", "audio/mp4", b"a1".to_vec()),
+                        "/a1-2.m4s" => ("200 OK", "audio/mp4", b"a2".to_vec()),
+                        "/a2-1.m4s" => ("200 OK", "audio/mp4", b"b1".to_vec()),
+                        "/a2-2.m4s" => ("200 OK", "audio/mp4", b"b2".to_vec()),
                         _ => ("404 Not Found", "text/plain", Vec::new()),
                     };
                     let response = format!(
@@ -1687,6 +1995,84 @@ mod tests {
         );
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         server.abort();
+    }
+
+    async fn download_period_remux(options: TaskOptions) -> (Vec<u8>, u64) {
+        let (origin, server) = spawn_period_remux_server().await;
+        let destination = tempfile::tempdir().unwrap();
+        let core = CoreConfig::default();
+        let client = Arc::new(DashClient::new(&core).unwrap());
+        let http = HttpBackend::new(&core).unwrap();
+        let calls = Arc::new(AtomicU64::new(0));
+        let mut backend = DashBackend::new(client, http);
+        backend.remuxer = Arc::new(FakeRemuxer {
+            calls: calls.clone(),
+        });
+
+        let metadata = BTreeMap::from([(ORIGIN_KEY.to_string(), origin.clone())]);
+        let file = ResourceFile {
+            path: "out".to_string(),
+            url: format!("{origin}/manifest.mpd").parse().unwrap(),
+            size: None,
+            checksum: None,
+            headers: Vec::new(),
+            metadata: metadata.clone(),
+            use_response_filename: false,
+        };
+        let resource = Resource {
+            kind: ResourceKind::Custom {
+                protocol: DASH_PROTOCOL.to_string(),
+            },
+            name: "out".to_string(),
+            files: vec![file],
+            request: Default::default(),
+            checksum: None,
+            revision: None,
+            metadata,
+        };
+        let options = core.resolve(destination.path(), &options).unwrap();
+        let request = DownloadRequest {
+            task_id: TaskId::nil(),
+            resource,
+            destination: destination.path().to_path_buf(),
+            options,
+            resume: None,
+            cancel: CancellationToken::new(),
+            events: EventSink::default(),
+            checkpoint: Arc::new(NoopCheckpoint),
+        };
+
+        let outcome = backend.download(request).await.unwrap();
+        let DownloadOutcome::Completed(files) = outcome else {
+            panic!("expected a completed download");
+        };
+        assert_eq!(files.len(), 1);
+        let bytes = std::fs::read(&files[0].path).unwrap();
+        server.abort();
+        (bytes, calls.load(Ordering::Relaxed))
+    }
+
+    #[tokio::test]
+    async fn remuxes_periods_with_different_initialization_segments() {
+        let (bytes, calls) = download_period_remux(TaskOptions {
+            remux_periods: Some(true),
+            ..TaskOptions::default()
+        })
+        .await;
+        assert_eq!(bytes, b"P1IA1A2P2IB1B2");
+        assert_eq!(calls, 1);
+    }
+
+    #[tokio::test]
+    async fn remuxes_periods_with_different_audio_and_video_initializations() {
+        let (bytes, calls) = download_period_remux(TaskOptions {
+            remux_periods: Some(true),
+            mux_audio: Some(true),
+            ..TaskOptions::default()
+        })
+        .await;
+        assert_eq!(bytes, b"P1IA1A2AI1a1a2P2IB1B2BI1b1b2");
+        assert_eq!(calls, 3);
     }
 
     #[test]

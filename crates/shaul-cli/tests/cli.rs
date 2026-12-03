@@ -1226,6 +1226,26 @@ fn dash_period_selection_runs_through_the_cli() {
 }
 
 #[test]
+fn dash_period_remux_flag_runs_through_the_cli() {
+    let (url, _server) = spawn_multi_period_dash_server();
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_config(&dir, "");
+
+    let output = run(shaul().args([
+        "--config",
+        path.to_str().unwrap(),
+        "--json",
+        "add",
+        &url,
+        "--remux-periods",
+    ]));
+    let task = &json_stdout(&output)[0];
+    assert_eq!(task["state"], "pending");
+    assert_eq!(task["backend"], "dash");
+}
+
+#[test]
 fn clean_removes_failed_dash_live_temp_directories() {
     let (url, _server) = spawn_live_dash_server(Some("/seg-2000.m4s"));
 

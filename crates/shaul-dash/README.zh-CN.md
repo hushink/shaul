@@ -46,6 +46,13 @@ $ shaul download https://example.com/video/manifest.mpd --period p2
 $ shaul download https://example.com/video/manifest.mpd --period 2
 ```
 
+当各 Period 的 init 段、MIME 类型或 codecs 不一致时，可用
+`--remux-periods` 分别下载每个 Period，再通过外部 `ffmpeg` 流拷贝拼接：
+
+```console
+$ shaul download https://example.com/video/manifest.mpd --remux-periods
+```
+
 `DashParser` 与 `DashBackend` 也可以注册到自定义 router。后端与协议解耦：
 `shaul-core` 不依赖 DASH。
 
@@ -57,7 +64,9 @@ $ shaul download https://example.com/video/manifest.mpd --period 2
 - 静态多 Period 清单在 MIME/codecs 一致、且所有 Period 都没有 init 或使用
   同一 init 时按顺序拼接；公共 init 只写一次。Period 互不兼容时，可用
   `--period <id|1 起始索引>` 只下载其中一个 Period；`--mux-audio` 会从同一个
-  Period 选择音轨。直播录制不支持 Period 选择
+  Period 选择音轨。也可以用 `--remux-periods`（或
+  `TaskOptions::remux_periods`）把每个 Period 下载到独立临时目录，再用外部
+  `ffmpeg` 流拷贝拼接。直播录制不支持 Period 选择
 - `SegmentTemplate`：`$Number$`、`$Time$`、`$RepresentationID$`、
   `$Bandwidth$`、`%0Nd` 补零、constant `duration`、`endNumber` 或
   `SegmentTimeline`（非负重复次数）
@@ -87,8 +96,8 @@ $ shaul download https://example.com/video/manifest.mpd --period 2
 以下项目尚未实现，不影响当前已支持的能力。DASH 专属的后续工作集中记录在
 此 crate README，而不是根 roadmap：
 
-- init/MIME/codecs 不一致的静态多 Period 清单（这些需要转封装；`--period`
-  可绕过转封装只下载单个 Period）
+- 无法通过 ffmpeg 流拷贝拼接、必须重新编码的 Period codecs（
+  `--remux-periods` 只做流拷贝，不转码）
 - `availabilityTimeOffset`、低延迟分块和显式从 DVR 窗口起点录制
 - DRM（`ContentProtection`、CENC）与 `xlink:href`
 - 字幕和缩略图
@@ -105,6 +114,10 @@ $ shaul download https://example.com/video/manifest.mpd --period 2
 - 已完成分片存放在 `<output>.shaul.dash.parts/`，通过
   `<output>.shaul.part` 拼接；成功后删除临时目录。已完成或已取消任务遗留的
   目录及拼接 `.part` 可由 `shaul clean --orphans` 清理。
+- 使用 `--remux-periods` 时，每个静态 Period 下载到
+  `<output>.shaul.dash.parts/period-NNNNN/`（音轨在
+  `period-NNNNN.audio/`），生成 `period-NNNNN.<ext>`，最后由 ffmpeg 拼接为
+  最终输出。
 - 跨源清单和分片 URL 默认剥离敏感请求头，除非开启
   `allow_cross_origin_auth`。
 - 当清单使用独立音频 AdaptationSet 时，视频 Representation 会产出无音轨的
