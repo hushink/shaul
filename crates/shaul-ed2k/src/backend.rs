@@ -47,9 +47,15 @@ const UDP_SOURCE_TIMEOUT_SECS: u64 = 3;
 /// back to the legacy MD4 hash set.
 const AICH_HASHSET_TIMEOUT_SECS: u64 = 5;
 
-/// Upper bound on ED2K sources tracked for one download, including sources
-/// discovered through source exchange.
+/// Upper bound on dialable ED2K sources tracked for one download, including
+/// sources discovered through source exchange.
 const MAX_ED2K_SOURCES: usize = 512;
+
+/// Upper bound on LowID callback sources tracked for one download.
+const MAX_ED2K_LOW_SOURCES: usize = 512;
+
+#[cfg(test)]
+use crate::protocol::{SourceExchangeAnswer, SourceExchangeEntry};
 
 /// A directly dialable peer, optionally with the SX2 data needed to obfuscate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -268,6 +274,9 @@ impl Ed2kBackend {
         {
             Ok(found) => {
                 for source in found {
+                    if sources.len() >= MAX_ED2K_SOURCES {
+                        break;
+                    }
                     let address: SocketAddr = source.tcp_addr().into();
                     if address.port() != 0 && seen.insert(address) {
                         sources.push(DirectSource::plain(address));
@@ -289,6 +298,9 @@ impl Ed2kBackend {
         let mut seen = HashSet::new();
         let mut seen_low = HashSet::new();
         for source in &metadata.sources {
+            if sources.len() >= MAX_ED2K_SOURCES {
+                break;
+            }
             if seen.insert(*source) {
                 sources.push(DirectSource::plain(*source));
             }
@@ -310,11 +322,17 @@ impl Ed2kBackend {
             {
                 Ok((found, low)) => {
                     for source in found {
+                        if sources.len() >= MAX_ED2K_SOURCES {
+                            break;
+                        }
                         if seen.insert(source.address) {
                             sources.push(source);
                         }
                     }
                     for source in low {
+                        if low_sources.len() >= MAX_ED2K_LOW_SOURCES {
+                            break;
+                        }
                         if seen_low.insert(source) {
                             low_sources.push(source);
                         }
@@ -340,11 +358,17 @@ impl Ed2kBackend {
                     Ok(entries) => {
                         for entry in entries {
                             if let Some(address) = entry.socket_addr() {
+                                if sources.len() >= MAX_ED2K_SOURCES {
+                                    break;
+                                }
                                 let address: SocketAddr = address.into();
                                 if address.port() != 0 && seen.insert(address) {
                                     sources.push(DirectSource::plain(address));
                                 }
                                 continue;
+                            }
+                            if low_sources.len() >= MAX_ED2K_LOW_SOURCES {
+                                break;
                             }
                             let low = LowIdSource {
                                 client_id: entry.client_id,
@@ -437,10 +461,10 @@ impl Ed2kBackend {
         let mut low = Vec::new();
         for entry in entries {
             if let Some(address) = entry.socket_addr() {
-                if address.port() != 0 {
+                if address.port() != 0 && direct.len() < MAX_ED2K_SOURCES {
                     direct.push(DirectSource::plain(address.into()));
                 }
-            } else {
+            } else if low.len() < MAX_ED2K_LOW_SOURCES {
                 low.push(LowIdSource {
                     client_id: entry.client_id,
                     server,
@@ -1216,6 +1240,9 @@ fn enqueue_discovered_sources(
             let Some(server) = entry.server_socket_addr() else {
                 continue;
             };
+            if low_sources.len() >= MAX_ED2K_LOW_SOURCES {
+                continue;
+            }
             let low = LowIdSource {
                 client_id: entry.client_id,
                 server: server.into(),
@@ -2060,6 +2087,74 @@ mod tests {
         payload.extend_from_slice(&[0x88; 16]);
         payload.extend_from_slice(&tags);
         kad_packet(0x3B, &payload)
+    }
+
+    #[tokio::test]
+    async fn caps_link_provided_source_lists() {
+        let data = b"source cap";
+        let mut resource = resource(data);
+        let list = (1..=(MAX_ED2K_SOURCES + 50))
+            .map(|port| format!("127.0.0.1:{}", 1000 + port))
+            .collect::<Vec<_>>()
+            .join(",");
+        resource.metadata.insert(META_SOURCES.to_string(), list);
+        let metadata = parse_metadata(&resource.metadata).unwrap();
+
+        let backend = Ed2kBackend::new(&Ed2kConfig::builder().kad(false).build());
+        let core = CoreConfig::default();
+        let options = core
+            .resolve(Path::new("."), &TaskOptions::default())
+            .unwrap();
+        let (direct, low) = backend
+            .collect_sources(&metadata, &options, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            direct.len() <= MAX_ED2K_SOURCES,
+            "link sources exceeded the cap: {}",
+            direct.len()
+        );
+        assert!(low.is_empty());
+    }
+
+    #[test]
+    fn caps_low_id_sources_from_source_exchange() {
+        let hash = [0x42; 16];
+        let sink = SourceSink::default();
+        let entries = (0..(MAX_ED2K_LOW_SOURCES + 10))
+            .map(|index| SourceExchangeEntry {
+                client_id: 1 + index as u32,
+                port: 0,
+                server_ip: u32::from(Ipv4Addr::LOCALHOST),
+                server_port: 4661,
+                user_hash: None,
+                crypt_options: None,
+            })
+            .collect();
+        sink.push(SourceExchangeAnswer {
+            version: 4,
+            hash,
+            sources: entries,
+        });
+
+        let mut direct = VecDeque::new();
+        let mut known = HashSet::new();
+        let mut low = VecDeque::new();
+        let mut known_low = HashSet::new();
+        enqueue_discovered_sources(
+            &sink,
+            &hash,
+            &mut direct,
+            &mut known,
+            &mut low,
+            &mut known_low,
+        );
+        assert!(direct.is_empty());
+        assert!(
+            low.len() <= MAX_ED2K_LOW_SOURCES,
+            "LowID sources exceeded the cap: {}",
+            low.len()
+        );
     }
 
     #[test]

@@ -48,6 +48,9 @@ pub struct PeerSessionConfig {
     pub queue_timeout: Duration,
 }
 
+/// Answers kept between drains. Peers cannot grow the queue without bound.
+pub(crate) const MAX_PENDING_SOURCE_ANSWERS: usize = 64;
+
 /// Shared receiver for source-exchange answers read from peer sessions.
 #[derive(Clone, Default)]
 pub struct SourceSink {
@@ -64,11 +67,16 @@ impl SourceSink {
         std::mem::take(&mut *answers)
     }
 
-    fn push(&self, answer: SourceExchangeAnswer) {
-        self.answers
+    pub(crate) fn push(&self, answer: SourceExchangeAnswer) {
+        let mut answers = self
+            .answers
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(answer);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if answers.len() >= MAX_PENDING_SOURCE_ANSWERS {
+            tracing::debug!("dropping ED2K source-exchange answer: queue is full");
+            return;
+        }
+        answers.push(answer);
     }
 }
 
@@ -588,6 +596,19 @@ mod tests {
     use crate::wire::{self, PROTOCOL_EDONKEY, PROTOCOL_EMULE, Packet, opcode};
 
     const HASH: [u8; 16] = [0xAB; 16];
+
+    #[test]
+    fn source_sink_drops_answers_beyond_the_queue_cap() {
+        let sink = SourceSink::default();
+        for _ in 0..(MAX_PENDING_SOURCE_ANSWERS + 5) {
+            sink.push(SourceExchangeAnswer {
+                version: 4,
+                hash: HASH,
+                sources: Vec::new(),
+            });
+        }
+        assert_eq!(sink.take().len(), MAX_PENDING_SOURCE_ANSWERS);
+    }
 
     fn config(user_hash: [u8; 16]) -> PeerSessionConfig {
         PeerSessionConfig {
