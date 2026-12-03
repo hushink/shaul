@@ -71,3 +71,14 @@ $env:SHAUL_ED2K_TEST_LINK = 'ed2k://|file|...'
 $env:SHAUL_ED2K_TEST_SERVER = 'server.example:4661'
 cargo test -p shaul-ed2k --test live_network -- --ignored --nocapture
 ```
+
+For files too large to download in a test, `live_part` downloads the first
+9,728,000-byte part from one peer and checks its MD4 against that peer's part
+hash set:
+
+```console
+$env:SHAUL_ED2K_TEST_PEER = 'peer.example:4662'
+$env:SHAUL_ED2K_TEST_HASH = '0123456789ABCDEF0123456789ABCDEF'
+$env:SHAUL_ED2K_TEST_SIZE = '123456789'
+cargo test -p shaul-ed2k --test live_part -- --ignored --nocapture
+```
