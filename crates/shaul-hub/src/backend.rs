@@ -705,8 +705,160 @@ impl HubBackend {
 
 #[cfg(all(test, feature = "xet"))]
 mod xet_tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use sha2::{Digest, Sha256};
+    use shaul_core::{
+        CancellationToken, Checksum, ChecksumAlgorithm, CoreConfig, DownloadBackend,
+        DownloadOutcome, DownloadRequest, EventSink, Header, RequestOptions, Resource,
+        ResourceFile, ResourceKind, ResumeCheckpoint, TaskId, TaskOptions, TaskResume,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use xet::xet_session::{Sha256Policy, XetFileInfo, XetSessionBuilder};
+
     use super::*;
-    use shaul_core::{Checksum, Header, RequestOptions};
+    use crate::resource::{META_PROVIDER, META_REPO, META_REPO_TYPE, META_REVISION};
+
+    struct NoopCheckpoint;
+
+    #[async_trait]
+    impl ResumeCheckpoint for NoopCheckpoint {
+        async fn save(&self, _resume: &TaskResume) -> shaul_core::Result<()> {
+            Ok(())
+        }
+    }
+
+    async fn upload_to_local_cas(endpoint: &str, content: &[u8]) -> XetFileInfo {
+        let session = XetSessionBuilder::new().build().unwrap();
+        let commit = session
+            .new_upload_commit()
+            .unwrap()
+            .with_endpoint(endpoint)
+            .build()
+            .await
+            .unwrap();
+        commit
+            .upload_bytes(
+                content.to_vec(),
+                Sha256Policy::Compute,
+                Some("data.bin".to_string()),
+            )
+            .await
+            .unwrap();
+        let report = commit.commit().await.unwrap();
+        report.uploads.into_values().next().unwrap().xet_info
+    }
+
+    async fn spawn_token_server(
+        cas_url: String,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut request = vec![0_u8; 8192];
+                let read = stream.read(&mut request).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..read]);
+                let (status, body) = if request.contains("/xet-read-token/") {
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "casUrl": cas_url,
+                            "exp": 9_999_999_999_u64,
+                            "accessToken": "local-cas-token",
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    ("404 Not Found", String::new())
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.flush().await;
+            }
+        });
+        (address, handle)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn downloads_a_file_through_a_local_xet_cas() {
+        let content = b"shaul xet local cas fixture".repeat(64);
+        let cas_dir = tempfile::tempdir().unwrap();
+        let cas_endpoint = format!("local://{}", cas_dir.path().join("cas").display());
+        let info = upload_to_local_cas(&cas_endpoint, &content).await;
+        let (address, server) = spawn_token_server(cas_endpoint).await;
+
+        let core = CoreConfig::default();
+        let hub = HubConfig::builder()
+            .hf_endpoint(format!("http://{address}"))
+            .build();
+        let client = Arc::new(HubClient::new(&core, &hub).unwrap());
+        let backend = HubBackend::with_http_and_xet(client, HttpBackend::new(&core).unwrap());
+
+        let destination = tempfile::tempdir().unwrap();
+        let checksum = Checksum::new(
+            ChecksumAlgorithm::Sha256,
+            hex::encode(Sha256::digest(&content)),
+        )
+        .unwrap();
+        let file = ResourceFile {
+            path: "data.bin".to_string(),
+            url: format!("http://{address}/files/data.bin").parse().unwrap(),
+            size: info.file_size,
+            checksum: Some(checksum),
+            headers: Vec::new(),
+            metadata: BTreeMap::from([("hub.xet_hash".to_string(), info.hash)]),
+            use_response_filename: false,
+        };
+        let resource = Resource {
+            kind: ResourceKind::Custom {
+                protocol: HUB_PROTOCOL.to_string(),
+            },
+            name: "org/repo".to_string(),
+            files: vec![file],
+            request: Default::default(),
+            checksum: None,
+            revision: Some("main".to_string()),
+            metadata: BTreeMap::from([
+                (META_PROVIDER.to_string(), "huggingface".to_string()),
+                (META_REPO.to_string(), "org/repo".to_string()),
+                (META_REPO_TYPE.to_string(), "model".to_string()),
+                (META_REVISION.to_string(), "main".to_string()),
+            ]),
+        };
+        let options = core
+            .resolve(destination.path(), &TaskOptions::default())
+            .unwrap();
+        let request = DownloadRequest {
+            task_id: TaskId::nil(),
+            resource,
+            destination: destination.path().to_path_buf(),
+            options,
+            resume: None,
+            cancel: CancellationToken::new(),
+            events: EventSink::default(),
+            checkpoint: Arc::new(NoopCheckpoint),
+        };
+
+        let outcome = backend.download(request).await.unwrap();
+        let DownloadOutcome::Completed(files) = outcome else {
+            panic!("expected a completed download");
+        };
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].size, content.len() as u64);
+        let written = tokio::fs::read(&files[0].path).await.unwrap();
+        assert_eq!(written, content);
+        server.abort();
+    }
 
     #[test]
     fn builds_xet_file_info_from_tree_metadata() {

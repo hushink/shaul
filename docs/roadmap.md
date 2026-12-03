@@ -210,8 +210,8 @@ pub struct ExtractorFinalizer { /* registry */ }
 - [x] Hub 后端通过 `xet-read-token` 获取短期 token，使用 `hf-xet` 下载；
   token/协议/CAS 失败自动回退普通 HTTP resolve。
 - [x] `hf-xet` 类型不进入 `shaul-core`，默认 feature 不引入依赖。
-- [ ] 本地 CAS fixture 与成功路径 e2e 仍是后续加固项；当前默认测试覆盖
-  metadata/header 构造和 HTTP 回退。
+- [x] 本地 CAS fixture 与成功路径 e2e：测试把内容上传到临时 `local://`
+  CAS，通过 mock token 端点驱动 `HubBackend` 完成真实 Xet 下载。
 - 详见 [xet-spike.md](xet-spike.md)。
 
 ### 非 GET HTTP 下载（已实现，待随 1.3 发布）
