@@ -173,20 +173,38 @@ impl HlsBackend {
             .filter(|segment| !audio.seen.contains(&segment.sequence))
             .cloned()
             .collect();
-        for segment in new_segments {
-            let options = options_for_origin(&request.options, trust_origin, &segment.uri);
-            let size = self
-                .download_live_segment(
-                    request,
-                    &options,
-                    &segment,
-                    &audio.dir,
-                    &audio.keys,
-                    segment_events,
-                )
-                .await?;
-            audio.seen.insert(segment.sequence);
-            audio.ordered.push(segment.sequence);
+        if new_segments.is_empty() {
+            return Ok(());
+        }
+        let concurrency = request.options.connections.max(1).min(new_segments.len());
+        let audio_dir = &audio.dir;
+        let audio_keys = &audio.keys;
+        let mut results = stream::iter(new_segments.into_iter().enumerate())
+            .map(|(position, segment)| {
+                let options = options_for_origin(&request.options, trust_origin, &segment.uri);
+                let segment_events = segment_events.clone();
+                async move {
+                    let sequence = segment.sequence;
+                    let size = self
+                        .download_live_segment(
+                            request,
+                            &options,
+                            &segment,
+                            audio_dir,
+                            audio_keys,
+                            &segment_events,
+                        )
+                        .await?;
+                    Ok::<_, Error>((position, sequence, size))
+                }
+            })
+            .buffer_unordered(concurrency)
+            .try_collect::<Vec<_>>()
+            .await?;
+        results.sort_by_key(|(position, _, _)| *position);
+        for (_, sequence, size) in results {
+            audio.seen.insert(sequence);
+            audio.ordered.push(sequence);
             let current = progress.fetch_add(size, Ordering::Relaxed) + size;
             request.events.emit(EventKind::Progress {
                 task_id: request.task_id,
@@ -194,8 +212,12 @@ impl HlsBackend {
                 downloaded_bytes: current,
                 total_bytes: None,
             });
-            writer.lock().await.save_progress(request, current).await?;
         }
+        writer
+            .lock()
+            .await
+            .save_progress(request, progress.load(Ordering::Relaxed))
+            .await?;
         Ok(())
     }
 
@@ -1039,37 +1061,64 @@ impl HlsBackend {
                 .await?;
             }
 
-            let new_segments: Vec<&Segment> = media
-                .segments
-                .iter()
-                .filter(|segment| !seen.contains(&segment.sequence))
-                .collect();
-            for segment in new_segments {
-                let options = options_for_origin(&request.options, &trust_origin, &segment.uri);
-                let size = self
-                    .download_live_segment(
-                        &request,
-                        &options,
-                        segment,
-                        &temp_dir,
-                        &keys,
-                        &segment_events,
-                    )
+            let batch: Vec<Segment> = live_batch(
+                &media.segments,
+                &seen,
+                ordered.len(),
+                total_duration,
+                duration_limit,
+                segment_limit,
+            )
+            .into_iter()
+            .cloned()
+            .collect();
+            if !batch.is_empty() {
+                let concurrency = request.options.connections.max(1).min(batch.len());
+                let request_ref = &request;
+                let temp_dir_ref = &temp_dir;
+                let keys_ref = &keys;
+                let mut results = stream::iter(batch.into_iter().enumerate())
+                    .map(|(position, segment): (usize, Segment)| {
+                        let options =
+                            options_for_origin(&request_ref.options, &trust_origin, &segment.uri);
+                        let segment_events = segment_events.clone();
+                        async move {
+                            let sequence = segment.sequence;
+                            let duration = segment.duration;
+                            let size = self
+                                .download_live_segment(
+                                    request_ref,
+                                    &options,
+                                    &segment,
+                                    temp_dir_ref,
+                                    keys_ref,
+                                    &segment_events,
+                                )
+                                .await?;
+                            Ok::<_, Error>((position, sequence, duration, size))
+                        }
+                    })
+                    .buffer_unordered(concurrency)
+                    .try_collect::<Vec<_>>()
                     .await?;
-                seen.insert(segment.sequence);
-                ordered.push(segment.sequence);
-                total_duration += segment.duration;
-                let current = progress.fetch_add(size, Ordering::Relaxed) + size;
-                request.events.emit(EventKind::Progress {
-                    task_id: request.task_id,
-                    file: relative.clone(),
-                    downloaded_bytes: current,
-                    total_bytes: None,
-                });
-                writer.lock().await.save_progress(&request, current).await?;
-                if live_limit_reached(&ordered, total_duration, duration_limit, segment_limit) {
-                    break;
+                results.sort_by_key(|(position, _, _, _)| *position);
+                for (_, sequence, duration, size) in results {
+                    seen.insert(sequence);
+                    ordered.push(sequence);
+                    total_duration += duration;
+                    let current = progress.fetch_add(size, Ordering::Relaxed) + size;
+                    request.events.emit(EventKind::Progress {
+                        task_id: request.task_id,
+                        file: relative.clone(),
+                        downloaded_bytes: current,
+                        total_bytes: None,
+                    });
                 }
+                writer
+                    .lock()
+                    .await
+                    .save_progress(&request, progress.load(Ordering::Relaxed))
+                    .await?;
             }
             last_sequence = ordered.last().copied().or(last_sequence);
             if media.end_list
@@ -1223,6 +1272,33 @@ impl HlsBackend {
             Ok(size)
         }
     }
+}
+
+/// Selects the unseen segments that fit within the remaining capture limits.
+fn live_batch<'a>(
+    segments: &'a [Segment],
+    seen: &HashSet<u64>,
+    ordered_len: usize,
+    total_duration: f64,
+    duration_limit: Option<u64>,
+    segment_limit: Option<usize>,
+) -> Vec<&'a Segment> {
+    let mut batch = Vec::new();
+    let mut duration = total_duration;
+    for segment in segments {
+        if seen.contains(&segment.sequence) {
+            continue;
+        }
+        if segment_limit.is_some_and(|limit| ordered_len + batch.len() >= limit) {
+            break;
+        }
+        if duration_limit.is_some_and(|limit| duration >= limit as f64) {
+            break;
+        }
+        batch.push(segment);
+        duration += segment.duration;
+    }
+    batch
 }
 
 fn live_limit_reached(
@@ -1434,6 +1510,50 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+
+    fn segment(sequence: u64, duration: f64) -> Segment {
+        Segment {
+            uri: format!("https://example.com/{sequence}.ts")
+                .parse()
+                .unwrap(),
+            duration,
+            byte_range: None,
+            discontinuity: false,
+            key: None,
+            sequence,
+        }
+    }
+
+    #[test]
+    fn live_batches_respect_seen_sequences_and_limits() {
+        let segments = vec![segment(10, 4.0), segment(11, 4.0), segment(12, 4.0)];
+        let batch = live_batch(&segments, &HashSet::from([11]), 0, 0.0, None, None);
+        assert_eq!(
+            batch
+                .iter()
+                .map(|segment| segment.sequence)
+                .collect::<Vec<_>>(),
+            vec![10, 12]
+        );
+
+        let batch = live_batch(&segments, &HashSet::new(), 0, 0.0, None, Some(2));
+        assert_eq!(
+            batch
+                .iter()
+                .map(|segment| segment.sequence)
+                .collect::<Vec<_>>(),
+            vec![10, 11]
+        );
+
+        let batch = live_batch(&segments, &HashSet::new(), 1, 9.0, Some(10), None);
+        assert_eq!(
+            batch
+                .iter()
+                .map(|segment| segment.sequence)
+                .collect::<Vec<_>>(),
+            vec![10]
+        );
+    }
 
     const VIDEO_PLAYLIST: &str = "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:4.0,\nv0.ts\n#EXTINF:4.0,\nv1.ts\n#EXT-X-ENDLIST\n";
     const AUDIO_PLAYLIST: &str = "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:4.0,\na0.ts\n#EXTINF:4.0,\na1.ts\n#EXT-X-ENDLIST\n";
