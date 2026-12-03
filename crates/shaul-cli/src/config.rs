@@ -308,6 +308,18 @@ pub fn apply_env(config: &mut Config) -> Result<()> {
     if let Some(value) = env_parse::<bool>("SHAUL_ED2K_UDP_SOURCE_QUERY")? {
         config.ed2k.udp_source_query = value;
     }
+    if let Some(value) = env_parse::<bool>("SHAUL_ED2K_KAD")? {
+        config.ed2k.kad = value;
+    }
+    if let Some(value) = env("SHAUL_ED2K_KAD_NODES") {
+        config.ed2k.kad_nodes = non_empty_path(PathBuf::from(value));
+    }
+    if let Some(value) = env("SHAUL_ED2K_KAD_BOOTSTRAP") {
+        config.ed2k.kad_bootstrap = split_list(&value);
+    }
+    if let Some(value) = env_parse::<u64>("SHAUL_ED2K_KAD_TIMEOUT_SECS")? {
+        config.ed2k.kad_timeout_secs = value;
+    }
     Ok(())
 }
 
@@ -405,6 +417,15 @@ pub fn get_value(config: &Config, key: &str) -> Result<String> {
         "ed2k.callback_timeout_secs" => config.ed2k.callback_timeout_secs.to_string(),
         "ed2k.obfuscation" => config.ed2k.obfuscation.to_string(),
         "ed2k.udp_source_query" => config.ed2k.udp_source_query.to_string(),
+        "ed2k.kad" => config.ed2k.kad.to_string(),
+        "ed2k.kad_nodes" => config
+            .ed2k
+            .kad_nodes
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default(),
+        "ed2k.kad_bootstrap" => config.ed2k.kad_bootstrap.join(","),
+        "ed2k.kad_timeout_secs" => config.ed2k.kad_timeout_secs.to_string(),
         "state_dir" => config
             .state_dir
             .as_ref()
@@ -580,6 +601,16 @@ pub fn set_value(config: &mut Config, key: &str, value: &str) -> Result<()> {
         "ed2k.callback_timeout_secs" => config.ed2k.callback_timeout_secs = parse_value(value)?,
         "ed2k.obfuscation" => config.ed2k.obfuscation = parse_value(value)?,
         "ed2k.udp_source_query" => config.ed2k.udp_source_query = parse_value(value)?,
+        "ed2k.kad" => config.ed2k.kad = parse_value(value)?,
+        "ed2k.kad_nodes" => {
+            config.ed2k.kad_nodes = if value.trim().is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(value))
+            };
+        }
+        "ed2k.kad_bootstrap" => config.ed2k.kad_bootstrap = split_list(value),
+        "ed2k.kad_timeout_secs" => config.ed2k.kad_timeout_secs = parse_value(value)?,
         "state_dir" => {
             config.state_dir = if value.trim().is_empty() {
                 None
@@ -784,6 +815,14 @@ struct PartialEd2k {
     obfuscation: Option<bool>,
     #[serde(default)]
     udp_source_query: Option<bool>,
+    #[serde(default)]
+    kad: Option<bool>,
+    #[serde(default)]
+    kad_nodes: Option<PathBuf>,
+    #[serde(default)]
+    kad_bootstrap: Option<Vec<String>>,
+    #[serde(default)]
+    kad_timeout_secs: Option<u64>,
 }
 
 impl PartialConfig {
@@ -960,6 +999,18 @@ impl PartialConfig {
             }
             if let Some(value) = ed2k.udp_source_query {
                 config.ed2k.udp_source_query = value;
+            }
+            if let Some(value) = ed2k.kad {
+                config.ed2k.kad = value;
+            }
+            if let Some(value) = ed2k.kad_nodes {
+                config.ed2k.kad_nodes = non_empty_path(value);
+            }
+            if let Some(value) = ed2k.kad_bootstrap {
+                config.ed2k.kad_bootstrap = value;
+            }
+            if let Some(value) = ed2k.kad_timeout_secs {
+                config.ed2k.kad_timeout_secs = value;
             }
         }
         if let Some(value) = self.state_dir {
@@ -1208,6 +1259,36 @@ verify_aich = false
         set_value(&mut config, "ed2k.obfuscation", "false").unwrap();
         assert_eq!(get_value(&config, "ed2k.obfuscation").unwrap(), "false");
         assert!(!config.ed2k.obfuscation);
+    }
+
+    #[test]
+    fn gets_and_sets_ed2k_kad_values() {
+        let mut config = Config::default();
+        assert!(config.ed2k.kad);
+        set_value(&mut config, "ed2k.kad", "false").unwrap();
+        assert_eq!(get_value(&config, "ed2k.kad").unwrap(), "false");
+        assert!(!config.ed2k.kad);
+
+        set_value(&mut config, "ed2k.kad_nodes", "/tmp/nodes.dat").unwrap();
+        assert_eq!(
+            get_value(&config, "ed2k.kad_nodes").unwrap(),
+            Path::new("/tmp/nodes.dat").display().to_string()
+        );
+        set_value(&mut config, "ed2k.kad_nodes", "").unwrap();
+        assert_eq!(config.ed2k.kad_nodes, None);
+
+        set_value(
+            &mut config,
+            "ed2k.kad_bootstrap",
+            "1.2.3.4:5000, 5.6.7.8:5000",
+        )
+        .unwrap();
+        assert_eq!(
+            get_value(&config, "ed2k.kad_bootstrap").unwrap(),
+            "1.2.3.4:5000,5.6.7.8:5000"
+        );
+        set_value(&mut config, "ed2k.kad_timeout_secs", "9").unwrap();
+        assert_eq!(get_value(&config, "ed2k.kad_timeout_secs").unwrap(), "9");
     }
 
     #[test]

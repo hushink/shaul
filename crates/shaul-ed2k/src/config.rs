@@ -40,6 +40,15 @@ pub struct Ed2kConfig {
     /// Whether to query configured servers for sources over UDP as well as
     /// TCP.
     pub udp_source_query: bool,
+    /// Whether to query the Kad DHT for sources.
+    pub kad: bool,
+    /// Path to an eMule `nodes.dat` Kad bootstrap contact list.
+    pub kad_nodes: Option<PathBuf>,
+    /// `host:port` UDP seed addresses used for a Kad bootstrap request when
+    /// no contacts are loaded from `kad_nodes`.
+    pub kad_bootstrap: Vec<String>,
+    /// Timeout in seconds for one Kad request round.
+    pub kad_timeout_secs: u64,
 }
 
 impl Default for Ed2kConfig {
@@ -58,6 +67,10 @@ impl Default for Ed2kConfig {
             callback_timeout_secs: 30,
             obfuscation: true,
             udp_source_query: true,
+            kad: true,
+            kad_nodes: None,
+            kad_bootstrap: Vec::new(),
+            kad_timeout_secs: 3,
         }
     }
 }
@@ -161,6 +174,34 @@ impl Ed2kConfigBuilder {
         self
     }
 
+    /// Enables or disables Kad DHT source lookups.
+    pub fn kad(mut self, enabled: bool) -> Self {
+        self.config.kad = enabled;
+        self
+    }
+
+    /// Sets the eMule `nodes.dat` Kad contact list path.
+    pub fn kad_nodes(mut self, path: impl Into<PathBuf>) -> Self {
+        self.config.kad_nodes = Some(path.into());
+        self
+    }
+
+    /// Sets the Kad bootstrap seed addresses.
+    pub fn kad_bootstrap<I, S>(mut self, seeds: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.config.kad_bootstrap = seeds.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets the Kad request round timeout in seconds.
+    pub fn kad_timeout_secs(mut self, seconds: u64) -> Self {
+        self.config.kad_timeout_secs = seconds;
+        self
+    }
+
     /// Returns the configured value.
     pub fn build(self) -> Ed2kConfig {
         self.config
@@ -188,6 +229,32 @@ mod tests {
     fn obfuscation_defaults_on_and_builds() {
         assert!(Ed2kConfig::default().obfuscation);
         assert!(!Ed2kConfig::builder().obfuscation(false).build().obfuscation);
+    }
+
+    #[test]
+    fn kad_settings_default_and_build() {
+        let config = Ed2kConfig::default();
+        assert!(config.kad);
+        assert_eq!(config.kad_nodes, None);
+        assert!(config.kad_bootstrap.is_empty());
+        assert_eq!(config.kad_timeout_secs, 3);
+
+        let config = Ed2kConfig::builder()
+            .kad(false)
+            .kad_nodes("/tmp/nodes.dat")
+            .kad_bootstrap(["1.2.3.4:5000", "5.6.7.8:5000"])
+            .kad_timeout_secs(7)
+            .build();
+        assert!(!config.kad);
+        assert_eq!(
+            config.kad_nodes.as_deref(),
+            Some(std::path::Path::new("/tmp/nodes.dat"))
+        );
+        assert_eq!(
+            config.kad_bootstrap,
+            vec!["1.2.3.4:5000".to_string(), "5.6.7.8:5000".to_string()]
+        );
+        assert_eq!(config.kad_timeout_secs, 7);
     }
 
     #[test]

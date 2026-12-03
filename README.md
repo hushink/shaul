@@ -293,7 +293,12 @@ HTTPS URLs also accept `/tree/<rev>`, `/blob/<rev>/<path>` and
 - IPv4 only. LowID peers are reached through server callbacks when a reachable
   listen port is configured; peer TCP streams support eMule CryptLayer
   obfuscation when SX2 supplies the peer's user hash, and configured servers
-  are also queried for sources over UDP. Kad (the DHT), server-connection DH
+  are also queried for sources over UDP.
+- Query-only Kad (the Kademlia DHT): loads an eMule `nodes.dat` (v1/v2/v3)
+  and/or bootstrap seeds, walks the DHT towards the file hash, and asks the
+  closest nodes for sources. Outgoing requests use Kad2 UDP obfuscation and
+  compressed Kad responses are accepted. Kad is never written to: sources,
+  keywords, notes and request answers are not published. Server-connection DH
   obfuscation, compression of file data and IPv6 are not implemented.
 
 ### Integrity and post-processing

@@ -38,7 +38,18 @@ server, and never sends source-exchange answers.
   encryption are rejected on plain connections.
 - Server UDP source queries: configured servers are also asked with
   `OP_GLOBGETSOURCES`/`OP_GLOBGETSOURCES2` on their TCP port plus four, and
-  the returned sources are merged with TCP results. This is not Kad.
+  the returned sources are merged with TCP results.
+- Query-only Kad DHT source lookup: loads an eMule `nodes.dat` (v1, v2 or the
+  v3 bootstrap edition) and/or configured bootstrap seeds, walks the DHT
+  towards the file hash with `KADEMLIA2_REQ`/`KADEMLIA2_RES`, asks nodes that
+  answer for a wider candidate set (`KADEMLIA_FIND_VALUE_MORE`), and finally
+  asks the closest nodes with
+  `KADEMLIA2_SEARCH_SOURCE_REQ`/`KADEMLIA2_SEARCH_SOURCE_RES`. Source tags
+  (`TAG_SOURCEIP`, `TAG_SOURCEPORT`, `TAG_SOURCEUPORT`, `TAG_SOURCETYPE`) are
+  decoded into direct TCP sources. Outgoing Kad requests use Kad2 UDP
+  obfuscation (`MD5(target node ID || random)`), and zlib-compressed `0xE5`
+  Kad responses are accepted. This client never publishes sources, keywords or
+  notes and never answers Kad requests.
 
 ## Usage
 
@@ -58,6 +69,8 @@ use shaul::{Config, Ed2kConfig};
 let ed2k = Ed2kConfig::builder()
     .servers(["1.2.3.4:4661"])
     .server_list("~/.config/shaul/server.met") // optional
+    .kad_nodes("~/.config/shaul/nodes.dat")    // optional Kad contact list
+    .kad_bootstrap(["1.2.3.4:5000"])           // optional UDP seeds
     .peer_limit(8)
     .build();
 let config = Config::builder().ed2k(ed2k).build();
@@ -73,8 +86,9 @@ CLI owns the `[ed2k]` table in `config.toml` and maps it to this type.
   `listen_port` (zero picks an ephemeral port) is reachable.
 - Server and peer TCP connections honor `network.proxy` / `no_proxy`
   (`http://` CONNECT or `socks5://`) and the global/task bandwidth limits.
-- Kad (the Kademlia DHT), IPv6, server-connection DH obfuscation and seeding
-  are not implemented.
+- Kad is query-only: publishing sources, keywords and notes, answering Kad
+  requests, IPv6, server-connection DH obfuscation and seeding are not
+  implemented. A Kad lookup can take tens of seconds on a lossy network.
 - Peers may send zlib-compressed file parts; both `OP_COMPRESSEDPART` variants
   are decompressed and verified. This client never sends compressed data.
 - Servers are never bundled or fetched automatically; use
@@ -99,6 +113,15 @@ $env:SHAUL_ED2K_TEST_SERVER_LIST = 'server.met'
 $env:SHAUL_ED2K_TEST_HASH = '0123456789ABCDEF0123456789ABCDEF'
 $env:SHAUL_ED2K_TEST_SIZE = '123456789'
 cargo test -p shaul-ed2k --test live_udp -- --ignored --nocapture
+```
+
+`live_kad` loads a local `nodes.dat` and performs a live DHT source lookup:
+
+```console
+$env:SHAUL_ED2K_TEST_KAD_NODES = 'nodes.dat'
+$env:SHAUL_ED2K_TEST_HASH = '0123456789ABCDEF0123456789ABCDEF'
+$env:SHAUL_ED2K_TEST_SIZE = '123456789'
+cargo test -p shaul-ed2k --test live_kad -- --ignored --nocapture
 ```
 
 For files too large to download in a test, `live_part` downloads the first

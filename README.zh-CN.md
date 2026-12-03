@@ -271,7 +271,11 @@ DASH 链接用 `--include`/`--exclude` 选择变体或 Representation。
   `shaul ed2k add-server` 与 `shaul ed2k update-serverlist` 显式管理列表。
 - 仅 IPv4。配置可达监听端口时通过服务器回调连接 LowID peer；SX2 提供 peer
   user hash 时支持 eMule CryptLayer 混淆；配置的服务器也会通过 UDP 查询源。
-  暂不支持 Kad（DHT）、服务器连接的 DH 混淆、文件数据传输压缩与 IPv6。
+- 只读 Kad（Kademlia DHT）：加载 eMule `nodes.dat`（v1/v2/v3）和/或
+  bootstrap 种子，沿文件哈希向 DHT 靠近，并向最近的节点查询源。发出的请求
+  使用 Kad2 UDP 混淆，也接受 zlib 压缩的 Kad 响应。从不写入 Kad：不发布源、
+  关键词、注释，也不应答任何 Kad 请求。暂不支持服务器连接的 DH 混淆、
+  文件数据传输压缩与 IPv6。
 
 ### 校验与后处理
 

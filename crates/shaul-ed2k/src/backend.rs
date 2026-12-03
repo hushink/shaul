@@ -24,6 +24,7 @@ use tokio::sync::Semaphore;
 use crate::callback::CallbackListener;
 use crate::config::Ed2kConfig;
 use crate::hash::{BLOCK_SIZE, Ed2kHash, PART_SIZE, hash_file, md4_bytes, part_count};
+use crate::kad::{KadClient, read_nodes_dat};
 use crate::link::PROTOCOL;
 use crate::metadata::{Ed2kMetadata, parse_metadata};
 use crate::peer::{PeerSession, PeerSessionConfig, SourceSink};
@@ -179,6 +180,84 @@ impl Ed2kBackend {
         servers
     }
 
+    /// Whether Kad would be consulted for sources.
+    fn kad_configured(&self) -> bool {
+        self.config.kad
+            && (self.config.kad_nodes.is_some() || !self.config.kad_bootstrap.is_empty())
+    }
+
+    /// Looks `metadata` up in the Kad DHT and appends any sources found.
+    async fn collect_kad_sources(
+        &self,
+        metadata: &Ed2kMetadata,
+        sources: &mut Vec<DirectSource>,
+        seen: &mut HashSet<SocketAddrV4>,
+    ) {
+        if !self.kad_configured() {
+            return;
+        }
+        let timeout = Duration::from_secs(self.config.kad_timeout_secs.max(1));
+        let mut client = match KadClient::bind(timeout).await {
+            Ok(client) => client,
+            Err(error) => {
+                tracing::warn!(%error, "could not open a Kad UDP socket");
+                return;
+            }
+        };
+        if let Some(path) = &self.config.kad_nodes {
+            match read_nodes_dat(path) {
+                Ok(contacts) => client.add_contacts(contacts),
+                Err(error) => tracing::warn!(
+                    path = %path.display(),
+                    %error,
+                    "could not read ED2K Kad nodes.dat"
+                ),
+            }
+        }
+
+        let mut seeds = Vec::new();
+        let mut seen_seeds = HashSet::new();
+        for raw in &self.config.kad_bootstrap {
+            match SocketAddrV4::from_str(raw.trim()) {
+                Ok(address) => {
+                    if seen_seeds.insert(address) {
+                        seeds.push(address);
+                    }
+                }
+                Err(_) => tracing::warn!(
+                    seed = %raw,
+                    "ignoring Kad bootstrap address that is not an IPv4 host:port"
+                ),
+            }
+        }
+        if seeds.is_empty() {
+            let contacts: Vec<_> = client.contacts().iter().take(8).copied().collect();
+            if let Err(error) = client.bootstrap_contacts(&contacts).await {
+                tracing::warn!(%error, "ED2K Kad bootstrap failed");
+            }
+        } else if let Err(error) = client.bootstrap(&seeds).await {
+            tracing::warn!(%error, "ED2K Kad bootstrap failed");
+        }
+        if client.contacts().is_empty() {
+            return;
+        }
+
+        match client
+            .find_sources(*metadata.hash.as_bytes(), metadata.size)
+            .await
+        {
+            Ok(found) => {
+                for source in found {
+                    let address = source.tcp_addr();
+                    if address.port() != 0 && seen.insert(address) {
+                        sources.push(DirectSource::plain(address));
+                    }
+                }
+            }
+            Err(error) => tracing::warn!(%error, "ED2K Kad source lookup failed"),
+        }
+    }
+
     async fn collect_sources(
         &self,
         metadata: &Ed2kMetadata,
@@ -256,12 +335,21 @@ impl Ed2kBackend {
             }
         }
 
+        let kad_configured = self.kad_configured();
+        if kad_configured && sources.len() + low_sources.len() < source_target {
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            self.collect_kad_sources(metadata, &mut sources, &mut seen)
+                .await;
+        }
+
         let had_low_ids = !low_sources.is_empty();
         if !self.config.callback {
             low_sources.clear();
         }
         if sources.is_empty() && low_sources.is_empty() {
-            return Err(if had_servers {
+            return Err(if had_servers || kad_configured {
                 if had_low_ids {
                     Error::Backend("ED2K sources are LowID and callbacks are disabled".to_string())
                 } else {
@@ -1197,6 +1285,7 @@ mod tests {
     use super::*;
     use crate::aich;
     use crate::hash::{BLOCK_SIZE, PART_SIZE, hash_bytes, md4_bytes, part_count};
+    use crate::kad::kad_target;
     use crate::parser::{META_AICH, META_HASH, META_NAME, META_PART_HASHES, META_SIZE};
     use crate::protocol::{
         EmuleInfo, Hello, HelloAnswer, build_emule_info, build_hello, build_hello_answer,
@@ -1856,6 +1945,121 @@ mod tests {
         );
         assert!(low.is_empty());
         responder.await.unwrap();
+    }
+
+    fn kad_packet(opcode: u8, payload: &[u8]) -> Vec<u8> {
+        let mut packet = vec![0xE4, opcode];
+        packet.extend_from_slice(payload);
+        packet
+    }
+
+    fn kad_bootstrap_response(id: [u8; 16]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&id);
+        payload.extend_from_slice(&4662_u16.to_le_bytes());
+        payload.push(5);
+        payload.extend_from_slice(&0_u16.to_le_bytes());
+        kad_packet(0x09, &payload)
+    }
+
+    fn kad_find_value_response(hash: &[u8; 16]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(hash);
+        payload.push(0);
+        kad_packet(0x29, &payload)
+    }
+
+    fn kad_push_tag(payload: &mut Vec<u8>, tag_type: u8, name: u8, value: &[u8]) {
+        payload.push(tag_type);
+        payload.extend_from_slice(&1_u16.to_le_bytes());
+        payload.push(name);
+        payload.extend_from_slice(value);
+    }
+
+    fn kad_source_response(hash: &[u8; 16], source_ip: Ipv4Addr) -> Vec<u8> {
+        let mut tags = vec![4];
+        kad_push_tag(&mut tags, 0x09, 0xFF, &[1]);
+        kad_push_tag(&mut tags, 0x08, 0xFD, &4662_u16.to_le_bytes());
+        kad_push_tag(&mut tags, 0x08, 0xFC, &5000_u16.to_le_bytes());
+        let octets = source_ip.octets();
+        kad_push_tag(
+            &mut tags,
+            0x03,
+            0xFE,
+            &[octets[3], octets[2], octets[1], octets[0]],
+        );
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&[0x77; 16]);
+        payload.extend_from_slice(hash);
+        payload.extend_from_slice(&1_u16.to_le_bytes());
+        payload.extend_from_slice(&[0x88; 16]);
+        payload.extend_from_slice(&tags);
+        kad_packet(0x3B, &payload)
+    }
+
+    #[tokio::test]
+    async fn collects_sources_over_kad() {
+        let data: Vec<u8> = (0..1000).map(|index| (index % 251) as u8).collect();
+        let hash = *hash_bytes(&data).as_bytes();
+        let target = kad_target(hash);
+        let seed = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let SocketAddr::V4(seed_addr) = seed.local_addr().unwrap() else {
+            unreachable!();
+        };
+        let mut node_id = [0x11; 16];
+        node_id[..4].copy_from_slice(&target[..4]);
+        let source_ip = Ipv4Addr::new(203, 0, 113, 9);
+        let responder = tokio::spawn(async move {
+            let mut buffer = vec![0_u8; 1024];
+
+            let (length, from) = seed.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(&buffer[..length], &[0xE4, 0x01]);
+            seed.send_to(&kad_bootstrap_response(node_id), from)
+                .await
+                .unwrap();
+
+            let (_, from) = seed.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(buffer[1], 0x21);
+            assert_eq!(buffer[2], 2);
+            assert_eq!(&buffer[3..19], &target);
+            assert_eq!(&buffer[19..35], &node_id);
+            seed.send_to(&kad_find_value_response(&target), from)
+                .await
+                .unwrap();
+
+            let (length, from) = seed.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(buffer[1], 0x34);
+            assert_eq!(&buffer[2..18], &target);
+            assert_eq!(u64::from_le_bytes(buffer[20..28].try_into().unwrap()), 1000);
+            assert_eq!(length, 28);
+            seed.send_to(&kad_source_response(&target, source_ip), from)
+                .await
+                .unwrap();
+        });
+
+        let ed2k = Ed2kConfig::builder()
+            .kad(true)
+            .kad_bootstrap([seed_addr.to_string()])
+            .kad_timeout_secs(1)
+            .build();
+        let backend = Ed2kBackend::new(&ed2k);
+        let metadata = parse_metadata(&resource(&data).metadata).unwrap();
+        let core = CoreConfig::default();
+        let options = core
+            .resolve(Path::new("."), &TaskOptions::default())
+            .unwrap();
+        let (direct, low) = backend
+            .collect_sources(&metadata, &options, &CancellationToken::new())
+            .await
+            .unwrap();
+        responder.await.unwrap();
+
+        assert_eq!(
+            direct,
+            vec![DirectSource::plain(SocketAddrV4::new(source_ip, 4662))]
+        );
+        assert!(low.is_empty());
     }
 
     #[test]

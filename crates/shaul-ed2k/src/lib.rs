@@ -5,8 +5,9 @@
 //! reached through server callbacks when the configured listener port is
 //! reachable from the internet. Peer TCP streams support eMule CryptLayer
 //! obfuscation when the source exchange entry carries the peer's user hash.
-//! Configured servers are also queried for sources over UDP; Kad (the
-//! Kademlia DHT) is not implemented.
+//! Configured servers are also queried for sources over UDP. Kad source
+//! lookups are read-only, use Kad2 UDP obfuscation for outgoing requests, and
+//! never publish or answer DHT requests.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -23,6 +24,8 @@ pub mod config;
 pub mod crypt;
 /// ED2K hashing and AICH Base32 helpers.
 pub mod hash;
+/// Query-only Kad (Kademlia DHT) client and packet code.
+pub mod kad;
 /// Parsing of `ed2k://` file, server and server-list links.
 pub mod link;
 /// Decoding ED2K fields from a shaul resource's metadata map.
