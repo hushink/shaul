@@ -252,6 +252,20 @@ pub struct ResolvedOptions {
     pub user_agent: String,
 }
 
+impl ResolvedOptions {
+    /// Effective aggregate bandwidth limit: the lower of the global and
+    /// per-task caps, ignoring zero values.
+    pub fn rate_limit_bps(&self) -> Option<u64> {
+        let global = self.rate_limit.filter(|value| *value > 0);
+        let task = self.task_rate_limit.filter(|value| *value > 0);
+        match (global, task) {
+            (Some(global), Some(task)) => Some(global.min(task)),
+            (Some(rate), None) | (None, Some(rate)) => Some(rate),
+            (None, None) => None,
+        }
+    }
+}
+
 /// Builds a [`CoreConfig`] from its defaults.
 #[derive(Clone, Debug)]
 #[must_use = "builders do nothing unless build() is called"]
@@ -780,6 +794,20 @@ mod tests {
         };
         let resolved = config.resolve(Path::new("/tmp"), &options).unwrap();
         assert_eq!(resolved.cache, Some(true));
+    }
+
+    #[test]
+    fn effective_rate_uses_the_lower_of_global_and_task_limits() {
+        let mut options = CoreConfig::default()
+            .resolve(Path::new("."), &TaskOptions::default())
+            .unwrap();
+        assert_eq!(options.rate_limit_bps(), None);
+        options.rate_limit = Some(1_000);
+        assert_eq!(options.rate_limit_bps(), Some(1_000));
+        options.task_rate_limit = Some(500);
+        assert_eq!(options.rate_limit_bps(), Some(500));
+        options.rate_limit = Some(2_000);
+        assert_eq!(options.rate_limit_bps(), Some(500));
     }
 
     #[test]

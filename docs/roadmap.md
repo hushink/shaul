@@ -52,7 +52,7 @@
 - token bucket 覆盖所有 HTTP Range 流；暂停/取消必须立即释放等待。
 - 默认不限速；HTTP/Hub 与 ED2K 使用共享 token bucket（ED2K 对同一任务的所有
   peer 聚合限速），BitTorrent 通过 librqbit `LimitsConfig` 提供独立的下载/
-  上传限速；FTP 限速尚未接入。
+  上传限速；FTP 数据流同样使用共享 token bucket。
 - 测试：吞吐不超过上限 + 容差、单任务覆盖生效、取消不挂死。
 
 ### 可替换解压器

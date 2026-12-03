@@ -604,7 +604,10 @@ impl DownloadBackend for Ed2kBackend {
         let mut known: HashSet<SocketAddrV4> = sources.iter().copied().collect();
         let source_sink = SourceSink::default();
         let part_total = part_count(metadata.size) as usize;
-        let limiter = effective_rate(&request.options).map(|rate| Arc::new(RateLimiter::new(rate)));
+        let limiter = request
+            .options
+            .rate_limit_bps()
+            .map(|rate| Arc::new(RateLimiter::new(rate)));
         let worker_limit = sources.len().min(self.peer_limit()).min(part_total);
         if worker_limit > 1 {
             let parallel: Vec<SocketAddrV4> = sources.drain(..worker_limit).collect();
@@ -846,16 +849,6 @@ async fn verify_file_hash(path: &Path, metadata: &Ed2kMetadata) -> Result<()> {
 
 fn backend_error(message: String) -> Error {
     Error::Backend(message)
-}
-
-fn effective_rate(options: &ResolvedOptions) -> Option<u64> {
-    let global = options.rate_limit.filter(|value| *value > 0);
-    let task = options.task_rate_limit.filter(|value| *value > 0);
-    match (global, task) {
-        (Some(global), Some(task)) => Some(global.min(task)),
-        (Some(rate), None) | (None, Some(rate)) => Some(rate),
-        (None, None) => None,
-    }
 }
 
 #[cfg(test)]
@@ -1437,20 +1430,6 @@ mod tests {
             }
         });
         (address, handle)
-    }
-
-    #[test]
-    fn effective_rate_uses_the_lower_of_global_and_task_limits() {
-        let mut options = CoreConfig::default()
-            .resolve(Path::new("."), &TaskOptions::default())
-            .unwrap();
-        assert_eq!(effective_rate(&options), None);
-        options.rate_limit = Some(1_000);
-        assert_eq!(effective_rate(&options), Some(1_000));
-        options.task_rate_limit = Some(500);
-        assert_eq!(effective_rate(&options), Some(500));
-        options.rate_limit = Some(2_000);
-        assert_eq!(effective_rate(&options), Some(500));
     }
 
     #[test]

@@ -36,7 +36,8 @@ backend is protocol-isolated: `shaul-core` does not depend on FTP or
   reconnects and restarts from zero.
 - FTP transfers participate in the opt-in content-addressed cache when a
   checksum and size are known.
-- FTPS is not enabled.
+- Global and per-task bandwidth limits apply to the FTP data stream.
+- FTPS and FTP proxies are not enabled.
 
 ## Documentation
 

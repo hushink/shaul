@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use percent_encoding::percent_decode_str;
+use shaul_core::rate::RateLimiter;
 use shaul_core::{
     Auth, BackendCapabilities, ByteRange, ContentCache, DownloadBackend, DownloadOutcome,
     DownloadRequest, Error, EventKind, EventSink, FileOutcome, FileResume, Resource, ResourceFile,
@@ -297,6 +298,7 @@ impl DownloadBackend for FtpBackend {
             }
         };
 
+        let limiter = request.options.rate_limit_bps().map(RateLimiter::new);
         let mut buffer = vec![0u8; READ_BUFFER_SIZE];
         let mut since_checkpoint = 0u64;
         loop {
@@ -328,6 +330,15 @@ impl DownloadBackend for FtpBackend {
             part_file.write_all(&buffer[..read]).await?;
             offset += read as u64;
             progress.fetch_add(read as u64, Ordering::Relaxed);
+            if let Some(limiter) = &limiter
+                && let Err(error) = limiter.throttle(read as u64, &request.cancel).await
+            {
+                checkpoint(&request, &mut task_resume, &mut file_resume, offset).await?;
+                part_file.sync_all().await?;
+                progress_stop.cancel();
+                let _ = reporter.await;
+                return Err(error);
+            }
             since_checkpoint += read as u64;
             if since_checkpoint >= request.options.segment_size {
                 checkpoint(&request, &mut task_resume, &mut file_resume, offset).await?;

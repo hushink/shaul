@@ -33,7 +33,8 @@ $ shaul download ftp://user:password@example.com/pub/file.bin --dir ./downloads
 - 续传使用 `REST` 加 `SIZE`/`MDTM`；若服务器拒绝 `REST`，shaul 会重新连接
   并从零开始。
 - 已知校验值和文件大小时，FTP 传输也会参与可选的内容寻址缓存。
-- 未启用 FTPS。
+- 全局与单任务限速会作用于 FTP 数据流。
+- 未启用 FTPS 与 FTP 代理。
 
 ## 文档
 

@@ -356,8 +356,8 @@ Yes in the 1.1 line:
 
 The proxy covers HTTP/Hub, ED2K server and peer TCP, and the BitTorrent peer
 TCP transport (`bt.proxy`). FTP is not proxied yet; BitTorrent DHT/UDP traffic
-does not follow a SOCKS TCP proxy. Rate limits cover HTTP/Hub, ED2K and
-BitTorrent; FTP limiting is not implemented yet. The library facade does not read config files or environment variables;
+does not follow a SOCKS TCP proxy. Rate limits cover HTTP/Hub, ED2K, FTP and
+BitTorrent; FTP proxying and FTPS are not implemented yet. The library facade does not read config files or environment variables;
 only the CLI does. Library callers fill the fields they need with the config
 builders or their own deserialization.
 
