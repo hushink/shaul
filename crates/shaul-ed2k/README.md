@@ -36,6 +36,11 @@ server, and never sends source-exchange answers.
   performs the RC4 handshake before `OP_HELLO`. Inbound obfuscated connections
   (including callbacks) are detected and accepted, and peers that require
   encryption are rejected on plain connections.
+- Server-connection DH obfuscation: servers that advertise
+  `ST_TCPPORTOBFUSCATION` in `server.met` are reached on that port and the
+  client performs eMule's 768-bit Diffie-Hellman exchange before the encrypted
+  login. The handshake and all following server traffic use RC4 keys derived
+  from the shared secret.
 - Server UDP source queries: configured servers are also asked with
   `OP_GLOBGETSOURCES`/`OP_GLOBGETSOURCES2` on their TCP port plus four, and
   the returned sources are merged with TCP results.
@@ -87,8 +92,11 @@ CLI owns the `[ed2k]` table in `config.toml` and maps it to this type.
 - Server and peer TCP connections honor `network.proxy` / `no_proxy`
   (`http://` CONNECT or `socks5://`) and the global/task bandwidth limits.
 - Kad is query-only: publishing sources, keywords and notes, answering Kad
-  requests, IPv6, server-connection DH obfuscation and seeding are not
-  implemented. A Kad lookup can take tens of seconds on a lossy network.
+  requests, IPv6 and seeding are not implemented. A Kad lookup can take tens of
+  seconds on a lossy network.
+- Server-connection obfuscation is used only when `server.met` advertises an
+  obfuscation port. Manually configured `servers` entries are connected
+  plainly.
 - Peers may send zlib-compressed file parts; both `OP_COMPRESSEDPART` variants
   are decompressed and verified. This client never sends compressed data.
 - Servers are never bundled or fetched automatically; use
@@ -113,6 +121,14 @@ $env:SHAUL_ED2K_TEST_SERVER_LIST = 'server.met'
 $env:SHAUL_ED2K_TEST_HASH = '0123456789ABCDEF0123456789ABCDEF'
 $env:SHAUL_ED2K_TEST_SIZE = '123456789'
 cargo test -p shaul-ed2k --test live_udp -- --ignored --nocapture
+```
+
+`live_server_obfuscation` logs in to a server from a `server.met` that
+advertises a TCP obfuscation port:
+
+```console
+$env:SHAUL_ED2K_TEST_SERVER_LIST = 'server.met'
+cargo test -p shaul-ed2k --test live_server_obfuscation -- --ignored --nocapture
 ```
 
 `live_kad` loads a local `nodes.dat` and performs a live DHT source lookup:

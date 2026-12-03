@@ -5,9 +5,10 @@
 //! reached through server callbacks when the configured listener port is
 //! reachable from the internet. Peer TCP streams support eMule CryptLayer
 //! obfuscation when the source exchange entry carries the peer's user hash.
-//! Configured servers are also queried for sources over UDP. Kad source
-//! lookups are read-only, use Kad2 UDP obfuscation for outgoing requests, and
-//! never publish or answer DHT requests.
+//! Configured servers are also queried for sources over UDP, and servers that
+//! advertise an obfuscation port use eMule's DH handshake for the TCP session.
+//! Kad source lookups are read-only, use Kad2 UDP obfuscation for outgoing
+//! requests, and never publish or answer DHT requests.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

@@ -15,6 +15,15 @@ pub struct ServerEntry {
     pub name: Option<String>,
 }
 
+/// A server entry plus the optional TCP obfuscation port from `server.met`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerDetails {
+    /// Address and display name.
+    pub entry: ServerEntry,
+    /// `ST_TCPPORTOBFUSCATION` value, when the server advertises one.
+    pub obfuscation_port: Option<u16>,
+}
+
 /// Errors produced while parsing a `server.met` file.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -35,6 +44,14 @@ pub enum ServerMetError {
 
 /// Parses the binary contents of a `server.met` file.
 pub fn parse_server_met(bytes: &[u8]) -> Result<Vec<ServerEntry>, ServerMetError> {
+    Ok(parse_server_met_details(bytes)?
+        .into_iter()
+        .map(|details| details.entry)
+        .collect())
+}
+
+/// Parses a `server.met` file including optional obfuscation ports.
+pub fn parse_server_met_details(bytes: &[u8]) -> Result<Vec<ServerDetails>, ServerMetError> {
     let mut reader = Reader::new(bytes);
     let header = reader.u8("header")?;
     if header != 0xE0 && header != 0x0E {
@@ -56,19 +73,30 @@ pub fn parse_server_met(bytes: &[u8]) -> Result<Vec<ServerEntry>, ServerMetError
         }
 
         let mut name = None;
+        let mut obfuscation_port = None;
         for _ in 0..tag_count {
             let tag = read_tag(&mut reader)?;
-            if tag.name_id == Some(0x01) {
-                name = tag.string_value.filter(|value| !value.is_empty());
+            match tag.name_id {
+                Some(0x01) => name = tag.string_value.filter(|value| !value.is_empty()),
+                Some(0x97) => {
+                    obfuscation_port = tag
+                        .int_value
+                        .and_then(|value| u16::try_from(value).ok())
+                        .filter(|port| *port != 0);
+                }
+                _ => {}
             }
         }
 
         if ip.is_unspecified() || port == 0 {
             continue;
         }
-        entries.push(ServerEntry {
-            address: SocketAddrV4::new(ip, port),
-            name,
+        entries.push(ServerDetails {
+            entry: ServerEntry {
+                address: SocketAddrV4::new(ip, port),
+                name,
+            },
+            obfuscation_port,
         });
     }
     Ok(entries)
@@ -78,6 +106,13 @@ pub fn parse_server_met(bytes: &[u8]) -> Result<Vec<ServerEntry>, ServerMetError
 pub fn read_server_met(path: &Path) -> io::Result<Vec<ServerEntry>> {
     let bytes = std::fs::read(path)?;
     parse_server_met(&bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+/// Reads a `server.met` file including optional obfuscation ports.
+pub fn read_server_met_details(path: &Path) -> io::Result<Vec<ServerDetails>> {
+    let bytes = std::fs::read(path)?;
+    parse_server_met_details(&bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 struct Reader<'a> {
@@ -122,6 +157,7 @@ impl<'a> Reader<'a> {
 
 struct Tag {
     name_id: Option<u8>,
+    int_value: Option<u64>,
     string_value: Option<String>,
 }
 
@@ -142,6 +178,7 @@ fn read_tag(reader: &mut Reader<'_>) -> Result<Tag, ServerMetError> {
         }
     };
 
+    let mut int_value = None;
     match tag_type {
         // 16-byte hash.
         0x01 => {
@@ -153,11 +190,14 @@ fn read_tag(reader: &mut Reader<'_>) -> Result<Tag, ServerMetError> {
             let value = reader.take(len, "tag value")?;
             return Ok(Tag {
                 name_id,
+                int_value: None,
                 string_value: Some(decode_ed2k_string(value)),
             });
         }
-        // uint32 and float32.
-        0x03 | 0x04 => {
+        // uint32.
+        0x03 => int_value = Some(u64::from(reader.u32_le("tag value")?)),
+        // float32.
+        0x04 => {
             reader.take(4, "tag value")?;
         }
         // bool.
@@ -175,16 +215,13 @@ fn read_tag(reader: &mut Reader<'_>) -> Result<Tag, ServerMetError> {
             reader.take(len, "tag value")?;
         }
         // uint16.
-        0x08 => {
-            reader.take(2, "tag value")?;
-        }
+        0x08 => int_value = Some(u64::from(reader.u16_le("tag value")?)),
         // uint8.
-        0x09 => {
-            reader.take(1, "tag value")?;
-        }
+        0x09 => int_value = Some(u64::from(reader.u8("tag value")?)),
         // uint64.
         0x0B => {
-            reader.take(8, "tag value")?;
+            let bytes = reader.take(8, "tag value")?;
+            int_value = Some(u64::from_le_bytes(bytes.try_into().expect("8 bytes")));
         }
         // Compressed string types: the length is encoded in the type.
         0x11..=0x26 => {
@@ -192,6 +229,7 @@ fn read_tag(reader: &mut Reader<'_>) -> Result<Tag, ServerMetError> {
             let value = reader.take(len, "tag value")?;
             return Ok(Tag {
                 name_id,
+                int_value: None,
                 string_value: Some(decode_ed2k_string(value)),
             });
         }
@@ -200,6 +238,7 @@ fn read_tag(reader: &mut Reader<'_>) -> Result<Tag, ServerMetError> {
 
     Ok(Tag {
         name_id,
+        int_value,
         string_value: None,
     })
 }
@@ -265,6 +304,26 @@ mod tests {
             out.extend_from_slice(server);
         }
         out
+    }
+
+    #[test]
+    fn parses_the_tcp_obfuscation_port() {
+        let bytes = met(
+            0xE0,
+            &[server(
+                [1, 2, 3, 4],
+                4661,
+                &[tag_string_old(0x01, "Obfuscated"), tag_u32_old(0x97, 5000)],
+            )],
+        );
+        let details = parse_server_met_details(&bytes).unwrap();
+        assert_eq!(details.len(), 1);
+        assert_eq!(details[0].entry.address.port(), 4661);
+        assert_eq!(details[0].obfuscation_port, Some(5000));
+
+        // The lightweight view stays compatible with the existing API.
+        let entries = parse_server_met(&bytes).unwrap();
+        assert_eq!(entries[0].address.port(), 4661);
     }
 
     #[test]

@@ -13,7 +13,7 @@ use crate::protocol::{
     LoginRequest, MessageError, SourceEntry, callback_request, default_login_tags,
     get_sources_request, parse_callback_failed, parse_found_sources, parse_id_change,
 };
-use crate::wire::{self, PROTOCOL_EDONKEY, Packet, WireError, opcode};
+use crate::wire::{PROTOCOL_EDONKEY, Packet, WireError, opcode};
 
 /// Settings for one server connection.
 #[derive(Clone, Debug)]
@@ -50,7 +50,7 @@ pub enum CallbackOutcome {
 
 /// An active TCP session with one eD2K server.
 pub struct ServerSession {
-    stream: TcpStream,
+    stream: crate::crypt::CryptStream,
     config: ServerSessionConfig,
 }
 
@@ -69,6 +69,26 @@ impl ServerSession {
         config: ServerSessionConfig,
         proxy: Option<&Url>,
         no_proxy: &[String],
+    ) -> Result<Self, ServerError> {
+        Self::connect_inner(address, config, proxy, no_proxy, false).await
+    }
+
+    /// Connects and performs the server-connection DH obfuscation handshake.
+    pub async fn connect_with_proxy_obfuscated(
+        address: SocketAddrV4,
+        config: ServerSessionConfig,
+        proxy: Option<&Url>,
+        no_proxy: &[String],
+    ) -> Result<Self, ServerError> {
+        Self::connect_inner(address, config, proxy, no_proxy, true).await
+    }
+
+    async fn connect_inner(
+        address: SocketAddrV4,
+        config: ServerSessionConfig,
+        proxy: Option<&Url>,
+        no_proxy: &[String],
+        obfuscated: bool,
     ) -> Result<Self, ServerError> {
         let stream = if proxy.is_none() {
             timeout(
@@ -93,6 +113,13 @@ impl ServerSession {
             .map_err(|error| ServerError::Connect(error.to_string()))?
         };
         let _ = stream.set_nodelay(true);
+        let mut stream = crate::crypt::CryptStream::new(stream);
+        if obfuscated {
+            timeout(config.connect_timeout, stream.enable_server_connection())
+                .await
+                .map_err(|_| ServerError::Timeout("negotiating server obfuscation"))?
+                .map_err(|error| ServerError::Connect(error.to_string()))?;
+        }
         Ok(Self { stream, config })
     }
 
@@ -176,17 +203,14 @@ impl ServerSession {
     }
 
     async fn send(&mut self, packet: &Packet) -> Result<(), ServerError> {
-        timeout(
-            self.config.io_timeout,
-            wire::write_packet(&mut self.stream, packet),
-        )
-        .await
-        .map_err(|_| ServerError::Timeout("writing to the server"))??;
-        Ok(())
+        timeout(self.config.io_timeout, self.stream.write_packet(packet))
+            .await
+            .map_err(|_| ServerError::Timeout("writing to the server"))?
+            .map_err(ServerError::Wire)
     }
 
     async fn read(&mut self) -> Result<Packet, ServerError> {
-        timeout(self.config.io_timeout, wire::read_packet(&mut self.stream))
+        timeout(self.config.io_timeout, self.stream.read_packet())
             .await
             .map_err(|_| ServerError::Timeout("reading from the server"))?
             .map_err(ServerError::Wire)
@@ -389,6 +413,72 @@ mod tests {
         );
         drop(session);
         mock.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn logs_in_over_an_obfuscated_server_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (address, handle) = spawn_server(|mut stream| async move {
+            let mut marker = [0_u8; 1];
+            stream.read_exact(&mut marker).await.unwrap();
+            let mut client_public = [0_u8; 96];
+            stream.read_exact(&mut client_public).await.unwrap();
+            let mut padding_len = [0_u8; 1];
+            stream.read_exact(&mut padding_len).await.unwrap();
+            let mut padding = vec![0_u8; usize::from(padding_len[0])];
+            stream.read_exact(&mut padding).await.unwrap();
+
+            let private = num_bigint::BigUint::from(0xdead_beef_u64);
+            let public = crate::crypt::dh_public_key(&private);
+            stream.write_all(&public).await.unwrap();
+            let shared = crate::crypt::dh_shared_key(&client_public, &private);
+            let (client_send, client_receive) = crate::crypt::server_connection_keys(&shared);
+            let mut receive = crate::crypt::Rc4::new(&client_send, 1024);
+            let mut send = crate::crypt::Rc4::new(&client_receive, 1024);
+
+            let mut negotiation = Vec::new();
+            negotiation.extend_from_slice(&crate::crypt::MAGIC_SYNC.to_le_bytes());
+            negotiation.extend_from_slice(&[0, 0, 0]);
+            send.apply(&mut negotiation);
+            stream.write_all(&negotiation).await.unwrap();
+            stream.flush().await.unwrap();
+
+            let mut response = [0_u8; 6];
+            stream.read_exact(&mut response).await.unwrap();
+            receive.apply(&mut response);
+            assert_eq!(
+                u32::from_le_bytes(response[0..4].try_into().unwrap()),
+                crate::crypt::MAGIC_SYNC
+            );
+            let mut response_padding = vec![0_u8; usize::from(response[5])];
+            stream.read_exact(&mut response_padding).await.unwrap();
+            receive.apply(&mut response_padding);
+
+            let mut header = [0_u8; 5];
+            stream.read_exact(&mut header).await.unwrap();
+            receive.apply(&mut header);
+            assert_eq!(header[0], PROTOCOL_EDONKEY);
+            let size = u32::from_le_bytes(header[1..5].try_into().unwrap()) as usize;
+            let mut body = vec![0_u8; size];
+            stream.read_exact(&mut body).await.unwrap();
+            receive.apply(&mut body);
+            assert_eq!(body[0], crate::wire::opcode::LOGIN_REQUEST);
+
+            let mut frame = wire::encode(&id_change(0x0102_0304)).unwrap();
+            send.apply(&mut frame);
+            stream.write_all(&frame).await.unwrap();
+            stream.flush().await.unwrap();
+        })
+        .await;
+
+        let mut session =
+            ServerSession::connect_with_proxy_obfuscated(address, config([7_u8; 16]), None, &[])
+                .await
+                .unwrap();
+        let outcome = session.login().await.unwrap();
+        assert_eq!(outcome.client_id, 0x0102_0304);
+        handle.await.unwrap();
     }
 
     #[tokio::test]

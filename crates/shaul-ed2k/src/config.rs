@@ -40,6 +40,9 @@ pub struct Ed2kConfig {
     /// Whether to query configured servers for sources over UDP as well as
     /// TCP.
     pub udp_source_query: bool,
+    /// Whether to use a server's advertised obfuscation port and perform the
+    /// server-connection DH handshake.
+    pub server_obfuscation: bool,
     /// Whether to query the Kad DHT for sources.
     pub kad: bool,
     /// Path to an eMule `nodes.dat` Kad bootstrap contact list.
@@ -67,6 +70,7 @@ impl Default for Ed2kConfig {
             callback_timeout_secs: 30,
             obfuscation: true,
             udp_source_query: true,
+            server_obfuscation: true,
             kad: true,
             kad_nodes: None,
             kad_bootstrap: Vec::new(),
@@ -174,6 +178,12 @@ impl Ed2kConfigBuilder {
         self
     }
 
+    /// Enables or disables server-connection DH obfuscation.
+    pub fn server_obfuscation(mut self, enabled: bool) -> Self {
+        self.config.server_obfuscation = enabled;
+        self
+    }
+
     /// Enables or disables Kad DHT source lookups.
     pub fn kad(mut self, enabled: bool) -> Self {
         self.config.kad = enabled;
@@ -229,6 +239,17 @@ mod tests {
     fn obfuscation_defaults_on_and_builds() {
         assert!(Ed2kConfig::default().obfuscation);
         assert!(!Ed2kConfig::builder().obfuscation(false).build().obfuscation);
+    }
+
+    #[test]
+    fn server_obfuscation_defaults_on_and_builds() {
+        assert!(Ed2kConfig::default().server_obfuscation);
+        assert!(
+            !Ed2kConfig::builder()
+                .server_obfuscation(false)
+                .build()
+                .server_obfuscation
+        );
     }
 
     #[test]

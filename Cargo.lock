@@ -3935,6 +3935,8 @@ dependencies = [
  "hex",
  "md-5",
  "md4",
+ "num-bigint",
+ "num-traits",
  "percent-encoding",
  "serde",
  "sha1",

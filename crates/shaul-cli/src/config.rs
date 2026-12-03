@@ -308,6 +308,9 @@ pub fn apply_env(config: &mut Config) -> Result<()> {
     if let Some(value) = env_parse::<bool>("SHAUL_ED2K_UDP_SOURCE_QUERY")? {
         config.ed2k.udp_source_query = value;
     }
+    if let Some(value) = env_parse::<bool>("SHAUL_ED2K_SERVER_OBFUSCATION")? {
+        config.ed2k.server_obfuscation = value;
+    }
     if let Some(value) = env_parse::<bool>("SHAUL_ED2K_KAD")? {
         config.ed2k.kad = value;
     }
@@ -417,6 +420,7 @@ pub fn get_value(config: &Config, key: &str) -> Result<String> {
         "ed2k.callback_timeout_secs" => config.ed2k.callback_timeout_secs.to_string(),
         "ed2k.obfuscation" => config.ed2k.obfuscation.to_string(),
         "ed2k.udp_source_query" => config.ed2k.udp_source_query.to_string(),
+        "ed2k.server_obfuscation" => config.ed2k.server_obfuscation.to_string(),
         "ed2k.kad" => config.ed2k.kad.to_string(),
         "ed2k.kad_nodes" => config
             .ed2k
@@ -601,6 +605,7 @@ pub fn set_value(config: &mut Config, key: &str, value: &str) -> Result<()> {
         "ed2k.callback_timeout_secs" => config.ed2k.callback_timeout_secs = parse_value(value)?,
         "ed2k.obfuscation" => config.ed2k.obfuscation = parse_value(value)?,
         "ed2k.udp_source_query" => config.ed2k.udp_source_query = parse_value(value)?,
+        "ed2k.server_obfuscation" => config.ed2k.server_obfuscation = parse_value(value)?,
         "ed2k.kad" => config.ed2k.kad = parse_value(value)?,
         "ed2k.kad_nodes" => {
             config.ed2k.kad_nodes = if value.trim().is_empty() {
@@ -816,6 +821,8 @@ struct PartialEd2k {
     #[serde(default)]
     udp_source_query: Option<bool>,
     #[serde(default)]
+    server_obfuscation: Option<bool>,
+    #[serde(default)]
     kad: Option<bool>,
     #[serde(default)]
     kad_nodes: Option<PathBuf>,
@@ -999,6 +1006,9 @@ impl PartialConfig {
             }
             if let Some(value) = ed2k.udp_source_query {
                 config.ed2k.udp_source_query = value;
+            }
+            if let Some(value) = ed2k.server_obfuscation {
+                config.ed2k.server_obfuscation = value;
             }
             if let Some(value) = ed2k.kad {
                 config.ed2k.kad = value;
@@ -1259,6 +1269,18 @@ verify_aich = false
         set_value(&mut config, "ed2k.obfuscation", "false").unwrap();
         assert_eq!(get_value(&config, "ed2k.obfuscation").unwrap(), "false");
         assert!(!config.ed2k.obfuscation);
+    }
+
+    #[test]
+    fn gets_and_sets_ed2k_server_obfuscation() {
+        let mut config = Config::default();
+        assert!(config.ed2k.server_obfuscation);
+        set_value(&mut config, "ed2k.server_obfuscation", "false").unwrap();
+        assert_eq!(
+            get_value(&config, "ed2k.server_obfuscation").unwrap(),
+            "false"
+        );
+        assert!(!config.ed2k.server_obfuscation);
     }
 
     #[test]

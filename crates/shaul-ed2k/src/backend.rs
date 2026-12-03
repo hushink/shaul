@@ -1,6 +1,6 @@
 //! ED2K download backend for shaul.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddrV4;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -30,7 +30,7 @@ use crate::metadata::{Ed2kMetadata, parse_metadata};
 use crate::peer::{PeerSession, PeerSessionConfig, SourceSink};
 use crate::protocol::{AichAnswerParse, FileIdentifier, LOW_ID_LIMIT};
 use crate::server::{CallbackOutcome, ServerSession, ServerSessionConfig, random_user_hash};
-use crate::server_met::read_server_met;
+use crate::server_met::read_server_met_details;
 use crate::udp::query_sources_udp;
 
 /// Maximum time spent waiting in a peer's upload queue.
@@ -67,6 +67,13 @@ impl DirectSource {
             crypt_options: None,
         }
     }
+}
+
+/// A configured server with its optional TCP obfuscation port.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ConfiguredServer {
+    address: SocketAddrV4,
+    obfuscation_port: Option<u16>,
 }
 
 /// A LowID source that can only be reached through a server callback.
@@ -145,14 +152,18 @@ impl Ed2kBackend {
         (options & 0x01 != 0).then_some(hash)
     }
 
-    fn configured_servers(&self) -> Vec<SocketAddrV4> {
+    fn configured_servers(&self) -> Vec<ConfiguredServer> {
         let mut servers = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen = HashMap::new();
         for raw in &self.config.servers {
             match SocketAddrV4::from_str(raw.trim()) {
                 Ok(address) => {
-                    if seen.insert(address) {
-                        servers.push(address);
+                    if let std::collections::hash_map::Entry::Vacant(slot) = seen.entry(address) {
+                        slot.insert(servers.len());
+                        servers.push(ConfiguredServer {
+                            address,
+                            obfuscation_port: None,
+                        });
                     }
                 }
                 Err(_) => tracing::warn!(
@@ -162,11 +173,20 @@ impl Ed2kBackend {
             }
         }
         if let Some(path) = &self.config.server_list {
-            match read_server_met(path) {
+            match read_server_met_details(path) {
                 Ok(entries) => {
-                    for entry in entries {
-                        if seen.insert(entry.address) {
-                            servers.push(entry.address);
+                    for details in entries {
+                        let address = details.entry.address;
+                        if let Some(index) = seen.get(&address).copied() {
+                            if servers[index].obfuscation_port.is_none() {
+                                servers[index].obfuscation_port = details.obfuscation_port;
+                            }
+                        } else {
+                            seen.insert(address, servers.len());
+                            servers.push(ConfiguredServer {
+                                address,
+                                obfuscation_port: details.obfuscation_port,
+                            });
                         }
                     }
                 }
@@ -284,7 +304,10 @@ impl Ed2kBackend {
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            match self.query_server(server, metadata, options).await {
+            match self
+                .query_server(server.address, server.obfuscation_port, metadata, options)
+                .await
+            {
                 Ok((found, low)) => {
                     for source in found {
                         if seen.insert(source.address) {
@@ -297,11 +320,17 @@ impl Ed2kBackend {
                         }
                     }
                 }
-                Err(error) => tracing::warn!(%server, %error, "ED2K server query failed"),
+                Err(error) => {
+                    tracing::warn!(
+                        server = %server.address,
+                        %error,
+                        "ED2K server query failed"
+                    )
+                }
             }
             if self.config.udp_source_query {
                 match query_sources_udp(
-                    server,
+                    server.address,
                     *metadata.hash.as_bytes(),
                     metadata.size,
                     Duration::from_secs(UDP_SOURCE_TIMEOUT_SECS),
@@ -318,7 +347,7 @@ impl Ed2kBackend {
                             }
                             let low = LowIdSource {
                                 client_id: entry.client_id,
-                                server,
+                                server: server.address,
                             };
                             if seen_low.insert(low) {
                                 low_sources.push(low);
@@ -326,7 +355,11 @@ impl Ed2kBackend {
                         }
                     }
                     Err(error) => {
-                        tracing::debug!(%server, %error, "ED2K server UDP source query failed");
+                        tracing::debug!(
+                            server = %server.address,
+                            %error,
+                            "ED2K server UDP source query failed"
+                        );
                     }
                 }
             }
@@ -365,16 +398,33 @@ impl Ed2kBackend {
     async fn query_server(
         &self,
         server: SocketAddrV4,
+        obfuscation_port: Option<u16>,
         metadata: &Ed2kMetadata,
         options: &ResolvedOptions,
     ) -> Result<(Vec<DirectSource>, Vec<LowIdSource>)> {
-        let mut session = ServerSession::connect_with_proxy(
-            server,
-            self.server_config(0),
-            options.proxy.as_ref(),
-            &options.no_proxy,
-        )
-        .await
+        let obfuscated = self.config.server_obfuscation && obfuscation_port.is_some();
+        let mut session = if obfuscated {
+            let connect_address = SocketAddrV4::new(
+                *server.ip(),
+                obfuscation_port.expect("checked obfuscation port"),
+            );
+            tracing::debug!(%server, %connect_address, "connecting to the ED2K server obfuscation port");
+            ServerSession::connect_with_proxy_obfuscated(
+                connect_address,
+                self.server_config(0),
+                options.proxy.as_ref(),
+                &options.no_proxy,
+            )
+            .await
+        } else {
+            ServerSession::connect_with_proxy(
+                server,
+                self.server_config(0),
+                options.proxy.as_ref(),
+                &options.no_proxy,
+            )
+            .await
+        }
         .map_err(|error| backend_error(format!("server {server}: {error}")))?;
         session
             .login()
@@ -1996,6 +2046,31 @@ mod tests {
         payload.extend_from_slice(&[0x88; 16]);
         payload.extend_from_slice(&tags);
         kad_packet(0x3B, &payload)
+    }
+
+    #[test]
+    fn reads_server_obfuscation_ports_from_the_server_list() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("server.met");
+        let mut bytes = vec![0xE0];
+        bytes.extend_from_slice(&1_u32.to_le_bytes());
+        bytes.extend_from_slice(&[1, 2, 3, 4]);
+        bytes.extend_from_slice(&4661_u16.to_le_bytes());
+        bytes.extend_from_slice(&1_u32.to_le_bytes());
+        bytes.push(0x03);
+        bytes.extend_from_slice(&1_u16.to_le_bytes());
+        bytes.push(0x97);
+        bytes.extend_from_slice(&5000_u32.to_le_bytes());
+        std::fs::write(&path, bytes).unwrap();
+
+        let backend = Ed2kBackend::new(&Ed2kConfig::builder().server_list(&path).build());
+        let servers = backend.configured_servers();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(
+            servers[0].address,
+            SocketAddrV4::new(Ipv4Addr::new(1, 2, 3, 4), 4661)
+        );
+        assert_eq!(servers[0].obfuscation_port, Some(5000));
     }
 
     #[tokio::test]

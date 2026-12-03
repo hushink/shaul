@@ -11,6 +11,7 @@
 //! use this module.
 
 use md5::{Digest, Md5};
+use num_bigint::BigUint;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -34,6 +35,57 @@ const DISCARD_BYTES: usize = 1024;
 
 /// Maximum random padding accepted from or sent to a peer.
 const MAX_PADDING: usize = 256;
+
+/// Fixed 768-bit prime used by eMule server connection obfuscation.
+const DH768_P: [u8; 96] = [
+    0xF2, 0xBF, 0x52, 0xC5, 0x5F, 0x58, 0x7A, 0xDD, 0x53, 0x71, 0xA9, 0x36, 0xE8, 0x86, 0xEB, 0x3C,
+    0x62, 0x17, 0xA3, 0x3E, 0xC3, 0x4C, 0xB4, 0x0D, 0xC7, 0x3A, 0x41, 0xA6, 0x43, 0xAF, 0xFC, 0xE7,
+    0x21, 0xFC, 0x28, 0x63, 0x66, 0x53, 0x5B, 0xDB, 0xCE, 0x25, 0x9F, 0x22, 0x86, 0xDA, 0x4A, 0x91,
+    0xB2, 0x07, 0xCB, 0xAA, 0x52, 0x55, 0xD4, 0xF6, 0x1C, 0xCE, 0xAE, 0xD4, 0x5A, 0xD5, 0xE0, 0x74,
+    0x7D, 0xF7, 0x78, 0x18, 0x28, 0x10, 0x5F, 0x34, 0x0F, 0x76, 0x23, 0x87, 0xF8, 0x8B, 0x28, 0x91,
+    0x42, 0xFB, 0x42, 0x68, 0x8F, 0x05, 0x15, 0x0F, 0x54, 0x8B, 0x5F, 0x43, 0x6A, 0xF7, 0x0D, 0xF3,
+];
+
+fn dh_prime() -> BigUint {
+    BigUint::from_bytes_be(&DH768_P)
+}
+
+fn encode_dh(value: &BigUint) -> [u8; 96] {
+    let bytes = value.to_bytes_be();
+    assert!(bytes.len() <= 96, "DH value exceeds the 768-bit prime");
+    let mut output = [0_u8; 96];
+    output[96 - bytes.len()..].copy_from_slice(&bytes);
+    output
+}
+
+/// Computes `g^private mod p` for the fixed eMule server DH group.
+pub(crate) fn dh_public_key(private: &BigUint) -> [u8; 96] {
+    encode_dh(&BigUint::from(2_u8).modpow(private, &dh_prime()))
+}
+
+/// Computes the shared secret `public^private mod p` as 96 big-endian bytes.
+pub(crate) fn dh_shared_key(public: &[u8; 96], private: &BigUint) -> [u8; 96] {
+    encode_dh(&BigUint::from_bytes_be(public).modpow(private, &dh_prime()))
+}
+
+/// Derives the client's (send, receive) RC4 keys from the DH shared secret.
+pub(crate) fn server_connection_keys(shared: &[u8; 96]) -> ([u8; 16], [u8; 16]) {
+    let mut key_data = [0_u8; 97];
+    key_data[..96].copy_from_slice(shared);
+    key_data[96] = MAGIC_REQUESTER;
+    let send: [u8; 16] = Md5::digest(key_data).into();
+    key_data[96] = MAGIC_SERVER;
+    let receive: [u8; 16] = Md5::digest(key_data).into();
+    (send, receive)
+}
+
+fn random_dh_private() -> BigUint {
+    let mut bytes = random_array::<16>();
+    if bytes.iter().all(|byte| *byte == 0) {
+        bytes[15] = 2;
+    }
+    BigUint::from_bytes_be(&bytes)
+}
 
 /// Standard RC4 with eMule's initial keystream discard.
 pub struct Rc4 {
@@ -148,6 +200,80 @@ impl CryptStream {
             self.stream.read_exact(&mut padding).await?;
             receive.apply(&mut padding);
         }
+
+        self.send = Some(send);
+        self.receive = Some(receive);
+        Ok(())
+    }
+
+    /// Performs the eMule server-connection DH obfuscation handshake.
+    ///
+    /// The client sends `g^a mod p` in the clear, reads the server's `g^b`,
+    /// derives RC4 keys from the 96-byte shared secret, and answers the
+    /// server's plaintext negotiation with an encrypted confirmation. After
+    /// this returns, [`Self::read_packet`] and [`Self::write_packet`] are
+    /// encrypted in both directions.
+    pub async fn enable_server_connection(&mut self) -> std::io::Result<()> {
+        if self.is_encrypted() {
+            return Err(protocol_error("stream is already obfuscated"));
+        }
+        let private = random_dh_private();
+        let public = dh_public_key(&private);
+
+        let padding_len = usize::from(random_bytes()[0]) % 16;
+        let mut hello = Vec::with_capacity(1 + 96 + 1 + padding_len);
+        hello.push(random_marker());
+        hello.extend_from_slice(&public);
+        hello.push(padding_len as u8);
+        hello.extend_from_slice(&random_array_vec(padding_len));
+        self.stream.write_all(&hello).await?;
+        self.stream.flush().await?;
+
+        let mut server_public = [0_u8; 96];
+        self.stream.read_exact(&mut server_public).await?;
+        let shared = dh_shared_key(&server_public, &private);
+
+        let (send_key, receive_key) = server_connection_keys(&shared);
+        let mut send = Rc4::new(&send_key, DISCARD_BYTES);
+        let mut receive = Rc4::new(&receive_key, DISCARD_BYTES);
+
+        // Everything after the server's public key is encrypted with the key
+        // derived from the shared secret.
+        let mut magic = [0_u8; 4];
+        self.stream.read_exact(&mut magic).await?;
+        receive.apply(&mut magic);
+        let magic_value = u32::from_le_bytes(magic);
+        if magic_value != MAGIC_SYNC {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "server sent the wrong DH magic value {magic_value:08X} after public key {:02X?}",
+                    &server_public[..8]
+                ),
+            ));
+        }
+        let mut methods = [0_u8; 3];
+        self.stream.read_exact(&mut methods).await?;
+        receive.apply(&mut methods);
+        let padding_len = usize::from(methods[2]);
+        if padding_len > MAX_PADDING {
+            return Err(protocol_error("server sent too much handshake padding"));
+        }
+        let mut padding = vec![0_u8; padding_len];
+        if !padding.is_empty() {
+            self.stream.read_exact(&mut padding).await?;
+            receive.apply(&mut padding);
+        }
+
+        let response_len = usize::from(random_bytes()[0]) % 16;
+        let mut response = Vec::with_capacity(6 + response_len);
+        response.extend_from_slice(&MAGIC_SYNC.to_le_bytes());
+        response.push(METHOD_OBFUSCATION);
+        response.push(response_len as u8);
+        response.extend_from_slice(&random_array_vec(response_len));
+        send.apply(&mut response);
+        self.stream.write_all(&response).await?;
+        self.stream.flush().await?;
 
         self.send = Some(send);
         self.receive = Some(receive);
@@ -389,5 +515,77 @@ mod tests {
                     | crate::wire::PROTOCOL_COMPRESSED
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn performs_the_server_connection_dh_handshake() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+
+            let mut marker = [0_u8; 1];
+            stream.read_exact(&mut marker).await.unwrap();
+            let mut client_public = [0_u8; 96];
+            stream.read_exact(&mut client_public).await.unwrap();
+            let mut padding_len = [0_u8; 1];
+            stream.read_exact(&mut padding_len).await.unwrap();
+            let mut padding = vec![0_u8; usize::from(padding_len[0])];
+            stream.read_exact(&mut padding).await.unwrap();
+
+            let private = num_bigint::BigUint::from(0x1234_5678_9abc_def0_u64);
+            let public = dh_public_key(&private);
+            stream.write_all(&public).await.unwrap();
+            let shared = dh_shared_key(&client_public, &private);
+            let (client_send, client_receive) = server_connection_keys(&shared);
+            let mut receive = Rc4::new(&client_send, DISCARD_BYTES);
+            let mut server_send = Rc4::new(&client_receive, DISCARD_BYTES);
+
+            let mut negotiation = Vec::new();
+            negotiation.extend_from_slice(&MAGIC_SYNC.to_le_bytes());
+            negotiation.push(METHOD_OBFUSCATION);
+            negotiation.push(METHOD_OBFUSCATION);
+            negotiation.push(0);
+            server_send.apply(&mut negotiation);
+            stream.write_all(&negotiation).await.unwrap();
+            stream.flush().await.unwrap();
+
+            let mut response = [0_u8; 6];
+            stream.read_exact(&mut response).await.unwrap();
+            receive.apply(&mut response);
+            assert_eq!(
+                u32::from_le_bytes(response[0..4].try_into().unwrap()),
+                MAGIC_SYNC
+            );
+            assert_eq!(response[4], METHOD_OBFUSCATION);
+            let mut response_padding = vec![0_u8; usize::from(response[5])];
+            stream.read_exact(&mut response_padding).await.unwrap();
+            receive.apply(&mut response_padding);
+
+            let mut header = [0_u8; 5];
+            stream.read_exact(&mut header).await.unwrap();
+            receive.apply(&mut header);
+            assert_eq!(header[0], crate::wire::PROTOCOL_EDONKEY);
+            let size = u32::from_le_bytes(header[1..5].try_into().unwrap()) as usize;
+            let mut body = vec![0_u8; size];
+            stream.read_exact(&mut body).await.unwrap();
+            receive.apply(&mut body);
+            assert_eq!(body[0], 0x01);
+            assert_eq!(&body[1..], b"hello");
+        });
+
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let mut crypt = CryptStream::new(stream);
+        crypt.enable_server_connection().await.unwrap();
+        assert!(crypt.is_encrypted());
+        crypt
+            .write_packet(&Packet::new(
+                crate::wire::PROTOCOL_EDONKEY,
+                0x01,
+                b"hello".to_vec(),
+            ))
+            .await
+            .unwrap();
+        server.await.unwrap();
     }
 }
