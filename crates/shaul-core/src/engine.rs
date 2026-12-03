@@ -145,6 +145,8 @@ impl DownloadEngine {
             revision: options.revision.clone(),
             include: options.include.clone(),
             exclude: options.exclude.clone(),
+            audio_include: options.audio_include.clone(),
+            audio_exclude: options.audio_exclude.clone(),
         };
         let routed = self.router.resolve(&link, &parse_options).await?;
         let mut task = Task::new(link, destination, options);

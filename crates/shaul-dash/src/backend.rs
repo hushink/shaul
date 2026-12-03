@@ -228,7 +228,10 @@ impl DownloadBackend for DashBackend {
         let manifest = DashManifest::parse(&manifest_url, &text)?;
         let selected = manifest.select(&request.options.include, &request.options.exclude)?;
         let audio = if request.options.mux_audio {
-            manifest.select_audio(&[], &[])?
+            manifest.select_audio(
+                &request.options.audio_include,
+                &request.options.audio_exclude,
+            )?
         } else {
             None
         };

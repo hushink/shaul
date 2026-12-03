@@ -268,6 +268,14 @@ pub struct DownloadArgs {
     #[arg(long)]
     pub mux_audio: bool,
 
+    /// Include glob for HLS/DASH audio renditions (repeatable)
+    #[arg(long)]
+    pub audio_include: Vec<String>,
+
+    /// Exclude glob for HLS/DASH audio renditions (repeatable)
+    #[arg(long)]
+    pub audio_exclude: Vec<String>,
+
     /// HTTP method for direct HTTP(S) downloads (default GET)
     #[arg(long, value_name = "METHOD")]
     pub method: Option<String>,
@@ -305,6 +313,14 @@ pub struct InfoArgs {
     /// Exclude glob for Hub, HLS or DASH selection (repeatable)
     #[arg(long)]
     pub exclude: Vec<String>,
+
+    /// Include glob for HLS/DASH audio renditions (repeatable)
+    #[arg(long)]
+    pub audio_include: Vec<String>,
+
+    /// Exclude glob for HLS/DASH audio renditions (repeatable)
+    #[arg(long)]
+    pub audio_exclude: Vec<String>,
 
     #[command(flatten)]
     pub request: RequestArgs,
@@ -584,6 +600,8 @@ impl DownloadArgs {
             revision: self.revision.clone(),
             include: self.include.clone(),
             exclude: self.exclude.clone(),
+            audio_include: self.audio_include.clone(),
+            audio_exclude: self.audio_exclude.clone(),
             overwrite: self.overwrite || self.force,
             rename_on_conflict: self.rename,
             force: self.force,
@@ -599,6 +617,8 @@ impl InfoArgs {
             revision: self.revision.clone(),
             include: self.include.clone(),
             exclude: self.exclude.clone(),
+            audio_include: self.audio_include.clone(),
+            audio_exclude: self.audio_exclude.clone(),
         })
     }
 }

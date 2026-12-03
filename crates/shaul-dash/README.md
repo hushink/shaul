@@ -72,7 +72,9 @@ backend is protocol-isolated: `shaul-core` does not depend on DASH.
 - Optional alternate-audio muxing for VOD with `--mux-audio` (or
   `TaskOptions::mux_audio`): the best audio AdaptationSet is downloaded into a
   second resumable temp directory and muxed with the video through an external
-  `ffmpeg` (`SHAUL_FFMPEG` overrides the executable path)
+  `ffmpeg` (`SHAUL_FFMPEG` overrides the executable path).
+  `--audio-include` / `--audio-exclude` globs select audio by representation id,
+  adaptation id, MIME, codecs, language, resolution or bandwidth
 
 ## TODO / future work
 
@@ -87,7 +89,7 @@ roadmap:
 - `availabilityTimeOffset`, low-latency chunked delivery and DVR-window start
   selection
 - DRM (`ContentProtection`, CENC) and `xlink:href`
-- Subtitles, thumbnails, live alternate audio and explicit multi-track selection
+- Subtitles, thumbnails and live alternate audio
 - `sidx` parsing and segment-internal byte-level resume
 - Content-addressed cache for the final output
 - `--mirror` support (currently ignored for DASH tasks)

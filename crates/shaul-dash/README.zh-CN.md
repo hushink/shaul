@@ -64,7 +64,9 @@ $ shaul download https://example.com/live/manifest.mpd --live-segments 300
 - 点播分片级续传：暂停或失败后复用已完成分片文件（动态录制不可续传）
 - 可选的点播交替音轨混流：`--mux-audio`（或 `TaskOptions::mux_audio`）会把
   最佳音频 AdaptationSet 下载到独立的可续传临时目录，并通过外部 `ffmpeg`
-  与视频混流（`SHAUL_FFMPEG` 可覆盖可执行文件路径）
+  与视频混流（`SHAUL_FFMPEG` 可覆盖可执行文件路径）；
+  `--audio-include` / `--audio-exclude` 可按 Representation id、Adaptation
+  id、MIME、codecs、语言、分辨率或码率选择音轨
 
 ## TODO / future work
 
@@ -76,7 +78,7 @@ $ shaul download https://example.com/live/manifest.mpd --live-segments 300
 - 在无法转封装时，用 `--period` 只下载单个 Period
 - `availabilityTimeOffset`、低延迟分块和显式从 DVR 窗口起点录制
 - DRM（`ContentProtection`、CENC）与 `xlink:href`
-- 字幕、缩略图、直播交替音轨和手动多音轨选择
+- 字幕、缩略图和直播交替音轨
 - `sidx` 解析和分片内字节级续传
 - 最终输出的内容寻址缓存
 - `--mirror` 支持（当前 DASH 任务会忽略）

@@ -293,7 +293,10 @@ pub struct ExtractorFinalizer { /* registry */ }
   `ffmpeg` 与视频混流（`SHAUL_FFMPEG` 可覆盖路径）。
 - [x] DASH VOD 交替音轨：`--mux-audio` 选择最佳音频 AdaptationSet，
   通过外部 `ffmpeg` 与视频混流。
-- [ ] 手动多音轨选择与 HLS/DASH 直播交替音轨。
+- [x] 手动音轨选择：`--audio-include` / `--audio-exclude` 配合
+  `--mux-audio`，HLS 按 URI/名称/语言/组/声道，DASH 按 Representation/
+  Adaptation/MIME/codecs/语言等匹配。
+- [ ] HLS/DASH 直播交替音轨。
 - DASH 专属后续项（动态/不同 init 的多 Period、DRM、低延迟等）见
   [shaul-dash README](../crates/shaul-dash/README.zh-CN.md#todo--future-work)。
 - 设计记录见 [ADR 0013](adr/0013-hls-backend.md)、

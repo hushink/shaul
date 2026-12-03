@@ -56,7 +56,8 @@ $ shaul download https://example.com/live/index.m3u8 --live-segments 300
   新的 media sequence，达到上限或出现 `#EXT-X-ENDLIST` 时停止
 - 点播交替音轨（`#EXT-X-MEDIA`）配合 `--mux-audio`（或
   `TaskOptions::mux_audio`）：按 `DEFAULT`、`AUTOSELECT`、声明顺序选择音轨，
-  并通过外部 `ffmpeg` 与视频混流（`SHAUL_FFMPEG` 可覆盖可执行文件路径）
+  并通过外部 `ffmpeg` 与视频混流（`SHAUL_FFMPEG` 可覆盖可执行文件路径）；
+  `--audio-include` / `--audio-exclude` 可按 URI、名称、语言、组或声道选择音轨
 
 暂不支持：
 
@@ -64,7 +65,7 @@ $ shaul download https://example.com/live/index.m3u8 --live-segments 300
 - 无限直播录制（必须提供时长或分片上限）
 - 直播续传（每次运行从当前窗口重新开始）
 - DASH（请使用独立的 `shaul-dash` crate）
-- 直播交替音轨和手动多音轨选择
+- 直播交替音轨
 - 最终输出的内容寻址缓存
 - `--mirror`（HLS 任务会忽略）
 

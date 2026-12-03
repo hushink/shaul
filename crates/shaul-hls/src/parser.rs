@@ -73,8 +73,11 @@ impl LinkParser for HlsParser {
                 if let Some((width, height)) = variant.resolution {
                     metadata.insert("hls.resolution".to_string(), format!("{width}x{height}"));
                 }
-                if let Some(audio) = master.select_audio_rendition(variant, &[], &[])?
-                    && let Some(uri) = &audio.uri
+                if let Some(audio) = master.select_audio_rendition(
+                    variant,
+                    &options.audio_include,
+                    &options.audio_exclude,
+                )? && let Some(uri) = &audio.uri
                 {
                     metadata.insert(AUDIO_URI_KEY.to_string(), uri.to_string());
                     if let Some(name) = &audio.name {

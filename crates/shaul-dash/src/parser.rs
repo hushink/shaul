@@ -62,7 +62,7 @@ impl LinkParser for DashParser {
             .await?;
         let manifest = DashManifest::parse(&final_url, &text)?;
         let selected = manifest.select(&options.include, &options.exclude)?;
-        let audio = manifest.select_audio(&[], &[])?;
+        let audio = manifest.select_audio(&options.audio_include, &options.audio_exclude)?;
 
         let mut metadata = BTreeMap::new();
         metadata.insert(

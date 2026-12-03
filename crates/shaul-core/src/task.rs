@@ -247,6 +247,12 @@ pub struct TaskOptions {
     /// Glob patterns excluding Hub or BitTorrent files from the download.
     #[serde(default)]
     pub exclude: Vec<String>,
+    /// Glob patterns selecting an HLS/DASH audio rendition to mux.
+    #[serde(default)]
+    pub audio_include: Vec<String>,
+    /// Glob patterns excluding HLS/DASH audio renditions.
+    #[serde(default)]
+    pub audio_exclude: Vec<String>,
     /// Overwrite existing destination files.
     #[serde(default)]
     pub overwrite: bool,

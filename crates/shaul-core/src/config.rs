@@ -236,6 +236,10 @@ pub struct ResolvedOptions {
     pub include: Vec<String>,
     /// Exclude glob filters passed from the task.
     pub exclude: Vec<String>,
+    /// Include glob filters for HLS/DASH audio renditions.
+    pub audio_include: Vec<String>,
+    /// Exclude glob filters for HLS/DASH audio renditions.
+    pub audio_exclude: Vec<String>,
     /// Merged request options: config headers plus task overrides.
     pub request: RequestOptions,
     /// Whether existing destination files are replaced.
@@ -394,6 +398,8 @@ impl CoreConfig {
             cache: options.cache,
             include: options.include.clone(),
             exclude: options.exclude.clone(),
+            audio_include: options.audio_include.clone(),
+            audio_exclude: options.audio_exclude.clone(),
             request,
             overwrite: options.overwrite,
             rename_on_conflict: options.rename_on_conflict,
@@ -808,6 +814,19 @@ mod tests {
         assert_eq!(options.rate_limit_bps(), Some(500));
         options.rate_limit = Some(2_000);
         assert_eq!(options.rate_limit_bps(), Some(500));
+    }
+
+    #[test]
+    fn resolves_audio_rendition_filters() {
+        let config = CoreConfig::default();
+        let options = TaskOptions {
+            audio_include: vec!["*en*".to_string()],
+            audio_exclude: vec!["*commentary*".to_string()],
+            ..TaskOptions::default()
+        };
+        let resolved = config.resolve(Path::new("."), &options).unwrap();
+        assert_eq!(resolved.audio_include, vec!["*en*".to_string()]);
+        assert_eq!(resolved.audio_exclude, vec!["*commentary*".to_string()]);
     }
 
     #[test]
