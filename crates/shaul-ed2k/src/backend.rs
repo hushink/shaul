@@ -630,7 +630,12 @@ impl Ed2kBackend {
                 .as_ref()
                 .and_then(|parts| parts.get(index))
                 .copied();
-            let is_left = aich_flags.as_ref().map(|flags| flags[index]);
+            // The AICH part set has no entry for the empty trailing part that
+            // the Red MD4 hash set adds to exact-multiple files.
+            let is_left = aich_flags
+                .as_ref()
+                .and_then(|flags| flags.get(index))
+                .copied();
 
             if reuse_existing {
                 let mut existing = vec![0_u8; part_length];
@@ -3010,6 +3015,44 @@ mod tests {
         let data = Arc::new(data);
         let hash = *hash_bytes(data.as_slice()).as_bytes();
         let root = aich::master_hash(data.as_slice());
+
+        let (peer, peer_handle) = spawn_peer(Arc::clone(&data), hash, true, Some(root)).await;
+        let (server, server_handle) = spawn_server(peer, hash).await;
+
+        let (config, ed2k) = config_for(server);
+        let backend = Ed2kBackend::new(&ed2k);
+        let dir = tempdir().unwrap();
+        let outcome = backend
+            .download(download_request(
+                &config,
+                dir.path(),
+                with_aich(resource(data.as_slice()), root),
+                CancellationToken::new(),
+            ))
+            .await
+            .unwrap();
+
+        let DownloadOutcome::Completed(files) = outcome else {
+            panic!("expected a completed download");
+        };
+        assert_eq!(files.len(), 1);
+        assert_eq!(std::fs::read(dir.path().join("sample.bin")).unwrap(), *data);
+        server_handle.await.unwrap();
+        peer_handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn verifies_aich_part_hashes_when_the_size_is_an_exact_part_multiple() {
+        // The Red MD4 set has one extra empty trailing part, while the AICH
+        // part set only covers real parts. Indexing the AICH flags with the
+        // trailing MD4 part index must not panic.
+        let size = 2 * PART_SIZE as usize;
+        let data: Vec<u8> = (0..size).map(|index| (index % 251) as u8).collect();
+        let data = Arc::new(data);
+        let hash = *hash_bytes(data.as_slice()).as_bytes();
+        let root = aich::master_hash(data.as_slice());
+        assert_eq!(part_count(size as u64), 3);
+        assert_eq!(aich::part_left_flags(size as u64).len(), 2);
 
         let (peer, peer_handle) = spawn_peer(Arc::clone(&data), hash, true, Some(root)).await;
         let (server, server_handle) = spawn_server(peer, hash).await;
