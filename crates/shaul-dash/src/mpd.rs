@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use shaul_core::{ByteRange, Error, Result};
 use url::Url;
 
-const MAX_SEGMENTS: u64 = 100_000;
+pub(crate) const MAX_SEGMENTS: u64 = 100_000;
 /// Maximum element nesting accepted from a manifest. Real manifests are only
 /// a handful of levels deep; the limit keeps recursive resolution and drop
 /// glue from exhausting the stack.
@@ -533,6 +533,15 @@ impl DashManifest {
     /// chosen. A track's Period segments must share the same format and
     /// initialization segment.
     pub fn select_subtitles(&self) -> Result<Vec<SubtitleTrack>> {
+        self.select_subtitles_in_period(None)
+    }
+
+    /// Selects text tracks from one Period, or from all Periods when
+    /// `only_period` is `None`.
+    pub(crate) fn select_subtitles_in_period(
+        &self,
+        only_period: Option<usize>,
+    ) -> Result<Vec<SubtitleTrack>> {
         struct Track {
             key: String,
             label: String,
@@ -550,6 +559,9 @@ impl DashManifest {
         }
         let mut tracks: Vec<Track> = Vec::new();
         for (period_index, period) in self.periods.iter().enumerate() {
+            if only_period.is_some_and(|index| index != period_index) {
+                continue;
+            }
             let mut position = 0usize;
             for set in &period.adaptation_sets {
                 let Some(representation) = best_text_representation(set) else {
@@ -625,6 +637,15 @@ impl DashManifest {
     /// Within one AdaptationSet the highest-bandwidth image Representation is
     /// chosen. Each Period contributes its image segments in order.
     pub fn select_thumbnails(&self) -> Result<Vec<ThumbnailTrack>> {
+        self.select_thumbnails_in_period(None)
+    }
+
+    /// Selects image tracks from one Period, or from all Periods when
+    /// `only_period` is `None`.
+    pub(crate) fn select_thumbnails_in_period(
+        &self,
+        only_period: Option<usize>,
+    ) -> Result<Vec<ThumbnailTrack>> {
         struct Track {
             key: String,
             label: String,
@@ -641,6 +662,9 @@ impl DashManifest {
         }
         let mut tracks: Vec<Track> = Vec::new();
         for (period_index, period) in self.periods.iter().enumerate() {
+            if only_period.is_some_and(|index| index != period_index) {
+                continue;
+            }
             let mut position = 0usize;
             for set in &period.adaptation_sets {
                 let Some(representation) = best_image_representation(set) else {
@@ -2869,6 +2893,64 @@ mod tests {
         assert_eq!(
             tracks[1].segments[1].url.as_str(),
             "https://example.com/media/p2-fr-1.vtt"
+        );
+    }
+
+    #[test]
+    fn selects_subtitles_from_only_the_requested_period() {
+        let text = r#"<MPD type="static"><Period id="p1">
+          <AdaptationSet id="sub-en" contentType="text" mimeType="text/vtt" lang="en">
+            <Representation id="en" bandwidth="1">
+              <SegmentTemplate media="p1-en-$Number$.vtt" timescale="1000" startNumber="1">
+                <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+          </AdaptationSet>
+        </Period><Period id="p2">
+          <AdaptationSet id="sub-en" contentType="text" mimeType="text/vtt" lang="en">
+            <Representation id="en" bandwidth="1">
+              <SegmentTemplate media="p2-en-$Number$.vtt" timescale="1000" startNumber="1">
+                <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+          </AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        let tracks = manifest.select_subtitles_in_period(Some(1)).unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].segments.len(), 1);
+        assert_eq!(
+            tracks[0].segments[0].url.as_str(),
+            "https://example.com/media/p2-en-1.vtt"
+        );
+    }
+
+    #[test]
+    fn selects_thumbnails_from_only_the_requested_period() {
+        let text = r#"<MPD type="static"><Period id="p1">
+          <AdaptationSet id="thumbs" contentType="image" mimeType="image/jpeg">
+            <Representation id="t" bandwidth="1">
+              <SegmentTemplate media="p1-thumb-$Number$.jpg" timescale="1000" startNumber="1">
+                <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+          </AdaptationSet>
+        </Period><Period id="p2">
+          <AdaptationSet id="thumbs" contentType="image" mimeType="image/jpeg">
+            <Representation id="t" bandwidth="1">
+              <SegmentTemplate media="p2-thumb-$Number$.jpg" timescale="1000" startNumber="1">
+                <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+          </AdaptationSet>
+        </Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        let tracks = manifest.select_thumbnails_in_period(Some(1)).unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].segments.len(), 1);
+        assert_eq!(
+            tracks[0].segments[0].url.as_str(),
+            "https://example.com/media/p2-thumb-1.jpg"
         );
     }
 

@@ -17,7 +17,7 @@ use shaul_http::segment::{
     CheckpointWriter, apply_conflict_policy, concat, copy_file, create_dir_all, emit_progress,
     ensure_parent, options_for_origin, origin_url, path_for_manifest, relative_path,
     remove_dir_all_if_exists, remove_if_exists, request_for_origin, resolve_final_path,
-    resumed_bytes, scan_completed, segment_name, stored_state, total_bytes,
+    resumed_bytes, scan_completed, segment_name, stored_state, total_bytes, unique_path,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
@@ -25,8 +25,8 @@ use url::Url;
 
 use crate::client::DashClient;
 use crate::mpd::{
-    DashManifest, ManifestSelection, PeriodKey, RepresentationPart, SegmentBaseInfo, SegmentRef,
-    SegmentTiming, SelectedRepresentation, SubtitleTrack, ThumbnailTrack, fingerprint,
+    DashManifest, MAX_SEGMENTS, ManifestSelection, PeriodKey, RepresentationPart, SegmentBaseInfo,
+    SegmentRef, SegmentTiming, SelectedRepresentation, SubtitleTrack, ThumbnailTrack, fingerprint,
 };
 use crate::parser::DASH_PROTOCOL;
 use crate::remux::{FfmpegRemuxer, Remuxer};
@@ -587,7 +587,10 @@ impl DashBackend {
                 )
                 .await?;
             }
-            let output = subtitle_output_path(final_path, track, index, &mut used_labels);
+            let mut output = subtitle_output_path(final_path, track, index, &mut used_labels);
+            if request.resume.is_none() {
+                output = apply_conflict_policy(output, &request.options).await?;
+            }
             concat(&output, &dir, init_path.as_deref(), track.segments.len()).await?;
             let size = tokio::fs::metadata(&output).await?.len();
             let relative = relative_path(&request.destination, &output);
@@ -634,6 +637,11 @@ impl DashBackend {
             }
 
             let output_dir = thumbnail_output_dir(final_path, &labels[track_index], multiple);
+            let output_dir = if request.resume.is_none() {
+                apply_directory_conflict_policy(output_dir, &request.options).await?
+            } else {
+                output_dir
+            };
             create_dir_all(&output_dir).await?;
             for segment_index in 0..track.segments.len() {
                 let source = dir.join(segment_name(segment_index));
@@ -650,6 +658,33 @@ impl DashBackend {
         }
         Ok(outcomes)
     }
+}
+
+async fn apply_directory_conflict_policy(
+    path: PathBuf,
+    options: &ResolvedOptions,
+) -> Result<PathBuf> {
+    if !tokio::fs::try_exists(&path).await? {
+        return Ok(path);
+    }
+    if options.overwrite {
+        tokio::fs::remove_dir_all(&path).await?;
+        return Ok(path);
+    }
+    if options.rename_on_conflict {
+        return unique_path(&path).await;
+    }
+    Err(Error::Backend(format!(
+        "destination already exists: {} (use --force or --rename)",
+        path.display()
+    )))
+}
+
+fn segments_exceed_budget(primary: usize, audio: usize, sidecar: u64) -> bool {
+    (primary as u64)
+        .saturating_add(audio as u64)
+        .saturating_add(sidecar)
+        > MAX_SEGMENTS
 }
 
 fn thumbnail_labels(tracks: &[ThumbnailTrack]) -> Vec<String> {
@@ -855,7 +890,7 @@ impl DownloadBackend for DashBackend {
                 });
                 Vec::new()
             } else {
-                manifest.select_subtitles()?
+                manifest.select_subtitles_in_period(period)?
             }
         } else {
             Vec::new()
@@ -869,11 +904,28 @@ impl DownloadBackend for DashBackend {
                 });
                 Vec::new()
             } else {
-                manifest.select_thumbnails()?
+                manifest.select_thumbnails_in_period(period)?
             }
         } else {
             Vec::new()
         };
+        let sidecar_segments = subtitle_tracks
+            .iter()
+            .map(|track| track.segments.len() as u64)
+            .sum::<u64>()
+            + thumbnail_tracks
+                .iter()
+                .map(|track| track.segments.len() as u64)
+                .sum::<u64>();
+        if segments_exceed_budget(
+            selected.segments.len(),
+            audio.as_ref().map_or(0, |audio| audio.segments.len()),
+            sidecar_segments,
+        ) {
+            return Err(Error::Backend(format!(
+                "DASH selection exceeds {MAX_SEGMENTS} segments including sidecars"
+            )));
+        }
         if manifest.is_dynamic() {
             return self
                 .download_live(
@@ -1631,6 +1683,7 @@ impl DashBackend {
             };
 
             let mut limit_reached = false;
+            let mut pending = Vec::new();
             for segment in new_segments {
                 let Some(timing) = segment.timing else {
                     return Err(Error::Backend(format!(
@@ -1665,28 +1718,10 @@ impl DashBackend {
                 }
                 let file = track.next_file;
                 track.next_file += 1;
-                let options = options_for_origin(&request.options, trust_origin, &segment.url);
-                let size = download_one(
-                    &self.http,
-                    request,
-                    &options,
-                    &segment,
-                    &track.dir,
-                    &live_segment_name(file),
-                    segment_events,
-                )
-                .await?;
                 track.ordered.push(file);
                 track.total_duration += timing.seconds();
                 state.last_timing = Some(timing);
-                let current = progress.fetch_add(size, Ordering::Relaxed) + size;
-                request.events.emit(EventKind::Progress {
-                    task_id: request.task_id,
-                    file: relative.to_string(),
-                    downloaded_bytes: current,
-                    total_bytes: None,
-                });
-                writer.lock().await.save_progress(request, current).await?;
+                pending.push((segment, file));
                 if track.category.is_none()
                     && live_limit_reached(
                         &track.ordered,
@@ -1698,6 +1733,41 @@ impl DashBackend {
                     limit_reached = true;
                     break;
                 }
+            }
+            if !pending.is_empty() {
+                let concurrency = request.options.connections.max(1).min(pending.len());
+                let dir = &track.dir;
+                let http = &self.http;
+                let sizes = stream::iter(pending)
+                    .map(|(segment, file)| {
+                        let options =
+                            options_for_origin(&request.options, trust_origin, &segment.url);
+                        let events = segment_events.clone();
+                        async move {
+                            download_one(
+                                http,
+                                request,
+                                &options,
+                                &segment,
+                                dir,
+                                &live_segment_name(file),
+                                &events,
+                            )
+                            .await
+                        }
+                    })
+                    .buffer_unordered(concurrency)
+                    .try_collect::<Vec<u64>>()
+                    .await?;
+                let downloaded: u64 = sizes.iter().sum();
+                let current = progress.fetch_add(downloaded, Ordering::Relaxed) + downloaded;
+                request.events.emit(EventKind::Progress {
+                    task_id: request.task_id,
+                    file: relative.to_string(),
+                    downloaded_bytes: current,
+                    total_bytes: None,
+                });
+                writer.lock().await.save_progress(request, current).await?;
             }
 
             track.states.insert(key, state);
@@ -1817,6 +1887,41 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+
+    #[tokio::test]
+    async fn directory_conflicts_follow_the_resolved_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.thumbnails");
+        std::fs::create_dir(&path).unwrap();
+        let mut options = CoreConfig::default()
+            .resolve(dir.path(), &TaskOptions::default())
+            .unwrap();
+        assert!(
+            apply_directory_conflict_policy(path.clone(), &options)
+                .await
+                .is_err()
+        );
+        options.rename_on_conflict = true;
+        let renamed = apply_directory_conflict_policy(path.clone(), &options)
+            .await
+            .unwrap();
+        assert_eq!(renamed.file_name().unwrap(), "out-1.thumbnails");
+        options.rename_on_conflict = false;
+        options.overwrite = true;
+        let same = apply_directory_conflict_policy(path.clone(), &options)
+            .await
+            .unwrap();
+        assert_eq!(same, path);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn sidecar_segments_share_the_global_segment_budget() {
+        assert!(!segments_exceed_budget(MAX_SEGMENTS as usize, 0, 0));
+        assert!(segments_exceed_budget(MAX_SEGMENTS as usize, 0, 1));
+        assert!(segments_exceed_budget(0, 0, MAX_SEGMENTS + 1));
+        assert!(segments_exceed_budget(1, 1, MAX_SEGMENTS - 1));
+    }
 
     const AUDIO_MANIFEST: &str = r#"<?xml version="1.0"?>
 <MPD type="static" mediaPresentationDuration="PT8S">
