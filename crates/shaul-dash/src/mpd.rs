@@ -9,6 +9,15 @@ use shaul_core::{ByteRange, Error, Result};
 use url::Url;
 
 const MAX_SEGMENTS: u64 = 100_000;
+/// Maximum element nesting accepted from a manifest. Real manifests are only
+/// a handful of levels deep; the limit keeps recursive resolution and drop
+/// glue from exhausting the stack.
+pub(crate) const MAX_XML_DEPTH: usize = 64;
+/// Maximum number of XML elements accepted from one manifest. The segment
+/// expansion limit is 100k, so this leaves room for the surrounding structure.
+pub(crate) const MAX_XML_NODES: usize = 250_000;
+/// Maximum size of one expanded segment URL template.
+pub(crate) const MAX_TEMPLATE_OUTPUT_BYTES: usize = 64 * 1024;
 
 /// A parsed DASH manifest.
 #[derive(Clone, Debug)]
@@ -1778,10 +1787,10 @@ fn expand_template(
     let mut output = String::new();
     let mut rest = template;
     while let Some(start) = rest.find('$') {
-        output.push_str(&rest[..start]);
+        push_template_output(&mut output, &rest[..start])?;
         let after = &rest[start + 1..];
         if let Some(after) = after.strip_prefix('$') {
-            output.push('$');
+            push_template_output(&mut output, "$")?;
             rest = after;
             continue;
         }
@@ -1790,17 +1799,22 @@ fn expand_template(
                 "unterminated DASH template placeholder: {template}"
             )));
         };
-        output.push_str(&format_placeholder(
-            &after[..end],
-            representation_id,
-            bandwidth,
-            number,
-            time,
-        )?);
+        let value = format_placeholder(&after[..end], representation_id, bandwidth, number, time)?;
+        push_template_output(&mut output, &value)?;
         rest = &after[end + 1..];
     }
-    output.push_str(rest);
+    push_template_output(&mut output, rest)?;
     Ok(output)
+}
+
+fn push_template_output(output: &mut String, value: &str) -> Result<()> {
+    output.push_str(value);
+    if output.len() > MAX_TEMPLATE_OUTPUT_BYTES {
+        return Err(Error::Backend(format!(
+            "expanded DASH template is too large (limit {MAX_TEMPLATE_OUTPUT_BYTES} bytes)"
+        )));
+    }
+    Ok(())
 }
 
 fn format_placeholder(
@@ -2222,14 +2236,43 @@ fn parse_segment_list(node: &Node) -> Result<Option<SegmentList>> {
 }
 
 pub(crate) fn parse_xml(text: &str) -> Result<Node> {
+    parse_xml_limited(text, MAX_XML_DEPTH, MAX_XML_NODES)
+}
+
+fn parse_xml_limited(text: &str, max_depth: usize, max_nodes: usize) -> Result<Node> {
     let mut reader = Reader::from_str(text);
     reader.config_mut().trim_text(true);
     let mut stack: Vec<Node> = Vec::new();
     let mut root: Option<Node> = None;
+    let mut nodes = 0_usize;
     loop {
         match reader.read_event() {
-            Ok(Event::Start(start)) => stack.push(node_from_start(&start)?),
+            Ok(Event::Start(start)) => {
+                nodes += 1;
+                if nodes > max_nodes {
+                    return Err(Error::Backend(format!(
+                        "DASH manifest contains too many elements (limit {max_nodes})"
+                    )));
+                }
+                stack.push(node_from_start(&start)?);
+                if stack.len() > max_depth {
+                    return Err(Error::Backend(format!(
+                        "DASH manifest XML nesting is too deep (limit {max_depth})"
+                    )));
+                }
+            }
             Ok(Event::Empty(start)) => {
+                nodes += 1;
+                if nodes > max_nodes {
+                    return Err(Error::Backend(format!(
+                        "DASH manifest contains too many elements (limit {max_nodes})"
+                    )));
+                }
+                if stack.len() + 1 > max_depth {
+                    return Err(Error::Backend(format!(
+                        "DASH manifest XML nesting is too deep (limit {max_depth})"
+                    )));
+                }
                 let node = node_from_start(&start)?;
                 attach_node(&mut stack, &mut root, node)?;
             }
@@ -3463,6 +3506,29 @@ mod tests {
         );
         assert_eq!(expand_template("a$$b", "v", None, 1, 0).unwrap(), "a$b");
         assert!(expand_template("$Unknown$", "v", None, 1, 0).is_err());
+    }
+
+    #[test]
+    fn rejects_manifests_nested_beyond_the_depth_limit() {
+        let error = parse_xml_limited("<a><b><c><d/></c></b></a>", 3, 100).unwrap_err();
+        assert!(error.to_string().contains("too deep"), "{error}");
+        assert!(parse_xml_limited("<a><b/></a>", 3, 100).is_ok());
+    }
+
+    #[test]
+    fn rejects_manifests_with_too_many_elements() {
+        let error = parse_xml_limited("<a><b/><c/></a>", 10, 2).unwrap_err();
+        assert!(error.to_string().contains("too many"), "{error}");
+        assert!(parse_xml_limited("<a><b/></a>", 10, 2).is_ok());
+    }
+
+    #[test]
+    fn rejects_template_output_beyond_the_limit() {
+        let huge = "a".repeat(MAX_TEMPLATE_OUTPUT_BYTES + 1);
+        let error = expand_template(&huge, "v", None, 1, 0).unwrap_err();
+        assert!(error.to_string().contains("too large"), "{error}");
+        let error = expand_template("$RepresentationID$", &huge, None, 1, 0).unwrap_err();
+        assert!(error.to_string().contains("too large"), "{error}");
     }
 
     #[test]

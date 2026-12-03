@@ -12,6 +12,32 @@ use crate::client::DashClient;
 use crate::mpd::{DashManifest, Node, parse_xml};
 
 const MAX_XLINK_DEPTH: usize = 8;
+const MAX_XLINK_DOCUMENTS: usize = 64;
+const MAX_XLINK_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Default)]
+struct XlinkBudget {
+    documents: usize,
+    bytes: usize,
+}
+
+impl XlinkBudget {
+    fn record(&mut self, bytes: usize) -> Result<()> {
+        self.documents += 1;
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.documents > MAX_XLINK_DOCUMENTS {
+            return Err(Error::Backend(format!(
+                "DASH xlink resolution requested too many documents (limit {MAX_XLINK_DOCUMENTS})"
+            )));
+        }
+        if self.bytes > MAX_XLINK_BYTES {
+            return Err(Error::Backend(format!(
+                "DASH xlink documents are too large (limit {MAX_XLINK_BYTES} bytes)"
+            )));
+        }
+        Ok(())
+    }
+}
 
 /// Fetches and resolves `xlink:href` references, then builds the manifest.
 pub(crate) async fn parse_manifest(
@@ -28,6 +54,7 @@ pub(crate) async fn parse_manifest(
             "DASH MPD@xlink:href is not supported".to_string(),
         ));
     }
+    let mut budget = XlinkBudget::default();
     let root = resolve_node(
         root,
         url.clone(),
@@ -35,12 +62,14 @@ pub(crate) async fn parse_manifest(
         client,
         request,
         cancel,
+        &mut budget,
         0,
     )
     .await?;
     DashManifest::from_node(url, &root)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_node<'a>(
     node: Node,
     document_url: Url,
@@ -48,6 +77,7 @@ fn resolve_node<'a>(
     client: &'a DashClient,
     request: &'a RequestOptions,
     cancel: &'a CancellationToken,
+    budget: &'a mut XlinkBudget,
     depth: usize,
 ) -> Pin<Box<dyn Future<Output = Result<Node>> + Send + 'a>> {
     Box::pin(async move {
@@ -81,6 +111,7 @@ fn resolve_node<'a>(
             }
             let options = request_for_origin(request, &trust_origin, &target);
             let (text, final_url) = client.fetch_text(&target, &options, cancel).await?;
+            budget.record(text.len())?;
             let remote = parse_xml(&text)?;
             let element = select_element(remote, &node.name)?;
             let mut element = resolve_node(
@@ -90,6 +121,7 @@ fn resolve_node<'a>(
                 client,
                 request,
                 cancel,
+                budget,
                 depth + 1,
             )
             .await?;
@@ -114,6 +146,7 @@ fn resolve_node<'a>(
                     client,
                     request,
                     cancel,
+                    &mut *budget,
                     depth,
                 )
                 .await?,
@@ -318,6 +351,20 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("too deep"), "{error}");
         server.abort();
+    }
+
+    #[test]
+    fn xlink_budget_limits_document_count_and_total_bytes() {
+        let mut budget = XlinkBudget::default();
+        for _ in 0..MAX_XLINK_DOCUMENTS {
+            budget.record(0).unwrap();
+        }
+        let error = budget.record(0).unwrap_err();
+        assert!(error.to_string().contains("too many"), "{error}");
+
+        let mut budget = XlinkBudget::default();
+        let error = budget.record(MAX_XLINK_BYTES + 1).unwrap_err();
+        assert!(error.to_string().contains("too large"), "{error}");
     }
 
     #[tokio::test]
