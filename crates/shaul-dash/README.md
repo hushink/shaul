@@ -69,12 +69,13 @@ backend is protocol-isolated: `shaul-core` does not depend on DASH.
   authentication, timeouts, retries, rate limits and connection budgets apply
 - Segment-level VOD resume: completed segment files are reused after a pause or
   failure (dynamic captures are not resumable)
-- Optional alternate-audio muxing for VOD with `--mux-audio` (or
-  `TaskOptions::mux_audio`): the best audio AdaptationSet is downloaded into a
-  second resumable temp directory and muxed with the video through an external
-  `ffmpeg` (`SHAUL_FFMPEG` overrides the executable path).
+- Optional alternate-audio muxing for VOD and bounded live captures with
+  `--mux-audio` (or `TaskOptions::mux_audio`): the best audio AdaptationSet is
+  downloaded into a second resumable temp directory and muxed with the video
+  through an external `ffmpeg` (`SHAUL_FFMPEG` overrides the executable path).
   `--audio-include` / `--audio-exclude` globs select audio by representation id,
-  adaptation id, MIME, codecs, language, resolution or bandwidth
+  adaptation id, MIME, codecs, language, resolution or bandwidth. Live captures
+  record audio and video windows together and remux when the capture stops
 
 ## TODO / future work
 
@@ -89,7 +90,7 @@ roadmap:
 - `availabilityTimeOffset`, low-latency chunked delivery and DVR-window start
   selection
 - DRM (`ContentProtection`, CENC) and `xlink:href`
-- Subtitles, thumbnails and live alternate audio
+- Subtitles and thumbnails
 - `sidx` parsing and segment-internal byte-level resume
 - Content-addressed cache for the final output
 - `--mirror` support (currently ignored for DASH tasks)

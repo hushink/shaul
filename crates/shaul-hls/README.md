@@ -59,12 +59,13 @@ backend is protocol-isolated: `shaul-core` does not depend on HLS.
   `live_segments` (`--live-segments`); the backend polls at the target
   duration, records new media sequence numbers, and stops at the limit or
   `#EXT-X-ENDLIST`
-- Alternate audio renditions (`#EXT-X-MEDIA`) for VOD with `--mux-audio` (or
-  `TaskOptions::mux_audio`): the `DEFAULT`, then `AUTOSELECT`, then first
-  rendition is downloaded and muxed with the video by an external `ffmpeg`
-  (`SHAUL_FFMPEG` overrides the executable path). `--audio-include` /
-  `--audio-exclude` globs select a rendition by URI, name, language, group or
-  channels.
+- Alternate audio renditions (`#EXT-X-MEDIA`) for VOD and bounded live captures
+  with `--mux-audio` (or `TaskOptions::mux_audio`): the `DEFAULT`, then
+  `AUTOSELECT`, then first rendition is downloaded and muxed with the video by
+  an external `ffmpeg` (`SHAUL_FFMPEG` overrides the executable path).
+  `--audio-include` / `--audio-exclude` globs select a rendition by URI, name,
+  language, group or channels. Live captures record audio and video windows
+  together and remux them when the capture stops.
 
 Not supported yet:
 
@@ -72,7 +73,6 @@ Not supported yet:
 - Unbounded live capture (a duration or segment limit is required)
 - Live resume (a new run starts from the current window)
 - DASH (use the separate `shaul-dash` crate)
-- Alternate audio for live captures
 - Content-addressed cache for the final output
 - `--mirror` (ignored for HLS tasks)
 

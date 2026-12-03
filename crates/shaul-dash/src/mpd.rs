@@ -399,13 +399,13 @@ impl DashManifest {
     }
 
     /// Selects the best audio Representation, or `None` when the manifest has
-    /// no audio AdaptationSet. Live manifests are not auto-muxed yet.
+    /// no audio AdaptationSet.
     pub fn select_audio(
         &self,
         include: &[String],
         exclude: &[String],
     ) -> Result<Option<SelectedRepresentation>> {
-        if self.dynamic || !self.has_audio() {
+        if !self.has_audio() {
             return Ok(None);
         }
         self.select_with_category(include, exclude, Some(1))

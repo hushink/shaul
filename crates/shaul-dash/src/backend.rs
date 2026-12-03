@@ -236,11 +236,6 @@ impl DownloadBackend for DashBackend {
             None
         };
         if manifest.is_dynamic() {
-            if request.options.mux_audio && manifest.has_audio() {
-                return Err(Error::Backend(
-                    "alternate audio for live DASH is not supported yet".to_string(),
-                ));
-            }
             return self
                 .download_live(
                     request,
@@ -249,6 +244,7 @@ impl DownloadBackend for DashBackend {
                     trust_origin,
                     manifest_url,
                     selected,
+                    audio,
                 )
                 .await;
         }
@@ -555,6 +551,7 @@ impl DownloadBackend for DashBackend {
 }
 
 impl DashBackend {
+    #[allow(clippy::too_many_arguments)]
     async fn download_live(
         &self,
         request: DownloadRequest,
@@ -563,6 +560,7 @@ impl DashBackend {
         trust_origin: Url,
         mut manifest_url: Url,
         mut selected: SelectedRepresentation,
+        audio: Option<SelectedRepresentation>,
     ) -> Result<DownloadOutcome> {
         let duration_limit = request.options.live_duration_secs;
         let segment_limit = request.options.live_segments;
@@ -587,6 +585,16 @@ impl DashBackend {
         // Live captures are not resumable: always start from a clean window.
         remove_dir_all_if_exists(&temp_dir).await?;
         create_dir_all(&temp_dir).await?;
+        let audio_temp_relative = audio
+            .as_ref()
+            .map(|_| format!("{relative}.audio{SEGMENT_DIR_SUFFIX}"));
+        let audio_temp_dir = audio_temp_relative
+            .as_ref()
+            .map(|relative| request.destination.join(relative));
+        if let Some(dir) = &audio_temp_dir {
+            remove_dir_all_if_exists(dir).await?;
+            create_dir_all(dir).await?;
+        }
 
         let mut manifest_request =
             request_for_origin(&request.options.request, &trust_origin, &manifest_url);
@@ -598,6 +606,13 @@ impl DashBackend {
         });
         let progress = Arc::new(AtomicU64::new(0));
         let key = file.url.as_str().to_string();
+        let mut resume_metadata = BTreeMap::from([
+            (TEMP_DIR_KEY.to_string(), temp_relative),
+            (LIVE_KEY.to_string(), "true".to_string()),
+        ]);
+        if let Some(relative) = &audio_temp_relative {
+            resume_metadata.insert(AUDIO_TEMP_DIR_KEY.to_string(), relative.clone());
+        }
         let file_resume = FileResume {
             url: key.clone(),
             final_path: path_for_manifest(&request.destination, &final_path),
@@ -607,10 +622,7 @@ impl DashBackend {
             segment_size: request.options.segment_size,
             completed: Vec::new(),
             checksum: checksum.clone(),
-            metadata: BTreeMap::from([
-                (TEMP_DIR_KEY.to_string(), temp_relative),
-                (LIVE_KEY.to_string(), "true".to_string()),
-            ]),
+            metadata: resume_metadata,
             updated_at_ms: 0,
         };
         let writer = Arc::new(Mutex::new(CheckpointWriter::new(
@@ -641,6 +653,41 @@ impl DashBackend {
             writer.lock().await.save_progress(&request, current).await?;
         }
 
+        let mut selected_audio = audio;
+        let audio_init_path = if let Some(audio) = &selected_audio {
+            let dir = audio_temp_dir
+                .as_ref()
+                .expect("audio temp dir exists when audio is selected");
+            if audio.initialization.is_some() {
+                let size = self
+                    .download_init(&request, &trust_origin, audio, dir, &segment_events)
+                    .await?;
+                let current = progress.fetch_add(size, Ordering::Relaxed) + size;
+                emit_progress(&request, &relative, &progress);
+                writer.lock().await.save_progress(&request, current).await?;
+                Some(dir.join(INIT_NAME))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let initial_audio_id = selected_audio.as_ref().map(|audio| audio.id.clone());
+        let initial_audio_initialization = selected_audio
+            .as_ref()
+            .and_then(|audio| audio.initialization.clone());
+        let initial_audio_extension = selected_audio.as_ref().map(|audio| audio.extension);
+        let initial_audio_mime_type = selected_audio
+            .as_ref()
+            .and_then(|audio| audio.mime_type.clone());
+        let initial_audio_codecs = selected_audio
+            .as_ref()
+            .and_then(|audio| audio.codecs.clone());
+        let mut audio_ordered: Vec<u64> = Vec::new();
+        let mut audio_last_timing: Option<SegmentTiming> = None;
+        let mut audio_timeline_timescale: Option<u64> = None;
+        let mut audio_next_number: Option<u64> = None;
+
         let initial_id = selected.id.clone();
         let initial_initialization = selected.initialization.clone();
         let initial_extension = selected.extension;
@@ -653,6 +700,86 @@ impl DashBackend {
         let mut next_number: Option<u64> = None;
 
         loop {
+            // Record audio first so the final video window also has its audio.
+            if let Some(audio) = &selected_audio {
+                let dir = audio_temp_dir
+                    .as_ref()
+                    .expect("audio temp dir exists when audio is selected");
+                let new_audio = if let Some(template) = &audio.dynamic {
+                    let (segments, next, _) = template.segments_from(audio_next_number)?;
+                    audio_next_number = next;
+                    segments
+                } else {
+                    let last_end = audio_last_timing.and_then(|timing| timing.end());
+                    audio
+                        .segments
+                        .iter()
+                        .filter(|segment| {
+                            segment.timing.is_some_and(|timing| {
+                                last_end.is_none_or(|end| timing.start >= end)
+                            })
+                        })
+                        .cloned()
+                        .collect()
+                };
+                for segment in new_audio {
+                    let Some(timing) = segment.timing else {
+                        return Err(Error::Backend(
+                            "dynamic DASH audio segment is missing SegmentTimeline timing"
+                                .to_string(),
+                        ));
+                    };
+                    if let Some(expected) = audio_timeline_timescale {
+                        if timing.timescale != expected {
+                            return Err(Error::Backend(
+                                "dynamic DASH audio SegmentTimeline timescale changed during capture"
+                                    .to_string(),
+                            ));
+                        }
+                    } else {
+                        audio_timeline_timescale = Some(timing.timescale);
+                    }
+                    if let Some(last) = audio_last_timing {
+                        let expected = last.end().ok_or_else(|| {
+                            Error::Backend("DASH audio segment timing overflows u64".to_string())
+                        })?;
+                        if timing.start != expected {
+                            let issue = if timing.start > expected {
+                                "skipped segments"
+                            } else {
+                                "overlaps segments"
+                            };
+                            return Err(Error::Backend(format!(
+                                "dynamic DASH audio SegmentTimeline {issue}: expected start \
+                                 {expected}, got {}",
+                                timing.start
+                            )));
+                        }
+                    }
+                    let options = options_for_origin(&request.options, &trust_origin, &segment.url);
+                    let size = download_one(
+                        &self.http,
+                        &request,
+                        &options,
+                        &segment,
+                        dir,
+                        &live_segment_name(timing.start),
+                        &segment_events,
+                    )
+                    .await?;
+                    audio_ordered.push(timing.start);
+                    audio_last_timing = Some(timing);
+                    let current = progress.fetch_add(size, Ordering::Relaxed) + size;
+                    request.events.emit(EventKind::Progress {
+                        task_id: request.task_id,
+                        file: relative.clone(),
+                        downloaded_bytes: current,
+                        total_bytes: None,
+                    });
+                    writer.lock().await.save_progress(&request, current).await?;
+                }
+            }
+
             let (new_segments, template_ended) = if let Some(template) = &selected.dynamic {
                 let (segments, next, ended) = template.segments_from(next_number)?;
                 next_number = next;
@@ -767,6 +894,32 @@ impl DashBackend {
                         .to_string(),
                 ));
             }
+            if let Some(initial_audio_id) = &initial_audio_id {
+                let next_audio = next_manifest.select_representation(initial_audio_id)?;
+                if next_audio.initialization != initial_audio_initialization {
+                    return Err(Error::Backend(
+                        "dynamic DASH audio initialization segment changed during capture"
+                            .to_string(),
+                    ));
+                }
+                let audio_mime_changed = initial_audio_mime_type.is_some()
+                    && next_audio.mime_type.is_some()
+                    && next_audio.mime_type != initial_audio_mime_type;
+                let audio_codecs_changed = initial_audio_codecs.is_some()
+                    && next_audio.codecs.is_some()
+                    && next_audio.codecs != initial_audio_codecs;
+                if Some(next_audio.extension) != initial_audio_extension
+                    || audio_mime_changed
+                    || audio_codecs_changed
+                {
+                    return Err(Error::Backend(
+                        "dynamic DASH audio representation MIME type or codecs changed during \
+                         capture"
+                            .to_string(),
+                    ));
+                }
+                selected_audio = Some(next_audio);
+            }
             if next_url != manifest_url {
                 manifest_url = next_url;
                 manifest_request =
@@ -780,17 +933,55 @@ impl DashBackend {
                 "dynamic DASH capture recorded no segments".to_string(),
             ));
         }
-        let total = total_live_bytes(&temp_dir, init_path.as_deref(), &ordered).await?;
+        let mut total = total_live_bytes(&temp_dir, init_path.as_deref(), &ordered).await?;
+        if let Some(dir) = &audio_temp_dir {
+            total += total_live_bytes(dir, audio_init_path.as_deref(), &audio_ordered).await?;
+        }
         if request.options.disk_space_check {
             ensure_free_space(&request.destination, total)?;
         }
-        let written = concat_live(&final_path, &temp_dir, init_path.as_deref(), &ordered).await?;
+        let written = if let Some(dir) = &audio_temp_dir
+            && !audio_ordered.is_empty()
+        {
+            let video_track = temp_dir.join(VIDEO_TRACK_NAME);
+            let audio_track = dir.join(AUDIO_TRACK_NAME);
+            concat_live(&video_track, &temp_dir, init_path.as_deref(), &ordered).await?;
+            concat_live(
+                &audio_track,
+                dir,
+                audio_init_path.as_deref(),
+                &audio_ordered,
+            )
+            .await?;
+            let output_part = part_path(&final_path);
+            let remuxer = self.remuxer.clone();
+            let video = video_track.clone();
+            let audio_path = audio_track.clone();
+            let output = output_part.clone();
+            let result =
+                tokio::task::spawn_blocking(move || remuxer.remux(&video, &audio_path, &output))
+                    .await
+                    .map_err(|error| Error::Backend(format!("ffmpeg task failed: {error}")))?;
+            if let Err(error) = result {
+                let _ = remove_if_exists(&output_part).await;
+                return Err(error);
+            }
+            let written = tokio::fs::metadata(&output_part).await?.len();
+            remove_if_exists(&final_path).await?;
+            tokio::fs::rename(&output_part, &final_path).await?;
+            written
+        } else {
+            concat_live(&final_path, &temp_dir, init_path.as_deref(), &ordered).await?
+        };
 
         {
             let mut writer = writer.lock().await;
             writer.save_total(&request, written).await?;
         }
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+        if let Some(dir) = &audio_temp_dir {
+            let _ = tokio::fs::remove_dir_all(dir).await;
+        }
 
         request.events.emit(EventKind::Progress {
             task_id: request.task_id,
@@ -987,6 +1178,145 @@ mod tests {
             }
         });
         (origin, handle)
+    }
+
+    fn live_audio_manifest(start: u64) -> String {
+        format!(
+            r#"<MPD type="dynamic" minimumUpdatePeriod="PT1S"><Period>
+              <AdaptationSet id="video" mimeType="video/mp4" contentType="video">
+                <SegmentTemplate timescale="1" initialization="v-init.mp4" media="v$Time$.m4s">
+                  <SegmentTimeline><S t="{start}" d="2" r="1"/></SegmentTimeline>
+                </SegmentTemplate>
+                <Representation id="v" bandwidth="1000"/>
+              </AdaptationSet>
+              <AdaptationSet id="audio" mimeType="audio/mp4" contentType="audio" lang="en">
+                <SegmentTemplate timescale="1" initialization="a-init.mp4" media="a$Time$.m4s">
+                  <SegmentTimeline><S t="{start}" d="2" r="1"/></SegmentTimeline>
+                </SegmentTemplate>
+                <Representation id="a" bandwidth="100"/>
+              </AdaptationSet>
+            </Period></MPD>"#
+        )
+    }
+
+    async fn spawn_live_audio_server() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let fetches = Arc::new(AtomicU64::new(0));
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let fetches = fetches.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 4096];
+                    let read = stream.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..read]);
+                    let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let (content_type, body): (&str, Vec<u8>) = match path.as_str() {
+                        "/manifest.mpd" => {
+                            let fetch = fetches.fetch_add(1, Ordering::SeqCst);
+                            (
+                                "application/dash+xml",
+                                live_audio_manifest(fetch * 4).into_bytes(),
+                            )
+                        }
+                        "/v-init.mp4" => ("video/mp4", b"VINIT".to_vec()),
+                        "/a-init.mp4" => ("audio/mp4", b"AINIT".to_vec()),
+                        "/v0.m4s" => ("video/mp4", b"V0".to_vec()),
+                        "/v2.m4s" => ("video/mp4", b"V2".to_vec()),
+                        "/v4.m4s" => ("video/mp4", b"V4".to_vec()),
+                        "/v6.m4s" => ("video/mp4", b"V6".to_vec()),
+                        "/a0.m4s" => ("audio/mp4", b"A0".to_vec()),
+                        "/a2.m4s" => ("audio/mp4", b"A2".to_vec()),
+                        "/a4.m4s" => ("audio/mp4", b"A4".to_vec()),
+                        "/a6.m4s" => ("audio/mp4", b"A6".to_vec()),
+                        _ => ("text/plain", Vec::new()),
+                    };
+                    let status = if body.is_empty() {
+                        "404 Not Found"
+                    } else {
+                        "200 OK"
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+        (origin, handle)
+    }
+
+    #[tokio::test]
+    async fn records_and_remuxes_alternate_audio_for_live_dash() {
+        let (origin, server) = spawn_live_audio_server().await;
+        let destination = tempfile::tempdir().unwrap();
+        let core = CoreConfig::default();
+        let client = Arc::new(DashClient::new(&core).unwrap());
+        let http = HttpBackend::new(&core).unwrap();
+        let calls = Arc::new(AtomicU64::new(0));
+        let mut backend = DashBackend::new(client, http);
+        backend.remuxer = Arc::new(FakeRemuxer {
+            calls: calls.clone(),
+        });
+
+        let metadata = BTreeMap::from([(ORIGIN_KEY.to_string(), origin.clone())]);
+        let file = ResourceFile {
+            path: "out".to_string(),
+            url: format!("{origin}/manifest.mpd").parse().unwrap(),
+            size: None,
+            checksum: None,
+            headers: Vec::new(),
+            metadata: metadata.clone(),
+            use_response_filename: false,
+        };
+        let resource = Resource {
+            kind: ResourceKind::Custom {
+                protocol: DASH_PROTOCOL.to_string(),
+            },
+            name: "out".to_string(),
+            files: vec![file],
+            request: Default::default(),
+            checksum: None,
+            revision: None,
+            metadata,
+        };
+        let options = core
+            .resolve(
+                destination.path(),
+                &TaskOptions {
+                    mux_audio: Some(true),
+                    live_segments: Some(4),
+                    ..TaskOptions::default()
+                },
+            )
+            .unwrap();
+        let request = DownloadRequest {
+            task_id: TaskId::nil(),
+            resource,
+            destination: destination.path().to_path_buf(),
+            options,
+            resume: None,
+            cancel: CancellationToken::new(),
+            events: EventSink::default(),
+            checkpoint: Arc::new(NoopCheckpoint),
+        };
+
+        let outcome = backend.download(request).await.unwrap();
+        let DownloadOutcome::Completed(files) = outcome else {
+            panic!("expected a completed download");
+        };
+        assert_eq!(
+            std::fs::read(&files[0].path).unwrap(),
+            b"VINITV0V2V4V6AINITA0A2A4A6"
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        server.abort();
     }
 
     #[tokio::test]

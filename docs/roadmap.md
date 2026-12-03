@@ -298,7 +298,8 @@ pub struct ExtractorFinalizer { /* registry */ }
 - [x] 手动音轨选择：`--audio-include` / `--audio-exclude` 配合
   `--mux-audio`，HLS 按 URI/名称/语言/组/声道，DASH 按 Representation/
   Adaptation/MIME/codecs/语言等匹配。
-- [ ] HLS/DASH 直播交替音轨。
+- [x] HLS/DASH 直播交替音轨：直播录制时并行记录音频窗口，停止后通过外部
+  `ffmpeg` 混流。
 - DASH 专属后续项（动态/不同 init 的多 Period、DRM、低延迟等）见
   [shaul-dash README](../crates/shaul-dash/README.zh-CN.md#todo--future-work)。
 - 设计记录见 [ADR 0013](adr/0013-hls-backend.md)、

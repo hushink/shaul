@@ -10,9 +10,9 @@
 //! `#EXT-X-MAP`, AES-128 encryption (including key rotation),
 //! `#EXT-X-BYTERANGE` segments and init maps, segment-level VOD resume,
 //! bounded live capture through `live_duration_secs` or `live_segments`, and
-//! optional VOD alternate audio renditions muxed through an external `ffmpeg`
-//! when `TaskOptions::mux_audio` is enabled.
-//! SAMPLE-AES, live alternate audio and DASH are not supported.
+//! alternate audio renditions (VOD and bounded live) muxed through an external
+//! `ffmpeg` when `TaskOptions::mux_audio` is enabled.
+//! SAMPLE-AES and DASH are not supported.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
