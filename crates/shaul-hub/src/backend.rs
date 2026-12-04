@@ -9,10 +9,10 @@ use base64::Engine;
 #[cfg(feature = "xet")]
 use shaul_core::expand_env;
 use shaul_core::{
-    BackendCapabilities, CancellationToken, Checksum, ChecksumAlgorithm, ContentCache, CoreConfig,
-    DownloadBackend, DownloadOutcome, DownloadRequest, Error, EventKind, FileOutcome, Resource,
-    ResourceFile, ResourceKind, Result, ResumeCheckpoint, TaskResume, compute_file_checksum,
-    metrics, sanitize_file_name, validate_relative_path,
+    BackendCapabilities, CancellationToken, Checksum, ChecksumAlgorithm, ConfigCell, ContentCache,
+    CoreConfig, DownloadBackend, DownloadOutcome, DownloadRequest, Error, EventKind, FileOutcome,
+    Resource, ResourceFile, ResourceKind, Result, ResumeCheckpoint, TaskResume,
+    compute_file_checksum, metrics, sanitize_file_name, validate_relative_path,
 };
 use shaul_http::HttpBackend;
 use tokio::sync::Mutex;
@@ -32,9 +32,7 @@ use xet::xet_session::{HeaderMap, HeaderValue, XetFileInfo, XetSession, XetSessi
 pub struct HubBackend {
     client: Arc<HubClient>,
     http: HttpBackend,
-    use_cache: bool,
-    #[cfg(feature = "xet")]
-    use_xet: bool,
+    config: ConfigCell<HubConfig>,
     #[cfg(feature = "xet")]
     xet: Arc<std::sync::OnceLock<Option<XetSession>>>,
 }
@@ -130,30 +128,22 @@ impl HubBackend {
     /// Build a Hub backend, reusing the shared segmented HTTP backend for file
     /// transfers.
     pub fn new(client: Arc<HubClient>, core: &CoreConfig, hub: &HubConfig) -> Result<Self> {
-        Ok(Self {
+        Ok(Self::with_config_cell(
             client,
-            http: HttpBackend::new(core)?,
-            use_cache: hub.use_cache,
-            #[cfg(feature = "xet")]
-            use_xet: hub.xet_enabled(),
-            #[cfg(feature = "xet")]
-            xet: Arc::new(std::sync::OnceLock::new()),
-        })
+            HttpBackend::new(core)?,
+            ConfigCell::new(hub.clone()),
+        ))
     }
 
     /// Build a Hub backend around an existing HTTP backend, so direct and Hub
     /// transfers share connection and bandwidth limits. Xet is not enabled
     /// through this constructor; use [`HubBackend::with_http_and_xet`].
     pub fn with_http(client: Arc<HubClient>, http: HttpBackend) -> Self {
-        Self {
+        Self::with_config_cell(
             client,
             http,
-            use_cache: false,
-            #[cfg(feature = "xet")]
-            use_xet: true,
-            #[cfg(feature = "xet")]
-            xet: Arc::new(std::sync::OnceLock::new()),
-        }
+            ConfigCell::new(HubConfig::builder().use_cache(false).build()),
+        )
     }
 
     /// Build a Hub backend around an existing HTTP backend and also enable the
@@ -162,17 +152,41 @@ impl HubBackend {
         Self::with_http(client, http)
     }
 
+    /// Build a Hub backend that reads the provider-cache and Xet switches from
+    /// `config` on each operation.
+    pub fn with_config_cell(
+        client: Arc<HubClient>,
+        http: HttpBackend,
+        config: ConfigCell<HubConfig>,
+    ) -> Self {
+        Self {
+            client,
+            http,
+            config,
+            #[cfg(feature = "xet")]
+            xet: Arc::new(std::sync::OnceLock::new()),
+        }
+    }
+
     /// Sets the provider-cache default used when a task does not override it.
     pub fn with_provider_cache(mut self, use_cache: bool) -> Self {
-        self.use_cache = use_cache;
+        let mut config = self.config.load().value.clone();
+        config.use_cache = use_cache;
+        self.config = ConfigCell::new(config);
         self
     }
 
     /// Enables or disables Xet transfers.
     #[cfg(feature = "xet")]
     pub fn with_xet(mut self, enabled: bool) -> Self {
-        self.use_xet = enabled;
+        let mut config = self.config.load().value.clone();
+        config.xet = Some(enabled);
+        self.config = ConfigCell::new(config);
         self
+    }
+
+    fn hub_config(&self) -> Arc<shaul_core::ConfigSnapshot<HubConfig>> {
+        self.config.load()
     }
 
     #[cfg(feature = "xet")]
@@ -297,7 +311,7 @@ impl HubBackend {
         relative: &str,
         effective_request: &shaul_core::RequestOptions,
     ) -> Result<Option<FileOutcome>> {
-        if !self.use_xet {
+        if !self.hub_config().value.xet_enabled() {
             return Ok(None);
         }
         if request.cancel.is_cancelled() {
@@ -1198,7 +1212,10 @@ impl HubBackend {
     ) -> Result<DownloadOutcome> {
         let mut task_resume = request.resume.clone().unwrap_or_default();
         let mut outcomes = Vec::new();
-        let use_cache = request.options.cache.unwrap_or(self.use_cache);
+        let use_cache = request
+            .options
+            .cache
+            .unwrap_or(self.hub_config().value.use_cache);
         let repo_name = sanitize_file_name(repo.rsplit('/').next().unwrap_or("repo"));
         for file in &request.resource.files {
             if request.cancel.is_cancelled() {
@@ -1237,7 +1254,10 @@ impl HubBackend {
     ) -> Result<DownloadOutcome> {
         let shared = Arc::new(Mutex::new(request.resume.clone().unwrap_or_default()));
         let cancel = request.cancel.child_token();
-        let use_cache = request.options.cache.unwrap_or(self.use_cache);
+        let use_cache = request
+            .options
+            .cache
+            .unwrap_or(self.hub_config().value.use_cache);
         let repo_name = sanitize_file_name(repo.rsplit('/').next().unwrap_or("repo"));
         let relatives = request
             .resource

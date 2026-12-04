@@ -334,21 +334,17 @@ async fn command_run(
     let mut last_stale_check = Instant::now();
     let reload_signal = spawn_reload_signal();
     let mut config_mtime = config::modified(config_path);
-    let mut reload_pending = false;
 
     loop {
         if cancel.is_cancelled() {
             break;
         }
 
-        // Apply saved settings between scheduling batches. Most changes update
-        // the shared cells and reach new operations without interrupting
-        // running transfers; session-level changes are retried until no task
-        // is running.
-        let reload_requested = reload_pending
-            || reload_signal.swap(false, Ordering::SeqCst)
+        // Apply saved settings between scheduling batches. Changes reach new
+        // operations through the shared cells without interrupting running
+        // transfers.
+        let reload_requested = reload_signal.swap(false, Ordering::SeqCst)
             || (args.reload_on_change && config::changed(config_path, &mut config_mtime));
-        reload_pending = false;
         if reload_requested {
             let loaded = config::load(Some(config_path)).and_then(|(mut new_config, _)| {
                 apply_overrides(&mut new_config, overrides)?;
@@ -358,13 +354,10 @@ async fn command_run(
             match loaded {
                 Ok(new_config) => match runtime.reload(new_config).await {
                     Ok(()) => idle = false,
-                    Err(error) => {
-                        let message = redact_message(&error.to_string());
-                        if message.contains("running") {
-                            reload_pending = true;
-                        }
-                        eprintln!("config reload failed: {message}");
-                    }
+                    Err(error) => eprintln!(
+                        "config reload failed: {}",
+                        redact_message(&error.to_string())
+                    ),
                 },
                 Err(error) => eprintln!(
                     "config reload failed: {}",

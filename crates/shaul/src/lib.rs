@@ -18,7 +18,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::Mutex as AsyncMutex;
@@ -51,7 +51,7 @@ pub use shaul_hub::{
 /// DASH (when enabled), then the direct HTTP fallback.
 pub fn default_router(config: &Config) -> Result<Router> {
     let cells = RuntimeConfig::new(config.clone());
-    default_router_with_config(config, &cells)
+    default_router_with_config(&cells)
 }
 
 /// Build the default router with shared runtime configuration cells.
@@ -59,7 +59,7 @@ pub fn default_router(config: &Config) -> Result<Router> {
 /// HTTP, Hub, HLS, DASH, FTP, ED2K and BitTorrent backends read their
 /// configuration from `cells`; BitTorrent restarts its session lazily when the
 /// BitTorrent configuration changes and no download is active.
-pub fn default_router_with_config(config: &Config, cells: &RuntimeConfig) -> Result<Router> {
+pub fn default_router_with_config(cells: &RuntimeConfig) -> Result<Router> {
     let core = cells.core().clone();
     let hub = cells.hub().clone();
     let client = Arc::new(HubClient::with_config_cells(core.clone(), hub)?);
@@ -118,10 +118,8 @@ pub fn default_router_with_config(config: &Config, cells: &RuntimeConfig) -> Res
         .chain(dash_backend)
         .chain([
             {
-                let hub_backend = HubBackend::with_http_and_xet(client, http.clone())
-                    .with_provider_cache(config.hub.use_cache);
-                #[cfg(feature = "xet")]
-                let hub_backend = hub_backend.with_xet(config.hub.xet_enabled());
+                let hub_backend =
+                    HubBackend::with_config_cell(client, http.clone(), cells.hub().clone());
                 Arc::new(hub_backend) as Arc<dyn DownloadBackend>
             },
             shaul_core::backend_arc(http),
@@ -195,7 +193,7 @@ pub fn default_blocking_engine_with_store(
     store: Arc<dyn TaskStore>,
 ) -> Result<BlockingEngine> {
     let cells = RuntimeConfig::new(config.clone());
-    let router = default_router_with_config(&config, &cells)?;
+    let router = default_router_with_config(&cells)?;
     BlockingEngine::new_with_config_cell(router, store, config.core, cells.core().clone())
 }
 
@@ -204,23 +202,20 @@ pub fn default_blocking_engine_with_store(
 /// Configuration is shared through [`ConfigCell`] snapshots.
 /// [`DownloadRuntime::reload`] updates those cells, so HTTP, Hub, HLS, DASH,
 /// FTP, ED2K and BitTorrent settings reach subsequent operations without
-/// replacing the engine. BitTorrent session-level changes restart the session
-/// lazily when no BitTorrent download is active.
+/// replacing the engine or interrupting running transfers. BitTorrent
+/// session-level changes restart the session lazily when no BitTorrent
+/// download is active.
 ///
-/// Only the Hub provider-cache/Xet switches require a new router; those
-/// reloads are rejected while a task is `Running`, so an in-flight transfer is
-/// never left without pause/cancel control. `state_dir` is fixed for the
-/// lifetime of the runtime. The task store is shared across reloads, which
-/// preserves pending and paused tasks,
-/// resume manifests, run locks and stale-task recovery. Call
-/// [`DownloadRuntime::engine`] for each operation.
+/// `state_dir` is fixed for the lifetime of the runtime. The task store is
+/// shared across reloads, which preserves pending and paused tasks, resume
+/// manifests, run locks and stale-task recovery.
 #[derive(Clone)]
 pub struct DownloadRuntime {
     inner: Arc<RuntimeInner>,
 }
 
 struct RuntimeInner {
-    engine: RwLock<Arc<DownloadEngine>>,
+    engine: Arc<DownloadEngine>,
     store: Arc<dyn TaskStore>,
     events: EventSink,
     cells: Arc<RuntimeConfig>,
@@ -243,7 +238,7 @@ impl DownloadRuntime {
         let engine = build_runtime_engine(&config, store.clone(), events.clone(), &cells)?;
         Ok(Self {
             inner: Arc::new(RuntimeInner {
-                engine: RwLock::new(Arc::new(engine)),
+                engine: Arc::new(engine),
                 store,
                 events,
                 cells,
@@ -252,13 +247,9 @@ impl DownloadRuntime {
         })
     }
 
-    /// Returns the engine currently in effect.
+    /// Returns the engine.
     pub fn engine(&self) -> Arc<DownloadEngine> {
-        self.inner
-            .engine
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        Arc::clone(&self.inner.engine)
     }
 
     /// Returns the task store shared by every engine generation.
@@ -278,14 +269,10 @@ impl DownloadRuntime {
 
     /// Applies `config` to the shared runtime cells.
     ///
-    /// HTTP, Hub, HLS, DASH, FTP, ED2K and BitTorrent backends pick up the new
-    /// values on their next operation, so running transfers keep their snapshot
-    /// and the engine is not replaced. BitTorrent restarts its session when no
-    /// BitTorrent download is active. Only the Hub provider-cache/Xet switches
-    /// require the router to be rebuilt: in that case the reload is rejected
-    /// while a task is `Running`, and the engine is replaced only after the new
-    /// backends have been constructed
-    /// successfully.
+    /// Every backend picks up the new values on its next operation, so running
+    /// transfers keep their snapshot and pause/cancel control; the engine is
+    /// never replaced. BitTorrent restarts its session when no BitTorrent
+    /// download is active.
     ///
     /// Task-level [`TaskOptions`] always take precedence over the new global
     /// defaults; reloads never modify stored tasks or resume manifests.
@@ -298,83 +285,26 @@ impl DownloadRuntime {
                     .to_string(),
             ));
         }
-        let restart_required = restart_required(&previous, &config);
-        let running = self
-            .inner
-            .store
-            .list()
-            .await?
-            .into_iter()
-            .any(|task| task.state == TaskState::Running);
-        if restart_required && running {
-            return Err(Error::InvalidState(
-                "pause running tasks before reloading this configuration".to_string(),
-            ));
-        }
 
         // Validate every backend before touching the live cells.
         let validation = default_router(&config)?;
         drop(validation);
 
-        let generation = self.inner.cells.apply(config.clone());
-        if restart_required {
-            let router = match default_router_with_config(&config, &self.inner.cells) {
-                Ok(router) => router,
-                Err(error) => {
-                    self.inner.cells.apply(previous);
-                    return Err(error);
-                }
-            };
-            let mut engine = DownloadEngine::new_with_events(
-                Arc::new(router),
-                self.inner.store.clone(),
-                config.core.clone(),
-                self.inner.events.clone(),
-            )
-            .with_config_cell(self.inner.cells.core().clone());
-            {
-                let current = self.engine();
-                engine.set_telemetry(current.telemetry().clone());
-                engine.set_finalizers(current.finalizers().clone());
-            }
-            *self
-                .inner
-                .engine
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(engine);
-        }
+        let generation = self.inner.cells.apply(config);
         self.inner
             .events
             .emit(EventKind::ConfigReloaded { generation });
         Ok(())
     }
 
-    /// Applies `config`, waiting for `Running` tasks when a session-level
-    /// change requires rebuilding the router.
+    /// Applies `config`.
     ///
-    /// Returns an error when `timeout` elapses first.
-    pub async fn reload_when_idle(&self, config: Config, timeout: Duration) -> Result<()> {
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            match self.reload(config.clone()).await {
-                Ok(()) => return Ok(()),
-                Err(Error::InvalidState(message)) if message.contains("running") => {
-                    if tokio::time::Instant::now() >= deadline {
-                        return Err(Error::Other(
-                            "timed out waiting for running tasks before reloading the configuration"
-                                .to_string(),
-                        ));
-                    }
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                }
-                Err(error) => return Err(error),
-            }
-        }
+    /// Reloads never interrupt running transfers, so this is now equivalent to
+    /// [`DownloadRuntime::reload`]; it remains for callers that used the
+    /// idle-waiting form.
+    pub async fn reload_when_idle(&self, config: Config, _timeout: Duration) -> Result<()> {
+        self.reload(config).await
     }
-}
-
-fn restart_required(previous: &Config, next: &Config) -> bool {
-    previous.hub.use_cache != next.hub.use_cache || previous.hub.xet != next.hub.xet
 }
 
 fn build_runtime_engine(
@@ -383,7 +313,7 @@ fn build_runtime_engine(
     events: EventSink,
     cells: &RuntimeConfig,
 ) -> Result<DownloadEngine> {
-    let router = default_router_with_config(config, cells)?;
+    let router = default_router_with_config(cells)?;
     Ok(
         DownloadEngine::new_with_events(Arc::new(router), store, config.core.clone(), events)
             .with_config_cell(cells.core().clone()),

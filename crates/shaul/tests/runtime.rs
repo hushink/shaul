@@ -221,7 +221,7 @@ async fn reload_is_shared_by_clones_and_reports_a_generation() {
 }
 
 #[tokio::test]
-async fn reload_when_idle_waits_for_running_tasks() {
+async fn reload_when_idle_applies_without_interrupting_running_tasks() {
     let base = tempfile::tempdir().unwrap();
     let config = config(base.path());
     let runtime = DownloadRuntime::new(config.clone()).unwrap();
@@ -233,21 +233,6 @@ async fn reload_when_idle_waits_for_running_tasks() {
     task.state = TaskState::Running;
     runtime.store().save(&task).await.unwrap();
 
-    let store = Arc::clone(runtime.store());
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        store
-            .update(
-                task.id,
-                Box::new(|task| {
-                    task.state = TaskState::Paused;
-                    Ok(())
-                }),
-            )
-            .await
-            .unwrap();
-    });
-
     let mut updated = config.clone();
     updated.hub.use_cache = !config.hub.use_cache;
     runtime
@@ -257,6 +242,10 @@ async fn reload_when_idle_waits_for_running_tasks() {
 
     assert_eq!(runtime.generation(), 1);
     assert_eq!(runtime.config().hub.use_cache, updated.hub.use_cache);
+    assert_eq!(
+        runtime.store().load(task.id).await.unwrap().state,
+        TaskState::Running
+    );
 }
 
 #[tokio::test]
@@ -384,7 +373,7 @@ async fn reload_rejects_state_dir_changes() {
 }
 
 #[tokio::test]
-async fn reload_is_refused_while_a_task_is_running_for_session_level_changes() {
+async fn hub_flags_apply_while_a_task_is_running() {
     let base = tempfile::tempdir().unwrap();
     let config = config(base.path());
     let runtime = DownloadRuntime::new(config.clone()).unwrap();
@@ -395,13 +384,18 @@ async fn reload_is_refused_while_a_task_is_running_for_session_level_changes() {
     );
     task.state = TaskState::Running;
     runtime.store().save(&task).await.unwrap();
+    let engine_before = runtime.engine();
 
     let mut updated = config.clone();
     updated.hub.use_cache = !config.hub.use_cache;
-    let error = runtime.reload(updated).await.unwrap_err();
-    assert!(
-        error.to_string().contains("running"),
-        "unexpected error: {error}"
+    runtime.reload(updated.clone()).await.unwrap();
+
+    assert_eq!(runtime.generation(), 1);
+    assert_eq!(runtime.config().hub.use_cache, updated.hub.use_cache);
+    assert!(Arc::ptr_eq(&engine_before, &runtime.engine()));
+    assert_eq!(
+        runtime.store().load(task.id).await.unwrap().state,
+        TaskState::Running
     );
 }
 
