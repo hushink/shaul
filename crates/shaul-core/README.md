@@ -22,7 +22,11 @@ and runs verification and archive-extraction finalizers.
 
 - `Link`, `Resource`, `Router` and `ParserRegistry`
 - `LinkParser` and `DownloadBackend` extension traits
-- Task sidecars (`SidecarStore`), atomic writes and cross-process run locks
+- Task stores: JSON sidecars (`FileTaskStore`) and an optional SQLite store
+  (`SqliteTaskStore`, `sqlite` feature), with atomic writes and cross-process
+  run locks
+- `ConfigCell` runtime configuration snapshots that backends can read per
+  operation
 - Resume manifests and validators with stale-task recovery
 - Segmented-range arithmetic and SHA-256/SHA-512/SHA-1/MD5 checksums
 - Safe relative-path handling and archive detection/extraction
@@ -49,12 +53,12 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ## Example
 
 ```rust,no_run
-use shaul_core::{CoreConfig, SidecarStore, TaskStore};
+use shaul_core::{CoreConfig, FileTaskStore, TaskStore};
 
 #[tokio::main]
 async fn main() -> shaul_core::Result<()> {
     let config = CoreConfig::builder().build();
-    let store = SidecarStore::new(config.state_dir()?)?;
+    let store = FileTaskStore::new(config.state_dir()?)?;
     let tasks = store.list().await?;
     println!("{} task(s)", tasks.len());
     Ok(())

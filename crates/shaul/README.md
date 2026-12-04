@@ -289,10 +289,12 @@ fn main() -> shaul::Result<()> {
 
 ## Persistent queue, pause/resume and cancellation
 
-Tasks are persisted as JSON sidecars. The store deduplicates active tasks by
-canonical link + destination, and every running task already holding a
-cross-process lock cannot be started a second time. `requeue_stale` recovers
-`Running` tasks whose OS lock was released by a crashed process.
+Tasks are persisted by a `TaskStore`. The default is JSON sidecars
+(`FileTaskStore`, historically `SidecarStore`); enabling the `sqlite` feature
+exposes `SqliteTaskStore` for a single-database queue. Both stores deduplicate
+active tasks by canonical link + destination, and every running task already
+holding a cross-process lock cannot be started a second time. `requeue_stale`
+recovers `Running` tasks whose OS lock was released by a crashed process.
 
 ```rust,no_run
 use std::path::PathBuf;
@@ -351,6 +353,46 @@ async fn main() -> shaul::Result<()> {
 Cancelling a segmented transfer pauses it (state `Paused`) and keeps the
 checkpointed `.part` file; run it again to resume. A task locked by a live
 runner returns `invalid task state: already running`.
+
+## Reloading configuration at run time
+
+`DownloadRuntime` keeps the engine, task store and event stream together so
+saved settings can be applied without rebuilding the queue. `reload` rebuilds
+the router and every backend, so the HTTP, Hub, FTP, HLS, DASH, BitTorrent and
+ED2K configuration all take effect for subsequent tasks. Pending and paused
+tasks, resume manifests, run locks and event subscribers are preserved; a
+failed rebuild leaves the previous engine in place.
+
+```rust,no_run
+use shaul::{Config, DownloadRuntime};
+
+#[tokio::main]
+async fn main() -> shaul::Result<()> {
+    let runtime = DownloadRuntime::new(Config::default())?;
+    let mut updated = runtime.config();
+    updated.network.timeout_secs = 30;
+    runtime.reload(updated).await?;
+
+    let engine = runtime.engine();
+    for task in engine.list().await? {
+        println!("{} {:?}", task.id, task.state);
+    }
+    Ok(())
+}
+```
+
+Every backend reads its section from
+[`ConfigCell`](shaul_core::ConfigCell) snapshots, so `reload` applies to new
+operations without replacing the engine or interrupting running transfers;
+pause/cancel control is never lost. BitTorrent restarts its session lazily when
+no BitTorrent download is active. The state directory is fixed for the lifetime
+of a runtime. Task-level `TaskOptions` always take precedence over the new
+global defaults.
+
+Runtimes are cheap to clone and share the current engine, event stream and
+configuration; `generation()` counts successful reloads, and each reload emits
+`EventKind::ConfigReloaded`. `Config::store` selects the SQLite store for the
+default assembly when the `sqlite` feature is enabled.
 
 ## Verification, extraction and the content cache
 
@@ -424,7 +466,7 @@ use async_trait::async_trait;
 use shaul::{
     BackendCapabilities, Config, DownloadBackend, DownloadEngine, DownloadOutcome,
     DownloadRequest, Error, EventKind, FileOutcome, Link, LinkParser, ParseOptions,
-    ParserRegistry, Resource, ResourceFile, ResourceKind, Result, Router, SidecarStore,
+    FileTaskStore, ParserRegistry, Resource, ResourceFile, ResourceKind, Result, Router,
     TaskStore, backend_arc, parser_arc,
 };
 use url::Url;
@@ -519,7 +561,7 @@ async fn main() -> Result<()> {
 
     let parsers = ParserRegistry::new().with(parser_arc(MemoryParser));
     let router = Router::new(parsers, vec![backend_arc(MemoryBackend)]);
-    let store: Arc<dyn TaskStore> = Arc::new(SidecarStore::new(config.state_dir()?)?);
+    let store: Arc<dyn TaskStore> = Arc::new(FileTaskStore::new(config.state_dir()?)?);
     let engine = DownloadEngine::new(Arc::new(router), store, config);
 
     let task = engine

@@ -19,6 +19,7 @@ shaul-hls = { workspace = true, optional = true }
 shaul-hub.workspace = true
 shaul-http.workspace = true
 serde.workspace = true
+tokio.workspace = true
 
 [features]
 default = []
@@ -27,6 +28,8 @@ dash = ["dep:shaul-dash"]
 ed2k = ["dep:shaul-ed2k"]
 ftp = ["dep:shaul-ftp"]
 hls = ["dep:shaul-hls"]
+# Built-in SQLite task store (`shaul::SqliteTaskStore`).
+sqlite = ["shaul-core/sqlite"]
 xet = ["shaul-hub/xet"]
 
 [package.metadata.docs.rs]
@@ -41,7 +44,6 @@ serde_json.workspace = true
 sha2.workspace = true
 tar.workspace = true
 tempfile.workspace = true
-tokio.workspace = true
 toml.workspace = true
 url.workspace = true
 

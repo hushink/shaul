@@ -24,7 +24,7 @@ shaul 把分片传输、安全续传、校验、解压、持久队列和可选�
 - **一套模型处理多种协议。** `LinkParser` 把输入解析为与协议无关的
   `Resource`；`Router` 选择第一个能处理它的后端；`DownloadEngine` 负责
   任务、状态与持久化。
-- **续传会校验前提。** sidecar 记录字节区间、校验值和 validator。`ETag`、
+- **续传会校验前提。** 续传 manifest 记录字节区间、校验值和 validator。`ETag`、
   `Last-Modified` 或文件大小发生变化时会安全地重新开始；服务器忽略 `Range`
   时自动回退单流。
 - **面向大型模型仓库。** Hugging Face / ModelScope 快照支持 revision、
@@ -224,7 +224,7 @@ DASH 链接用 `--include`/`--exclude` 选择变体或 Representation。
   `CODECS` 或 URI 选择其他变体。
 - 分片通过共享 HTTP 栈并发下载，代理、认证、超时、重试、限速和连接预算都生效。
 - 支持 AES-128 加密分片，包括密钥轮换、显式 IV 和按 media sequence 推导的
-  IV。密钥在运行时获取，只驻留内存，不写入任务 sidecar。
+  IV。密钥在运行时获取，只驻留内存，不写入任务存储。
 - 支持 `#EXT-X-BYTERANGE` 分片和 init map，包括隐式偏移。
 - 分片级续传：用 playlist 的 SHA-256 校验 `<output>.shaul.hls.parts/` 中已完成
   的分片。
@@ -323,7 +323,11 @@ DASH 链接用 `--include`/`--exclude` 选择变体或 Representation。
 
 ### 队列与自动化
 
-- 持久 sidecar 任务存储，支持跨进程 pause/resume/cancel。
+- 持久任务存储（默认 JSON sidecar，可选 SQLite），支持跨进程
+  pause/resume/cancel；`shaul store migrate` 可在两种表示之间迁移已有队列。
+- 可重载的运行时配置（`DownloadRuntime`）：重建所有后端，同时保留队列、
+  续传 manifest 与事件订阅。CLI 通过 `--reload-on-change`（或 SIGHUP）在
+  批次之间应用配置修改。
 - 批量队列控制：`pause`/`resume`/`cancel` 支持多个 id 或 `--all`；
   `list --status` 按状态过滤。
 - 优先级调度与带 jitter 的重试，重试可通过类型化事件观测。
@@ -416,8 +420,8 @@ upload = false
 `SHAUL_CA_CERTIFICATE`、`HF_TOKEN` 与
 `MODELSCOPE_API_TOKEN`。完整配置项可通过 `shaul config` 命令查看。
 
-provider token 在运行时解析，不会写入任务 sidecar。Unix 上 sidecar 以 0600
-权限创建。`--json` 输出会脱敏敏感 header，并去掉 HTTP 任务视图中的查询串。
+provider token 在运行时解析，不会写入任务存储。Unix 上文件存储的 sidecar 以
+0600 权限创建。`--json` 输出会脱敏敏感 header，并去掉 HTTP 任务视图中的查询串。
 
 ## 关键语义
 

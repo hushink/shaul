@@ -2,11 +2,11 @@
 
 发布由 `.github/workflows/release-plz.yml` 驱动，配置在 `release-plz.toml`。
 
-当前状态：2.0.0 已发布（2026-12-02）；现有九个 crate 已在 crates.io 可见。
-`shaul-ed2k` 是新增的第十个 crate，首次发布不能通过 trusted publishing 创建，
-需要一次性 bootstrap token（见下文）。Xet 作为 `shaul-hub/xet` 与
-`shaul/xet` 的可选 feature 发布，没有新增顶层 crate。`shaul-hls` /
-`shaul-dash` 的 trusted publishing 配置见下文。
+当前状态：3.0.1 已发布（2026-12-03）；十个 crate 已在 crates.io 可见。
+`shaul-ed2k` 3.0.0 已通过一次性 bootstrap token 完成首次发布，3.0.1 也已发布；
+它在 crates.io 的 trusted publisher 仍需手动配置（见下文）。Xet 作为
+`shaul-hub/xet` 与 `shaul/xet` 的可选 feature 发布，没有新增顶层 crate。
+`shaul-hls` / `shaul-dash` 的 trusted publishing 配置见下文。
 
 ## 流程
 
@@ -63,19 +63,20 @@ crates.io 已为两者配置 trusted publisher：
 
 如果尚未配置，下一次发布仍需要临时 bootstrap token。
 
-#### `shaul-ed2k` 首次发布（2.1.0）
+#### `shaul-ed2k` 首次发布（3.0.0，已完成）
 
 `shaul-ed2k` 是新增 crate。crates.io trusted publishing 不能创建全新 crate，
-因此 2.1.0 的首次发布必须在 release job 中提供
-`CARGO_REGISTRY_TOKEN`（scope 包含 `publish-new` 与 `publish-update`）。
-发布成功后：
+因此 3.0.0 的首次发布使用了 release job 中的 `CARGO_REGISTRY_TOKEN`
+（scope 包含 `publish-new` 与 `publish-update`）。3.0.0 与 3.0.1 均已发布。
+
+首次发布完成后仍需执行：
 
 1. 在 crates.io 为 `shaul-ed2k` 配置 trusted publisher（参数同上）；
 2. 确认 crate 可见后撤销 bootstrap token；
 3. 删除仓库 secret `CARGO_REGISTRY_TOKEN`，后续版本走 OIDC。
 
-如果 `shaul-ed2k` 首次发布失败，release-plz 会保留其余已发布的 crate 与
-tag；修复凭据后重新运行 release job 即可继续。
+如果后续发布仍检测到该 secret，说明以上步骤尚未完成；workflow 会继续使用
+token 而不是 OIDC。
 
 #### 本地 bootstrap（不配置 GitHub secret 的替代方案）
 

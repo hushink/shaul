@@ -10,13 +10,16 @@ mod maintenance;
 mod render;
 mod support;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use clap::{CommandFactory, Parser};
 use shaul::{
-    Config, DownloadEngine, Error, Link, Result, TaskId, TaskState, is_cross_origin_safe_header,
+    Config, DownloadEngine, DownloadRuntime, Error, Link, Result, TaskId, TaskState,
+    is_cross_origin_safe_header,
 };
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
@@ -63,45 +66,27 @@ async fn run(cli: Cli) -> Result<()> {
         command,
     } = cli;
     let (mut config, config_path) = config::load(config_arg.as_deref())?;
-    if let Some(proxy) = proxy {
-        config.network.proxy = Some(proxy);
-    }
-    if let Some(no_proxy) = no_proxy {
-        config.network.no_proxy = Some(no_proxy);
-    }
-    if let Some(global) = global_connections {
-        config.download.global = global.max(1);
-    }
-    if let Some(per_host) = per_host_active {
-        config.download.per_host_active = per_host.max(1);
-    }
-    if let Some(limit) = per_host_limit {
-        let rate = shaul::parse_bytes(&limit)?;
-        config.download.per_host_rate_limit = (rate > 0).then_some(rate);
-    }
-    if let Some(retries) = retries {
-        config.network.retries = retries;
-    }
-    if let Some(timeout) = timeout {
-        config.network.timeout_secs = timeout.max(1);
-    }
-    if let Some(connect_timeout) = connect_timeout {
-        config.network.connect_timeout_secs = connect_timeout.max(1);
-    }
-    if let Some(user_agent) = user_agent {
-        config.network.user_agent = user_agent;
-    }
-    if let Some(cacert) = cacert {
-        config.network.ca_certificate = Some(cacert);
-    }
-    if no_xet {
-        config.hub.xet = Some(false);
-    }
+    let overrides = CliOverrides {
+        proxy,
+        no_proxy,
+        global_connections,
+        per_host_active,
+        per_host_limit,
+        retries,
+        timeout,
+        connect_timeout,
+        user_agent,
+        cacert,
+        no_xet,
+    };
+    apply_overrides(&mut config, &overrides)?;
 
     match command {
         Commands::Download(args) => command_download(&mut config, args, json, quiet).await,
         Commands::Add(args) => command_add(&mut config, args, json).await,
-        Commands::Run(args) => command_run(&mut config, args, json, quiet).await,
+        Commands::Run(args) => {
+            command_run(&mut config, &config_path, &overrides, args, json, quiet).await
+        }
         Commands::List(args) => command_list(&config, args, json).await,
         Commands::Status(args) => command_status(&config, args, json).await,
         Commands::Pause(args) => command_batch(&config, args, BatchOp::Pause).await,
@@ -109,6 +94,7 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Cancel(args) => command_batch(&config, args, BatchOp::Cancel).await,
         Commands::Info(args) => command_info(&config, args, json).await,
         Commands::Config(args) => command_config(&config, &config_path, args, json),
+        Commands::Store(args) => maintenance::command_store(&config, args).await,
         Commands::Ed2k(args) => command_ed2k(&config, &config_path, args).await,
         Commands::Doctor => maintenance::command_doctor(&config, &config_path, json).await,
         Commands::Stats => maintenance::command_stats(&config, json).await,
@@ -121,6 +107,60 @@ async fn run(cli: Cli) -> Result<()> {
     }
 }
 
+/// Global flag values that stay in effect when the config file is reloaded.
+#[derive(Clone, Default)]
+struct CliOverrides {
+    proxy: Option<String>,
+    no_proxy: Option<String>,
+    global_connections: Option<usize>,
+    per_host_active: Option<usize>,
+    per_host_limit: Option<String>,
+    retries: Option<u32>,
+    timeout: Option<u64>,
+    connect_timeout: Option<u64>,
+    user_agent: Option<String>,
+    cacert: Option<PathBuf>,
+    no_xet: bool,
+}
+
+fn apply_overrides(config: &mut Config, overrides: &CliOverrides) -> Result<()> {
+    if let Some(proxy) = &overrides.proxy {
+        config.network.proxy = Some(proxy.clone());
+    }
+    if let Some(no_proxy) = &overrides.no_proxy {
+        config.network.no_proxy = Some(no_proxy.clone());
+    }
+    if let Some(global) = overrides.global_connections {
+        config.download.global = global.max(1);
+    }
+    if let Some(per_host) = overrides.per_host_active {
+        config.download.per_host_active = per_host.max(1);
+    }
+    if let Some(limit) = &overrides.per_host_limit {
+        let rate = shaul::parse_bytes(limit)?;
+        config.download.per_host_rate_limit = (rate > 0).then_some(rate);
+    }
+    if let Some(retries) = overrides.retries {
+        config.network.retries = retries;
+    }
+    if let Some(timeout) = overrides.timeout {
+        config.network.timeout_secs = timeout.max(1);
+    }
+    if let Some(connect_timeout) = overrides.connect_timeout {
+        config.network.connect_timeout_secs = connect_timeout.max(1);
+    }
+    if let Some(user_agent) = &overrides.user_agent {
+        config.network.user_agent = user_agent.clone();
+    }
+    if let Some(cacert) = &overrides.cacert {
+        config.network.ca_certificate = Some(cacert.clone());
+    }
+    if overrides.no_xet {
+        config.hub.xet = Some(false);
+    }
+    Ok(())
+}
+
 fn init_logging(verbose: u8) {
     let default = if verbose > 0 { "debug" } else { "warn" };
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default));
@@ -131,8 +171,7 @@ fn init_logging(verbose: u8) {
 }
 
 fn build_engine(config: &Config) -> Result<DownloadEngine> {
-    let (engine, _store) = shaul::default_engine(config.clone())?;
-    Ok(engine)
+    shaul::default_engine_with_store(config.clone(), support::open_store(config)?)
 }
 
 fn apply_download_overrides(config: &mut Config, args: &DownloadArgs) {
@@ -263,7 +302,7 @@ async fn command_add(config: &mut Config, args: DownloadArgs, json: bool) -> Res
     Ok(())
 }
 
-async fn command_run(config: &mut Config, args: RunArgs, json: bool, quiet: bool) -> Result<()> {
+fn apply_run_overrides(config: &mut Config, args: &RunArgs) -> Result<()> {
     if let Some(limit) = &args.limit {
         let rate = shaul::parse_bytes(limit)?;
         config.download.rate_limit = (rate > 0).then_some(rate);
@@ -271,25 +310,67 @@ async fn command_run(config: &mut Config, args: RunArgs, json: bool, quiet: bool
     if let Some(file_jobs) = args.file_jobs {
         config.download.file_jobs = file_jobs.max(1);
     }
+    Ok(())
+}
+
+async fn command_run(
+    config: &mut Config,
+    config_path: &Path,
+    overrides: &CliOverrides,
+    args: RunArgs,
+    json: bool,
+    quiet: bool,
+) -> Result<()> {
+    apply_run_overrides(config, &args)?;
     let state_dir = config.state_dir()?;
     let _lock = acquire_run_lock(&state_dir)?;
-    let engine = build_engine(config)?;
-    engine.requeue_stale().await?;
+    let runtime = DownloadRuntime::with_store(config.clone(), support::open_store(config)?)?;
+    runtime.engine().requeue_stale().await?;
 
-    let (renderer, stop) = render::spawn(json, quiet, engine.subscribe());
+    let (renderer, stop) = render::spawn(json, quiet, runtime.engine().subscribe());
     let cancel = CancellationToken::new();
     let ctrl_c = spawn_ctrl_c(cancel.clone());
     let mut idle = false;
     let mut last_stale_check = Instant::now();
+    let reload_signal = spawn_reload_signal();
+    let mut config_mtime = config::modified(config_path);
 
     loop {
         if cancel.is_cancelled() {
             break;
         }
+
+        // Apply saved settings between scheduling batches. Changes reach new
+        // operations through the shared cells without interrupting running
+        // transfers.
+        let reload_requested = reload_signal.swap(false, Ordering::SeqCst)
+            || (args.reload_on_change && config::changed(config_path, &mut config_mtime));
+        if reload_requested {
+            let loaded = config::load(Some(config_path)).and_then(|(mut new_config, _)| {
+                apply_overrides(&mut new_config, overrides)?;
+                apply_run_overrides(&mut new_config, &args)?;
+                Ok(new_config)
+            });
+            match loaded {
+                Ok(new_config) => match runtime.reload(new_config).await {
+                    Ok(()) => idle = false,
+                    Err(error) => eprintln!(
+                        "config reload failed: {}",
+                        redact_message(&error.to_string())
+                    ),
+                },
+                Err(error) => eprintln!(
+                    "config reload failed: {}",
+                    redact_message(&error.to_string())
+                ),
+            }
+        }
+
         if last_stale_check.elapsed() >= Duration::from_secs(30) {
-            engine.requeue_stale().await?;
+            runtime.engine().requeue_stale().await?;
             last_stale_check = Instant::now();
         }
+        let engine = runtime.engine();
         let has_pending = engine
             .list()
             .await?
@@ -318,13 +399,36 @@ async fn command_run(config: &mut Config, args: RunArgs, json: bool, quiet: bool
     Ok(())
 }
 
+#[cfg(unix)]
+fn spawn_reload_signal() -> Arc<std::sync::atomic::AtomicBool> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let signal_flag = Arc::clone(&flag);
+    tokio::spawn(async move {
+        let Ok(mut stream) = signal(SignalKind::hangup()) else {
+            return;
+        };
+        while stream.recv().await.is_some() {
+            signal_flag.store(true, Ordering::SeqCst);
+        }
+    });
+    flag
+}
+
+#[cfg(not(unix))]
+fn spawn_reload_signal() -> Arc<std::sync::atomic::AtomicBool> {
+    Arc::new(std::sync::atomic::AtomicBool::new(false))
+}
+
 async fn command_list(config: &Config, args: ListArgs, json: bool) -> Result<()> {
     let states = parse_states(&args.status)?;
-    let engine = build_engine(config)?;
-    let mut tasks = engine.list().await?;
-    if !states.is_empty() {
-        tasks.retain(|task| states.contains(&task.state));
-    }
+    let store = support::open_store(config)?;
+    let tasks = if states.is_empty() {
+        store.list().await?
+    } else {
+        store.list_by_state(&states).await?
+    };
     if json {
         let redacted: Vec<_> = tasks.iter().map(redacted_task).collect();
         println!("{}", serde_json::to_string_pretty(&redacted)?);

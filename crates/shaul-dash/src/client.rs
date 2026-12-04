@@ -1,3 +1,4 @@
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 #[cfg(test)]
@@ -5,7 +6,7 @@ use reqwest::header::AUTHORIZATION;
 use reqwest::header::LOCATION;
 use reqwest::redirect::Policy;
 use reqwest::{Client, StatusCode};
-use shaul_core::{CoreConfig, Error, ProxySetting, RequestOptions, Result};
+use shaul_core::{ConfigCell, CoreConfig, Error, ProxySetting, RequestOptions, Result};
 use shaul_http::client::{build_headers, proxy_from_config, same_origin};
 use shaul_http::segment::request_for_origin;
 use tokio_util::sync::CancellationToken;
@@ -22,15 +23,19 @@ enum FetchError {
 /// HTTP client used to fetch DASH MPD documents.
 #[derive(Clone)]
 pub struct DashClient {
+    config: ConfigCell<CoreConfig>,
+    runtime: Arc<RwLock<Arc<DashRuntime>>>,
+}
+
+struct DashRuntime {
+    generation: u64,
     client: Client,
     timeout: Duration,
     retries: u32,
 }
 
-impl DashClient {
-    /// Build a client from the proxy, timeout and user-agent settings in
-    /// `config`.
-    pub fn new(config: &CoreConfig) -> Result<Self> {
+impl DashRuntime {
+    fn build(config: &CoreConfig, generation: u64) -> Result<Self> {
         let mut builder = Client::builder()
             .redirect(Policy::none())
             .connect_timeout(Duration::from_secs(
@@ -47,10 +52,52 @@ impl DashClient {
             .build()
             .map_err(|error| Error::Backend(format!("failed to build DASH client: {error}")))?;
         Ok(Self {
+            generation,
             client,
             timeout: Duration::from_secs(config.network.timeout_secs.max(1)),
             retries: config.network.retries,
         })
+    }
+}
+
+impl DashClient {
+    /// Build a client from the proxy, timeout and user-agent settings in
+    /// `config`.
+    pub fn new(config: &CoreConfig) -> Result<Self> {
+        Self::with_config_cell(ConfigCell::new(config.clone()))
+    }
+
+    /// Build a client that follows `config` as it is updated at run time.
+    pub fn with_config_cell(config: ConfigCell<CoreConfig>) -> Result<Self> {
+        let snapshot = config.load();
+        let runtime = DashRuntime::build(&snapshot.value, snapshot.generation)?;
+        Ok(Self {
+            config,
+            runtime: Arc::new(RwLock::new(Arc::new(runtime))),
+        })
+    }
+
+    fn runtime(&self) -> Result<Arc<DashRuntime>> {
+        let snapshot = self.config.load();
+        {
+            let current = self
+                .runtime
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if current.generation == snapshot.generation {
+                return Ok(Arc::clone(&current));
+            }
+        }
+        let rebuilt = Arc::new(DashRuntime::build(&snapshot.value, snapshot.generation)?);
+        let mut guard = self
+            .runtime
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.generation >= rebuilt.generation {
+            return Ok(Arc::clone(&guard));
+        }
+        *guard = Arc::clone(&rebuilt);
+        Ok(rebuilt)
     }
 
     /// Fetch an MPD document with the task's headers and authentication.
@@ -119,13 +166,17 @@ impl DashClient {
                 "DASH URL must use http or https: {url}"
             )));
         }
+        let runtime = self.runtime()?;
         let mut attempt = 0u32;
         loop {
-            match self.fetch_once(url, request, cancel, max_bytes).await {
+            match self
+                .fetch_once(&runtime, url, request, cancel, max_bytes)
+                .await
+            {
                 Ok(result) => return Ok(result),
                 Err(FetchError::Fatal(error)) => return Err(error),
                 Err(FetchError::Retryable(error)) => {
-                    if attempt >= self.retries {
+                    if attempt >= runtime.retries {
                         return Err(error);
                     }
                     tracing::warn!(attempt, error = %error, "DASH request failed; retrying");
@@ -142,6 +193,7 @@ impl DashClient {
 
     async fn fetch_once(
         &self,
+        runtime: &DashRuntime,
         url: &Url,
         request: &RequestOptions,
         cancel: &CancellationToken,
@@ -150,10 +202,10 @@ impl DashClient {
         let mut current = url.clone();
         let mut headers = build_headers(request).map_err(FetchError::Fatal)?;
         for _ in 0..MAX_REDIRECTS {
-            let builder = self.client.get(current.clone()).headers(headers.clone());
+            let builder = runtime.client.get(current.clone()).headers(headers.clone());
             let response = tokio::select! {
                 _ = cancel.cancelled() => return Err(FetchError::Fatal(Error::Cancelled)),
-                result = tokio::time::timeout(self.timeout, builder.send()) => match result {
+                result = tokio::time::timeout(runtime.timeout, builder.send()) => match result {
                     Ok(response) => response.map_err(|error| {
                         FetchError::Retryable(Error::Backend(format!(
                             "DASH request failed: {}",
@@ -217,7 +269,7 @@ impl DashClient {
                 ))));
             }
             let bytes =
-                read_limited_body(response, max_bytes, self.timeout, cancel, "DASH").await?;
+                read_limited_body(response, max_bytes, runtime.timeout, cancel, "DASH").await?;
             return Ok((bytes, current));
         }
         Err(FetchError::Fatal(Error::Backend(

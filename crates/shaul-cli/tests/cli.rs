@@ -34,6 +34,7 @@ fn shaul() -> Command {
         "SHAUL_EXTRACT_DIR",
         "SHAUL_DELETE_ARCHIVE",
         "SHAUL_STATE_DIR",
+        "SHAUL_STORE",
         "SHAUL_TIMEOUT_SECS",
         "SHAUL_CONNECT_TIMEOUT_SECS",
         "SHAUL_RETRIES",
@@ -2350,4 +2351,50 @@ fn spawn_slow_file_server(data: Vec<u8>) -> (String, Arc<AtomicUsize>, Arc<Atomi
         }
     });
     (format!("http://{address}/file.bin"), requests, release_full)
+}
+
+#[test]
+fn run_reloads_a_changed_config_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_config(&dir, "");
+    let stdout_path = dir.path().join("run.stdout");
+    let stderr_path = dir.path().join("run.stderr");
+    let stdout = fs::File::create(&stdout_path).unwrap();
+    let stderr = fs::File::create(&stderr_path).unwrap();
+    let mut child = shaul()
+        .args([
+            "--config",
+            path.to_str().unwrap(),
+            "run",
+            "--reload-on-change",
+        ])
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr))
+        .spawn()
+        .unwrap();
+
+    wait_until(
+        || {
+            fs::read_to_string(&stderr_path)
+                .map(|text| text.contains("queue is empty"))
+                .unwrap_or(false)
+        },
+        "worker did not become idle",
+    );
+
+    write_config(&dir, "connections = 8");
+
+    wait_until(
+        || {
+            [&stdout_path, &stderr_path].iter().any(|path| {
+                fs::read_to_string(path)
+                    .map(|text| text.contains("configuration reloaded"))
+                    .unwrap_or(false)
+            })
+        },
+        "worker did not reload the changed config file",
+    );
+
+    child.kill().unwrap();
+    let _ = child.wait();
 }

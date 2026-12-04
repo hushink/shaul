@@ -183,6 +183,11 @@ pub enum EventKind {
         /// Why the previous attempt failed.
         error: String,
     },
+    /// The runtime rebuilt its backends with a new configuration.
+    ConfigReloaded {
+        /// Monotonic generation of the applied configuration.
+        generation: u64,
+    },
 }
 
 /// Cloneable handle used to broadcast [`DownloadEvent`]s to subscribers.

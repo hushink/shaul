@@ -9,6 +9,11 @@ repository.workspace = true
 description = "Core domain, engine, task store, resume and finalizers for shaul"
 readme = "README.md"
 
+[features]
+default = []
+# Built-in SQLite task store (`SqliteTaskStore`).
+sqlite = ["dep:rusqlite"]
+
 [dependencies]
 async-trait.workspace = true
 base64.workspace = true
@@ -21,6 +26,7 @@ hex.workspace = true
 http.workspace = true
 md-5.workspace = true
 percent-encoding.workspace = true
+rusqlite = { workspace = true, optional = true }
 ruzstd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -38,6 +44,9 @@ zip.workspace = true
 [dev-dependencies]
 proptest = "1"
 tempfile.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
 
 [package.metadata.cargo-semver-checks.lints]
 # `TaskOptions` is intentionally exhaustively constructible so callers can

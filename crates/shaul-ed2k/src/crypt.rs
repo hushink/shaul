@@ -7,8 +7,9 @@
 //! the clear five-byte prefix, including the rest of the handshake and all ED2K
 //! packets, is encrypted.
 //!
-//! Server-connection DH obfuscation is not implemented; only peer TCP streams
-//! use this module.
+//! Server connections use the 768-bit Diffie-Hellman helpers in this module
+//! when `server_obfuscation` is enabled and the server advertises an
+//! obfuscation port.
 
 use md5::{Digest, Md5};
 use num_bigint::BigUint;

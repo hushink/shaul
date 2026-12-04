@@ -4,8 +4,11 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use serde_json::Error as JsonError;
 
+#[cfg(feature = "sqlite")]
+pub mod sqlite;
+
 use crate::error::{Error, Result};
-use crate::task::{Task, TaskId, TaskResume};
+use crate::task::{Task, TaskId, TaskResume, TaskState};
 use crate::util::now_ms;
 
 /// In-place mutation applied by [`TaskStore::update`] while the task is
@@ -29,6 +32,18 @@ pub trait TaskStore: Send + Sync {
     async fn load(&self, id: TaskId) -> Result<Task>;
     /// Returns all stored tasks ordered by creation time.
     async fn list(&self) -> Result<Vec<Task>>;
+    /// Returns tasks in any of `states`, ordered by creation time.
+    ///
+    /// The default filters [`TaskStore::list`]; stores backed by a database may
+    /// push the filter down.
+    async fn list_by_state(&self, states: &[TaskState]) -> Result<Vec<Task>> {
+        Ok(self
+            .list()
+            .await?
+            .into_iter()
+            .filter(|task| states.contains(&task.state))
+            .collect())
+    }
     /// Deletes a task. Deleting a task that does not exist is not an error.
     async fn delete(&self, id: TaskId) -> Result<()>;
     /// Applies `update` to the stored task under a lock and returns the saved
@@ -96,6 +111,12 @@ pub trait TaskStore: Send + Sync {
 pub struct SidecarStore {
     root: PathBuf,
 }
+
+/// Preferred name for [`SidecarStore`], the JSON-file-backed [`TaskStore`].
+///
+/// The struct keeps its historical name until the next major release to avoid
+/// a source-breaking rename; new code should use this alias.
+pub type FileTaskStore = SidecarStore;
 
 impl SidecarStore {
     /// Creates a store rooted at `root`, creating the directory if it does not
@@ -348,23 +369,30 @@ impl SidecarStore {
     }
 
     fn try_acquire_run_lock_sync(&self, id: TaskId) -> Result<Option<RunLockGuard>> {
-        let dir = self.root.join("locks");
-        std::fs::create_dir_all(&dir)?;
-        let path = dir.join(format!("{id}.lock"));
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&path)?;
-        match file.try_lock() {
-            Ok(()) => {
-                let guard: RunLockGuard = Box::new(RunLock { _file: file });
-                Ok(Some(guard))
-            }
-            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-            Err(std::fs::TryLockError::Error(error)) => Err(Error::Io(error)),
+        try_acquire_file_run_lock(&self.root, id)
+    }
+}
+
+/// Cross-process run lock shared by every store that keeps its state under a
+/// directory. The lock file lives in `<root>/locks/<id>.lock` so switching
+/// between the file and SQLite stores preserves exclusion.
+fn try_acquire_file_run_lock(root: &Path, id: TaskId) -> Result<Option<RunLockGuard>> {
+    let dir = root.join("locks");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{id}.lock"));
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)?;
+    match file.try_lock() {
+        Ok(()) => {
+            let guard: RunLockGuard = Box::new(RunLock { _file: file });
+            Ok(Some(guard))
         }
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => Err(Error::Io(error)),
     }
 }
 

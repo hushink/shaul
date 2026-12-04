@@ -288,9 +288,11 @@ fn main() -> shaul::Result<()> {
 
 ## 持久队列、暂停/恢复与取消
 
-任务以 JSON sidecar 持久化。store 会按规范化后的链接 + 目标目录对活动任务
-去重；已经持有跨进程锁的任务不能被第二个执行者启动。`requeue_stale` 会恢复
-那些因进程崩溃而遗留为 `Running`、但 OS 锁已释放的任务。
+任务通过 `TaskStore` 持久化。默认是 JSON sidecar（`FileTaskStore`，历史名称
+为 `SidecarStore`）；启用 `sqlite` feature 后会提供 `SqliteTaskStore`，把队列
+放进单个数据库。两种 store 都会按规范化后的链接 + 目标目录对活动任务去重；
+已经持有跨进程锁的任务不能被第二个执行者启动。`requeue_stale` 会恢复那些
+因进程崩溃而遗留为 `Running`、但 OS 锁已释放的任务。
 
 ```rust,no_run
 use std::path::PathBuf;
@@ -349,6 +351,41 @@ async fn main() -> shaul::Result<()> {
 取消分片传输会把任务转为 `Paused`，保留已写入检查点的 `.part` 文件；之后
 再次运行即可续传。若任务正被另一个存活的 worker 持有，会返回
 `invalid task state: already running`。
+
+## 运行时重载配置
+
+`DownloadRuntime` 把引擎、任务存储与事件流放在一起，保存新配置后无需重建
+队列即可生效。`reload` 会重建 Router 和所有后端，因此 HTTP、Hub、FTP、HLS、
+DASH、BitTorrent 与 ED2K 的配置都会作用于后续任务；Pending/Paused 任务、
+续传 manifest、运行锁和事件订阅都会保留。构建失败时旧的引擎保持不变。
+
+```rust,no_run
+use shaul::{Config, DownloadRuntime};
+
+#[tokio::main]
+async fn main() -> shaul::Result<()> {
+    let runtime = DownloadRuntime::new(Config::default())?;
+    let mut updated = runtime.config();
+    updated.network.timeout_secs = 30;
+    runtime.reload(updated).await?;
+
+    let engine = runtime.engine();
+    for task in engine.list().await? {
+        println!("{} {:?}", task.id, task.state);
+    }
+    Ok(())
+}
+```
+
+每个后端都从 [`ConfigCell`](shaul_core::ConfigCell) 快照读取自己的配置，
+`reload` 会作用于新的操作而无需替换引擎，也不会中断运行中的传输，
+pause/cancel 不会失效。BitTorrent 会在没有活动的 BT 下载时惰性重启 session。
+状态目录在 runtime 生命周期内固定不变。任务级 `TaskOptions` 始终优先于新的
+全局默认值。
+
+runtime 可廉价克隆，所有克隆共享当前引擎、事件流与配置；`generation()` 统计
+成功重载次数，每次重载都会发出 `EventKind::ConfigReloaded`。启用 `sqlite`
+feature 时，`Config::store` 可为默认装配选择 SQLite 存储。
 
 ## 校验、解压与内容缓存
 
@@ -420,7 +457,7 @@ use async_trait::async_trait;
 use shaul::{
     BackendCapabilities, Config, DownloadBackend, DownloadEngine, DownloadOutcome,
     DownloadRequest, Error, EventKind, FileOutcome, Link, LinkParser, ParseOptions,
-    ParserRegistry, Resource, ResourceFile, ResourceKind, Result, Router, SidecarStore,
+    FileTaskStore, ParserRegistry, Resource, ResourceFile, ResourceKind, Result, Router,
     TaskStore, backend_arc, parser_arc,
 };
 use url::Url;
@@ -515,7 +552,7 @@ async fn main() -> Result<()> {
 
     let parsers = ParserRegistry::new().with(parser_arc(MemoryParser));
     let router = Router::new(parsers, vec![backend_arc(MemoryBackend)]);
-    let store: Arc<dyn TaskStore> = Arc::new(SidecarStore::new(config.state_dir()?)?);
+    let store: Arc<dyn TaskStore> = Arc::new(FileTaskStore::new(config.state_dir()?)?);
     let engine = DownloadEngine::new(Arc::new(router), store, config);
 
     let task = engine

@@ -51,6 +51,14 @@ pub struct FinalizerPipeline {
     finalizers: Vec<Arc<dyn Finalizer>>,
 }
 
+impl Clone for FinalizerPipeline {
+    fn clone(&self) -> Self {
+        Self {
+            finalizers: self.finalizers.clone(),
+        }
+    }
+}
+
 impl Default for FinalizerPipeline {
     fn default() -> Self {
         Self {

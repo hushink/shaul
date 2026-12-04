@@ -3,6 +3,7 @@ use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -15,10 +16,10 @@ use librqbit::{
     TorrentStatsState, ValidatedTorrentMetaV1Info,
 };
 use shaul_core::{
-    BackendCapabilities, CoreConfig, DownloadBackend, DownloadOutcome, DownloadRequest, Error,
-    EventKind, FileOutcome, ResourceKind, Result,
+    BackendCapabilities, ConfigCell, CoreConfig, DownloadBackend, DownloadOutcome, DownloadRequest,
+    Error, EventKind, FileOutcome, ResourceKind, Result,
 };
-use tokio::sync::OnceCell;
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::config::BtConfig;
 use crate::resource::{
@@ -29,29 +30,41 @@ use crate::resource::{
 /// first task; completed torrents are paused and never seeded.
 #[derive(Clone)]
 pub struct BtBackend {
-    session: Arc<OnceCell<Arc<Session>>>,
+    session: Arc<AsyncMutex<SessionSlot>>,
+    active: Arc<AtomicUsize>,
     output_root: PathBuf,
     state_dir: PathBuf,
-    options: BtOptions,
+    config: ConfigCell<BtConfig>,
 }
 
-#[derive(Clone)]
-struct BtOptions {
-    dht: bool,
-    trackers: bool,
-    listen: bool,
-    persistence: bool,
-    peer_limit: Option<usize>,
-    initial_peers: Vec<String>,
-    upload: bool,
-    download_limit: Option<u64>,
-    upload_limit: Option<u64>,
-    proxy: Option<String>,
-    client_name: String,
+struct SessionSlot {
+    generation: u64,
+    session: Option<Arc<Session>>,
+}
+
+struct ActiveGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 fn limit_bps(value: Option<u64>) -> Option<NonZeroU32> {
     value.and_then(|value| NonZeroU32::new(value.min(u32::MAX as u64) as u32))
+}
+
+fn validate_config(config: &BtConfig) -> Result<()> {
+    if let Some(proxy) = &config.proxy
+        && !proxy.starts_with("socks5://")
+    {
+        return Err(Error::Config(
+            "BitTorrent proxy must be a socks5:// URL".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 impl BtBackend {
@@ -60,72 +73,84 @@ impl BtBackend {
     /// Construction does not create directories or validate BT-only settings,
     /// so commands such as `shaul list` have no BT-related side effects.
     pub fn new(core: &CoreConfig, bt: &BtConfig) -> Result<Self> {
-        if let Some(proxy) = &bt.proxy
-            && !proxy.starts_with("socks5://")
-        {
-            return Err(Error::Config(
-                "BitTorrent proxy must be a socks5:// URL".to_string(),
-            ));
-        }
-        let state_dir = core.state_dir()?.join("bt");
-        let output_root = absolute_path(&core.download.dir);
+        Self::with_config_cells(ConfigCell::new(core.clone()), ConfigCell::new(bt.clone()))
+    }
+
+    /// Create a backend that follows `bt` as it is updated at run time.
+    ///
+    /// Session-level changes are applied lazily: when a download starts and no
+    /// other BitTorrent download is active, the old session is stopped and a
+    /// new one is built from the current configuration.
+    pub fn with_config_cells(
+        core: ConfigCell<CoreConfig>,
+        config: ConfigCell<BtConfig>,
+    ) -> Result<Self> {
+        let core_snapshot = core.load();
+        let config_snapshot = config.load();
+        validate_config(&config_snapshot.value)?;
+        let state_dir = core_snapshot.value.state_dir()?.join("bt");
+        let output_root = absolute_path(&core_snapshot.value.download.dir);
         Ok(Self {
-            session: Arc::new(OnceCell::new()),
+            session: Arc::new(AsyncMutex::new(SessionSlot {
+                generation: 0,
+                session: None,
+            })),
+            active: Arc::new(AtomicUsize::new(0)),
             output_root,
             state_dir,
-            options: BtOptions {
-                dht: bt.dht,
-                trackers: bt.trackers,
-                listen: bt.listen,
-                persistence: bt.persistence,
-                peer_limit: bt.peer_limit,
-                initial_peers: bt.initial_peers.clone(),
-                upload: bt.upload,
-                download_limit: bt.download_limit,
-                upload_limit: bt.upload_limit,
-                proxy: bt.proxy.clone(),
-                client_name: format!("shaul/{}", env!("CARGO_PKG_VERSION")),
-            },
+            config,
         })
     }
 
-    async fn session(&self) -> Result<Arc<Session>> {
-        let session =
-            self.session
-                .get_or_try_init(|| async {
-                    tokio::fs::create_dir_all(&self.state_dir).await?;
-                    tokio::fs::create_dir_all(&self.output_root).await?;
-                    let options = SessionOptions {
-                        dht: self.options.dht.then(DhtSessionConfig::default),
-                        disable_trackers: !self.options.trackers,
-                        fastresume: self.options.persistence,
-                        persistence: self.options.persistence.then(|| {
-                            SessionPersistenceConfig::Json {
-                                folder: Some(self.state_dir.clone()),
-                            }
-                        }),
-                        listen: self.options.listen.then(ListenerOptions::default),
-                        disable_upload: !self.options.upload,
-                        peer_limit: self.options.peer_limit,
-                        ratelimits: LimitsConfig {
-                            download_bps: limit_bps(self.options.download_limit),
-                            upload_bps: limit_bps(self.options.upload_limit),
-                        },
-                        connect: self.options.proxy.as_ref().map(|proxy| ConnectionOptions {
-                            proxy_url: Some(proxy.clone()),
-                            ..ConnectionOptions::default()
-                        }),
-                        client_name_and_version: Some(self.options.client_name.clone()),
-                        ..SessionOptions::default()
-                    };
-                    Session::new_with_opts(self.output_root.clone(), options)
-                        .await
-                        .map_err(|error| {
-                            Error::Backend(format!("failed to start BitTorrent session: {error:#}"))
-                        })
-                })
-                .await?;
-        Ok(session.clone())
+    async fn session(&self, generation: u64, config: &BtConfig) -> Result<Arc<Session>> {
+        let mut slot = self.session.lock().await;
+        if let Some(session) = &slot.session {
+            // Never downgrade to an older generation: a task that started
+            // before a reload must not replace a session already built from
+            // newer settings.
+            if slot.generation >= generation {
+                return Ok(Arc::clone(session));
+            }
+            // `active` includes this download. Only restart while no other
+            // BitTorrent download can still hold the old session.
+            if self.active.load(Ordering::SeqCst) > 1 {
+                return Ok(Arc::clone(session));
+            }
+            if let Some(old) = slot.session.take() {
+                old.stop().await;
+            }
+        }
+        tokio::fs::create_dir_all(&self.state_dir).await?;
+        tokio::fs::create_dir_all(&self.output_root).await?;
+        let options = SessionOptions {
+            dht: config.dht.then(DhtSessionConfig::default),
+            disable_trackers: !config.trackers,
+            fastresume: config.persistence,
+            persistence: config.persistence.then(|| SessionPersistenceConfig::Json {
+                folder: Some(self.state_dir.clone()),
+            }),
+            listen: config.listen.then(ListenerOptions::default),
+            disable_upload: !config.upload,
+            peer_limit: config.peer_limit,
+            ratelimits: LimitsConfig {
+                download_bps: limit_bps(config.download_limit),
+                upload_bps: limit_bps(config.upload_limit),
+            },
+            connect: config.proxy.as_ref().map(|proxy| ConnectionOptions {
+                proxy_url: Some(proxy.clone()),
+                ..ConnectionOptions::default()
+            }),
+            client_name_and_version: Some(format!("shaul/{}", env!("CARGO_PKG_VERSION"))),
+            ..SessionOptions::default()
+        };
+        let session = Session::new_with_opts(self.output_root.clone(), options)
+            .await
+            .map_err(|error| {
+                Error::Backend(format!("failed to start BitTorrent session: {error:#}"))
+            })?;
+        slot.session = Some(Arc::clone(&session));
+        slot.generation = generation;
+        Ok(session)
     }
 
     async fn download_inner(&self, request: DownloadRequest) -> Result<DownloadOutcome> {
@@ -134,6 +159,11 @@ impl BtBackend {
                 "--output is not supported for BitTorrent; use --dir".to_string(),
             ));
         }
+        let config = self.config.load();
+        self.active.fetch_add(1, Ordering::SeqCst);
+        let _active = ActiveGuard {
+            active: Arc::clone(&self.active),
+        };
         let source = source_from_resource(&request.resource)?;
         let add = match source {
             BitTorrentSource::Magnet => {
@@ -156,11 +186,11 @@ impl BtBackend {
             }
         };
 
-        let session = self.session().await?;
+        let session = self.session(config.generation, &config.value).await?;
         let destination = absolute_path(&request.destination);
         tokio::fs::create_dir_all(&destination).await?;
-        let initial_peers = self
-            .options
+        let initial_peers = config
+            .value
             .initial_peers
             .iter()
             .map(|value| {
@@ -178,8 +208,8 @@ impl BtBackend {
                 list_only: true,
                 output_folder: Some(destination.to_string_lossy().to_string()),
                 initial_peers: (!initial_peers.is_empty()).then_some(initial_peers.clone()),
-                disable_trackers: !self.options.trackers,
-                peer_limit: self.options.peer_limit,
+                disable_trackers: !config.value.trackers,
+                peer_limit: config.value.peer_limit,
                 ..AddTorrentOptions::default()
             };
             let response = session
@@ -205,8 +235,8 @@ impl BtBackend {
             overwrite: request.options.overwrite,
             output_folder: Some(destination.to_string_lossy().to_string()),
             initial_peers: (!initial_peers.is_empty()).then_some(initial_peers),
-            disable_trackers: !self.options.trackers,
-            peer_limit: self.options.peer_limit,
+            disable_trackers: !config.value.trackers,
+            peer_limit: config.value.peer_limit,
             ..AddTorrentOptions::default()
         };
         let response = session
@@ -721,6 +751,42 @@ mod tests {
             .upload_limit(512)
             .build();
         assert!(BtBackend::new(&core, &socks_proxy).is_ok());
+    }
+
+    #[tokio::test]
+    async fn restarts_an_idle_session_when_bt_config_changes() {
+        let base = tempfile::tempdir().unwrap();
+        let mut core = CoreConfig::default();
+        core.download.dir = base.path().join("downloads");
+        core.state_dir = Some(base.path().join("state"));
+        let idle = || {
+            BtConfig::builder()
+                .dht(false)
+                .trackers(false)
+                .listen(false)
+                .persistence(false)
+                .build()
+        };
+        let bt = ConfigCell::new(idle());
+        let backend = BtBackend::with_config_cells(ConfigCell::new(core), bt.clone()).unwrap();
+
+        let first = backend.session(0, &bt.load().value).await.unwrap();
+        bt.store(
+            1,
+            BtConfig::builder()
+                .dht(false)
+                .trackers(false)
+                .listen(false)
+                .persistence(false)
+                .peer_limit(3)
+                .build(),
+        );
+        let second = backend.session(1, &bt.load().value).await.unwrap();
+
+        assert!(
+            !Arc::ptr_eq(&first, &second),
+            "an idle session must be restarted for new BT settings"
+        );
     }
 
     #[test]

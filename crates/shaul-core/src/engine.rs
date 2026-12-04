@@ -13,6 +13,7 @@ use crate::backend::{
     DownloadBackend, DownloadOutcome, DownloadRequest, FileOutcome, ResumeCheckpoint,
 };
 use crate::config::{CoreConfig, ResolvedOptions};
+use crate::config_cell::ConfigCell;
 use crate::disk::ensure_free_space;
 use crate::error::{Error, Result};
 use crate::event::{EventKind, EventSink};
@@ -34,6 +35,7 @@ pub struct DownloadEngine {
     router: Arc<Router>,
     store: Arc<dyn TaskStore>,
     config: CoreConfig,
+    config_cell: ConfigCell<CoreConfig>,
     events: EventSink,
     running: Arc<Mutex<HashMap<TaskId, CancellationToken>>>,
     finalizers: FinalizerPipeline,
@@ -46,15 +48,44 @@ impl DownloadEngine {
     /// observe their events.
     pub fn new(router: Arc<Router>, store: Arc<dyn TaskStore>, config: CoreConfig) -> Self {
         let (events, _) = EventSink::channel(4096);
+        Self::new_with_events(router, store, config, events)
+    }
+
+    /// Creates an engine that shares `events` with other engines.
+    ///
+    /// Long-lived runtimes use this to rebuild the engine with a new router
+    /// and configuration while keeping existing subscribers attached to the
+    /// same event stream.
+    pub fn new_with_events(
+        router: Arc<Router>,
+        store: Arc<dyn TaskStore>,
+        config: CoreConfig,
+        events: EventSink,
+    ) -> Self {
         Self {
             router,
             store,
-            config,
+            config: config.clone(),
+            config_cell: ConfigCell::new(config),
             events,
             running: Arc::new(Mutex::new(HashMap::new())),
             finalizers: FinalizerPipeline::default(),
             telemetry: Arc::new(NoopTelemetry),
         }
+    }
+
+    /// Uses a shared runtime configuration cell instead of a private one.
+    ///
+    /// Task-level options still take precedence: [`CoreConfig::resolve`] is
+    /// applied to the live snapshot and [`Task::options`] wins on conflicts.
+    pub fn with_config_cell(mut self, config_cell: ConfigCell<CoreConfig>) -> Self {
+        self.config_cell = config_cell;
+        self
+    }
+
+    /// Returns the runtime configuration cell used to resolve task defaults.
+    pub fn config_cell(&self) -> &ConfigCell<CoreConfig> {
+        &self.config_cell
     }
 
     /// Replaces the no-op telemetry sink. Builder form; use
@@ -88,13 +119,21 @@ impl DownloadEngine {
         self.finalizers = finalizers;
     }
 
+    /// Returns the installed finalizer pipeline.
+    pub fn finalizers(&self) -> &FinalizerPipeline {
+        &self.finalizers
+    }
+
     /// Subscribes to the engine's event stream. Only events emitted after the
     /// call are received.
     pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<crate::event::DownloadEvent> {
         self.events.subscribe()
     }
 
-    /// Returns the configuration used to resolve task options.
+    /// Returns the configuration this engine was created with.
+    ///
+    /// When the engine shares a [`ConfigCell`], use [`DownloadEngine::config_cell`]
+    /// for the live value.
     pub fn config(&self) -> &CoreConfig {
         &self.config
     }
@@ -235,7 +274,8 @@ impl DownloadEngine {
             .ok_or_else(|| Error::InvalidState(format!("task {id} has no parsed resource")))?;
         let backend = self.router.backend_for(&resource)?;
         let capabilities = backend.capabilities();
-        let mut options = self.config.resolve(&task.destination, &task.options)?;
+        let config = self.config_cell.load();
+        let mut options = config.value.resolve(&task.destination, &task.options)?;
         if !capabilities.resume {
             options.resume = false;
         }
@@ -952,6 +992,7 @@ mod tests {
     use crate::parser::{LinkParser, ParserRegistry};
     use crate::store::SidecarStore;
     use crate::task::VerifyMode;
+    use crate::{backend_arc, parser_arc};
 
     fn engine_with_store(dir: &std::path::Path) -> (DownloadEngine, Arc<SidecarStore>) {
         let store = Arc::new(SidecarStore::new(dir).unwrap());
@@ -1015,6 +1056,30 @@ mod tests {
     async fn refuses_to_run_a_task_locked_by_another_runner() {
         let dir = tempfile::tempdir().unwrap();
         let (engine, store) = engine_with_store(dir.path());
+        let task = Task::new(
+            Link::new("https://example.com/file").unwrap(),
+            PathBuf::from("."),
+            TaskOptions::default(),
+        );
+        store.save(&task).await.unwrap();
+        let _lock = store.try_acquire_run_lock(task.id).await.unwrap().unwrap();
+
+        let error = engine.run_task(task.id).await.unwrap_err();
+        assert!(
+            error.to_string().contains("already running"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn sqlite_store_run_locks_prevent_duplicate_runs() {
+        use crate::store::sqlite::SqliteTaskStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SqliteTaskStore::open(dir.path()).unwrap());
+        let router = Router::new(ParserRegistry::new(), Vec::new());
+        let engine = DownloadEngine::new(Arc::new(router), store.clone(), CoreConfig::default());
         let task = Task::new(
             Link::new("https://example.com/file").unwrap(),
             PathBuf::from("."),
@@ -1300,6 +1365,82 @@ mod tests {
             *self.observed.lock().unwrap() = task.files.first().map(|file| file.state.clone());
             Err(Error::Backend("boom".to_string()))
         }
+    }
+
+    struct OptionsBackend {
+        observed: Arc<std::sync::Mutex<Option<usize>>>,
+    }
+
+    #[async_trait]
+    impl DownloadBackend for OptionsBackend {
+        fn name(&self) -> &'static str {
+            "options"
+        }
+
+        fn capabilities(&self) -> crate::backend::BackendCapabilities {
+            crate::backend::BackendCapabilities::default()
+        }
+
+        fn supports(&self, _resource: &Resource) -> bool {
+            true
+        }
+
+        async fn download(&self, request: DownloadRequest) -> Result<DownloadOutcome> {
+            *self.observed.lock().unwrap() = Some(request.options.connections);
+            Ok(DownloadOutcome::Completed(Vec::new()))
+        }
+    }
+
+    #[tokio::test]
+    async fn live_config_defaults_leave_task_options_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SidecarStore::new(dir.path()).unwrap());
+        let observed = Arc::new(std::sync::Mutex::new(None));
+        let router = Router::new(
+            ParserRegistry::new().with(parser_arc(SingleFileParser)),
+            vec![backend_arc(OptionsBackend {
+                observed: observed.clone(),
+            })],
+        );
+        let mut initial = CoreConfig::default();
+        initial.download.connections = 2;
+        let cell = crate::config_cell::ConfigCell::new(initial);
+        let engine = DownloadEngine::new(Arc::new(router), store, CoreConfig::default())
+            .with_config_cell(cell.clone());
+
+        let task = engine
+            .add(
+                Link::new("https://example.com/file").unwrap(),
+                dir.path().to_path_buf(),
+                TaskOptions {
+                    connections: Some(1),
+                    ..TaskOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let mut updated = CoreConfig::default();
+        updated.download.connections = 16;
+        cell.store(1, updated);
+
+        engine.run_task(task.id).await.unwrap();
+        assert_eq!(
+            *observed.lock().unwrap(),
+            Some(1),
+            "task-level connections must win over the live default"
+        );
+
+        let task = engine
+            .add(
+                Link::new("https://example.com/other").unwrap(),
+                dir.path().to_path_buf(),
+                TaskOptions::default(),
+            )
+            .await
+            .unwrap();
+        engine.run_task(task.id).await.unwrap();
+        assert_eq!(*observed.lock().unwrap(), Some(16));
     }
 
     #[tokio::test]

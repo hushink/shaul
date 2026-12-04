@@ -214,6 +214,9 @@ async fn render_plain(
                 EventKind::Warning { message, .. } => {
                     eprintln!("warning: {}", redact_message(&message))
                 }
+                EventKind::ConfigReloaded { generation } if !quiet => {
+                    println!("configuration reloaded (generation {generation})");
+                }
                 _ => {}
             },
             Err(broadcast::error::RecvError::Lagged(count)) => {
@@ -366,6 +369,10 @@ async fn render_progress(
                     }
                     EventKind::Warning { message, .. } => {
                         let _ = multi.println(format!("warning: {}", redact_message(&message)));
+                    }
+                    EventKind::ConfigReloaded { generation } => {
+                        let _ =
+                            multi.println(format!("configuration reloaded (generation {generation})"));
                     }
                     _ => {}
                 },

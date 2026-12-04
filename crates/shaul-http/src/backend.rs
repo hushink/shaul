@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -13,10 +13,10 @@ use reqwest::header::{
 use reqwest::redirect::Policy;
 use reqwest::{Client, Method, Response, StatusCode};
 use shaul_core::{
-    BackendCapabilities, ByteRange, Checksum, ChecksumAlgorithm, ContentCache, CoreConfig,
-    DownloadBackend, DownloadOutcome, DownloadRequest, Error, EventKind, EventSink, FileOutcome,
-    FileResume, Header, ProxySetting, ResolvedOptions, Resource, ResourceFile, ResourceKind,
-    Result, ResumeCheckpoint, TaskId, TaskResume, Telemetry, Validator, VerifyMode,
+    BackendCapabilities, ByteRange, Checksum, ChecksumAlgorithm, ConfigCell, ContentCache,
+    CoreConfig, DownloadBackend, DownloadOutcome, DownloadRequest, Error, EventKind, EventSink,
+    FileOutcome, FileResume, Header, ProxySetting, ResolvedOptions, Resource, ResourceFile,
+    ResourceKind, Result, ResumeCheckpoint, TaskId, TaskResume, Telemetry, Validator, VerifyMode,
     completed_bytes, merge_ranges, metrics, missing_ranges, part_path, sanitize_file_name,
     split_range,
 };
@@ -64,19 +64,23 @@ type TaskRates = Arc<StdMutex<HashMap<TaskId, (u64, Arc<RateLimiter>)>>>;
 /// Segmented, resumable HTTP/HTTPS download backend.
 #[derive(Clone)]
 pub struct HttpBackend {
+    config: ConfigCell<CoreConfig>,
+    runtime: Arc<RwLock<Arc<HttpRuntime>>>,
+}
+
+struct HttpRuntime {
+    generation: u64,
     client: Client,
     budget: Arc<ConnectionBudget>,
     global_rate: Option<Arc<RateLimiter>>,
     per_host_rate: Option<u64>,
-    host_rates: Arc<StdMutex<HashMap<String, Arc<RateLimiter>>>>,
+    host_rates: StdMutex<HashMap<String, Arc<RateLimiter>>>,
     task_rates: TaskRates,
     active_connections: Arc<AtomicU64>,
 }
 
-impl HttpBackend {
-    /// Build a backend using the connection, proxy and user-agent settings
-    /// from `config`.
-    pub fn new(config: &CoreConfig) -> Result<Self> {
+impl HttpRuntime {
+    fn build(config: &CoreConfig, generation: u64) -> Result<Self> {
         // Bulk file transfers use HTTP/1.1. Some CDNs (notably the Hugging
         // Face mirror -> Xet CAS bridge path) throttle many range requests
         // multiplexed on one HTTP/2 connection; HTTP/1.1 gives each segment
@@ -99,6 +103,7 @@ impl HttpBackend {
             .build()
             .map_err(|error| Error::Backend(format!("failed to build HTTP client: {error}")))?;
         Ok(Self {
+            generation,
             client,
             budget: Arc::new(ConnectionBudget::new(
                 config.download.global,
@@ -113,19 +118,61 @@ impl HttpBackend {
                 .download
                 .per_host_rate_limit
                 .filter(|value| *value > 0),
-            host_rates: Arc::new(StdMutex::new(HashMap::new())),
+            host_rates: StdMutex::new(HashMap::new()),
             task_rates: Arc::new(StdMutex::new(HashMap::new())),
             active_connections: Arc::new(AtomicU64::new(0)),
         })
     }
+}
 
-    fn request_rate(&self, request: &DownloadRequest, host: &str) -> RateLimiters {
+impl HttpBackend {
+    /// Build a backend using the connection, proxy and user-agent settings
+    /// from `config`.
+    pub fn new(config: &CoreConfig) -> Result<Self> {
+        Self::with_config_cell(ConfigCell::new(config.clone()))
+    }
+
+    /// Build a backend that follows `config` as it is updated at run time.
+    pub fn with_config_cell(config: ConfigCell<CoreConfig>) -> Result<Self> {
+        let snapshot = config.load();
+        let runtime = HttpRuntime::build(&snapshot.value, snapshot.generation)?;
+        Ok(Self {
+            config,
+            runtime: Arc::new(RwLock::new(Arc::new(runtime))),
+        })
+    }
+
+    fn runtime(&self) -> Result<Arc<HttpRuntime>> {
+        let snapshot = self.config.load();
+        {
+            let current = self
+                .runtime
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if current.generation == snapshot.generation {
+                return Ok(Arc::clone(&current));
+            }
+        }
+        let rebuilt = Arc::new(HttpRuntime::build(&snapshot.value, snapshot.generation)?);
+        let mut guard = self
+            .runtime
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.generation >= rebuilt.generation {
+            return Ok(Arc::clone(&guard));
+        }
+        *guard = Arc::clone(&rebuilt);
+        Ok(rebuilt)
+    }
+
+    fn request_rate(&self, request: &DownloadRequest, host: &str) -> Result<RateLimiters> {
+        let runtime = self.runtime()?;
         let task = request
             .options
             .task_rate_limit
             .filter(|value| *value > 0)
             .map(|rate| {
-                let mut rates = self
+                let mut rates = runtime
                     .task_rates
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -138,8 +185,8 @@ impl HttpBackend {
                 rates.insert(request.task_id, (rate, limiter.clone()));
                 limiter
             });
-        let host = self.per_host_rate.map(|rate| {
-            let mut rates = self
+        let host = runtime.per_host_rate.map(|rate| {
+            let mut rates = runtime
                 .host_rates
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -148,7 +195,7 @@ impl HttpBackend {
                 .or_insert_with(|| Arc::new(RateLimiter::new(rate)))
                 .clone()
         });
-        RateLimiters::new(self.global_rate.clone(), host, task)
+        Ok(RateLimiters::new(runtime.global_rate.clone(), host, task))
     }
 
     /// Download one resource file, sharing the caller's task resume. This is
@@ -365,7 +412,7 @@ impl HttpBackend {
             ));
         }
         let range_header = format!("bytes={}-{}", range.start, range.end - 1);
-        let rate = self.request_rate(request, file.url.host_str().unwrap_or_default());
+        let rate = self.request_rate(request, file.url.host_str().unwrap_or_default())?;
         let mut attempt = 0u32;
         loop {
             if request.cancel.is_cancelled() {
@@ -531,7 +578,7 @@ impl HttpBackend {
                 "whole-object downloads require GET without a request body".to_string(),
             ));
         }
-        let rate = self.request_rate(request, file.url.host_str().unwrap_or_default());
+        let rate = self.request_rate(request, file.url.host_str().unwrap_or_default())?;
         let mut attempt = 0u32;
         loop {
             if request.cancel.is_cancelled() {
@@ -975,7 +1022,7 @@ impl HttpBackend {
             progress_stop.clone(),
         );
 
-        let rate = self.request_rate(request, file.url.host_str().unwrap_or_default());
+        let rate = self.request_rate(request, file.url.host_str().unwrap_or_default())?;
         let initial = probe
             .response
             .take()
@@ -1243,18 +1290,19 @@ impl HttpBackend {
             Some(body) => Some(shaul_core::expand_env(body)?),
             None => None,
         };
+        let runtime = self.runtime()?;
 
         for _ in 0..MAX_REDIRECTS {
-            let permit = self
+            let permit = runtime
                 .budget
                 .acquire(current.host_str().unwrap_or_default(), cancel)
                 .await?;
             let permit = TrackedPermit::new(
                 permit,
-                self.active_connections.clone(),
+                Arc::clone(&runtime.active_connections),
                 events.telemetry().clone(),
             );
-            let mut builder = self
+            let mut builder = runtime
                 .client
                 .request(method.clone(), current.clone())
                 .headers(headers.clone());

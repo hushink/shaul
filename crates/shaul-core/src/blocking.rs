@@ -5,6 +5,7 @@ use tokio::runtime::{Builder, Runtime};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::CoreConfig;
+use crate::config_cell::ConfigCell;
 use crate::engine::DownloadEngine;
 use crate::error::{Error, Result};
 use crate::event::DownloadEvent;
@@ -28,6 +29,23 @@ impl BlockingEngine {
             .build()
             .map_err(Error::Io)?;
         let engine = Arc::new(DownloadEngine::new(Arc::new(router), store, config));
+        Ok(Self { runtime, engine })
+    }
+
+    /// Creates a blocking engine that resolves task defaults from `config_cell`.
+    pub fn new_with_config_cell(
+        router: Router,
+        store: Arc<dyn TaskStore>,
+        config: CoreConfig,
+        config_cell: ConfigCell<CoreConfig>,
+    ) -> Result<Self> {
+        let runtime = Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(Error::Io)?;
+        let engine = Arc::new(
+            DownloadEngine::new(Arc::new(router), store, config).with_config_cell(config_cell),
+        );
         Ok(Self { runtime, engine })
     }
 

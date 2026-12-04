@@ -19,6 +19,8 @@ pub mod cache;
 pub mod checksum;
 /// Configuration files, sections and resolved download options.
 pub mod config;
+/// Thread-safe runtime configuration cells shared across engine generations.
+pub mod config_cell;
 /// Destination filesystem checks.
 pub mod disk;
 /// Asynchronous engine that drives tasks through parsers, backends and
@@ -71,6 +73,7 @@ pub use config::{
     NetworkConfigBuilder, ProxySetting, ResolvedOptions, parse_bytes, parse_verify_mode,
     shaul_home, verify_mode_str,
 };
+pub use config_cell::{ConfigCell, ConfigSnapshot};
 pub use disk::ensure_free_space;
 pub use engine::DownloadEngine;
 pub use error::{Error, Result};
@@ -89,7 +92,9 @@ pub use path::{safe_join, sanitize_file_name, sanitize_relative_path, validate_r
 pub use range::{ByteRange, completed_bytes, merge_ranges, missing_ranges, split_range};
 pub use resource::{Resource, ResourceFile, ResourceKind};
 pub use router::{RoutedResource, Router, backend_arc, parser_arc};
-pub use store::{RunLockGuard, SidecarStore, TaskStore, TaskUpdate};
+#[cfg(feature = "sqlite")]
+pub use store::sqlite::SqliteTaskStore;
+pub use store::{FileTaskStore, RunLockGuard, SidecarStore, TaskStore, TaskUpdate};
 pub use task::{
     FileItem, FileResume, FileState, Task, TaskId, TaskOptions, TaskResume, TaskState, Validator,
     VerifyMode, destination_file, part_path,
