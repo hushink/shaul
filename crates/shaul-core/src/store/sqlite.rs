@@ -1,4 +1,4 @@
-//! SQLite-backed [`TaskStore`](crate::store::TaskStore).
+//! SQLite-backed [`TaskStore`].
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
