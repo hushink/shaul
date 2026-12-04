@@ -207,10 +207,11 @@ pub fn default_blocking_engine_with_store(
 /// replacing the engine. BitTorrent session-level changes restart the session
 /// lazily when no BitTorrent download is active.
 ///
-/// Only path changes and the Hub provider-cache/Xet switches require a new
-/// router; those reloads are rejected while a task is `Running`, so an
-/// in-flight transfer is never left without pause/cancel control. The task
-/// store is shared across reloads, which preserves pending and paused tasks,
+/// Only the Hub provider-cache/Xet switches require a new router; those
+/// reloads are rejected while a task is `Running`, so an in-flight transfer is
+/// never left without pause/cancel control. `state_dir` is fixed for the
+/// lifetime of the runtime. The task store is shared across reloads, which
+/// preserves pending and paused tasks,
 /// resume manifests, run locks and stale-task recovery. Call
 /// [`DownloadRuntime::engine`] for each operation.
 #[derive(Clone)]
@@ -280,10 +281,10 @@ impl DownloadRuntime {
     /// HTTP, Hub, HLS, DASH, FTP, ED2K and BitTorrent backends pick up the new
     /// values on their next operation, so running transfers keep their snapshot
     /// and the engine is not replaced. BitTorrent restarts its session when no
-    /// BitTorrent download is active. Only path changes and the Hub
-    /// provider-cache/Xet switches require the router to be rebuilt: in that
-    /// case the reload is rejected while a task is `Running`, and the engine is
-    /// replaced only after the new backends have been constructed
+    /// BitTorrent download is active. Only the Hub provider-cache/Xet switches
+    /// require the router to be rebuilt: in that case the reload is rejected
+    /// while a task is `Running`, and the engine is replaced only after the new
+    /// backends have been constructed
     /// successfully.
     ///
     /// Task-level [`TaskOptions`] always take precedence over the new global
@@ -291,6 +292,12 @@ impl DownloadRuntime {
     pub async fn reload(&self, config: Config) -> Result<()> {
         let _guard = self.inner.reload_lock.lock().await;
         let previous = self.inner.cells.config();
+        if previous.core.state_dir != config.core.state_dir {
+            return Err(Error::Config(
+                "state_dir cannot change while the runtime is active; create a new runtime"
+                    .to_string(),
+            ));
+        }
         let restart_required = restart_required(&previous, &config);
         let running = self
             .inner
@@ -367,11 +374,7 @@ impl DownloadRuntime {
 }
 
 fn restart_required(previous: &Config, next: &Config) -> bool {
-    let paths_changed = previous.core.state_dir != next.core.state_dir
-        || previous.core.download.dir != next.core.download.dir;
-    paths_changed
-        || previous.hub.use_cache != next.hub.use_cache
-        || previous.hub.xet != next.hub.xet
+    previous.hub.use_cache != next.hub.use_cache || previous.hub.xet != next.hub.xet
 }
 
 fn build_runtime_engine(

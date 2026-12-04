@@ -9,8 +9,8 @@ use reqwest::{Client, Response};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use shaul_core::{
-    Auth, Checksum, ChecksumAlgorithm, ConfigCell, ConfigSnapshot, CoreConfig, Error, Header,
-    ProxySetting, RequestOptions, Result, expand_env, sanitize_file_name, validate_relative_path,
+    Auth, Checksum, ChecksumAlgorithm, ConfigCell, CoreConfig, Error, Header, ProxySetting,
+    RequestOptions, Result, expand_env, sanitize_file_name, validate_relative_path,
 };
 use shaul_http::client::proxy_from_config;
 use url::Url;
@@ -68,7 +68,8 @@ pub struct HubClient {
 }
 
 struct HubRuntime {
-    generation: u64,
+    core_generation: u64,
+    hub_generation: u64,
     client: Client,
     hf_endpoint: Url,
     ms_endpoint: Url,
@@ -82,7 +83,12 @@ struct HubRuntime {
 }
 
 impl HubRuntime {
-    fn build(core: &CoreConfig, hub: &HubConfig, generation: u64) -> Result<Self> {
+    fn build(
+        core: &CoreConfig,
+        hub: &HubConfig,
+        core_generation: u64,
+        hub_generation: u64,
+    ) -> Result<Self> {
         let mut builder = Client::builder()
             // Redirects are followed manually so credential headers can be
             // stripped when a hop crosses origins.
@@ -101,7 +107,8 @@ impl HubRuntime {
             .build()
             .map_err(|error| Error::Backend(format!("failed to build Hub client: {error}")))?;
         Ok(Self {
-            generation,
+            core_generation,
+            hub_generation,
             client,
             hf_endpoint: parse_endpoint(&hub.hf_endpoint())?,
             ms_endpoint: parse_endpoint(&hub.modelscope_endpoint())?,
@@ -114,26 +121,6 @@ impl HubRuntime {
             xet_settings: xet_settings_for(core),
         })
     }
-}
-
-/// Loads core and Hub snapshots from the same generation, retrying briefly
-/// while a writer is publishing a new generation.
-fn consistent_snapshots(
-    core: &ConfigCell<CoreConfig>,
-    hub: &ConfigCell<HubConfig>,
-) -> (
-    Arc<ConfigSnapshot<CoreConfig>>,
-    Arc<ConfigSnapshot<HubConfig>>,
-) {
-    for _ in 0..64 {
-        let core_snapshot = core.load();
-        let hub_snapshot = hub.load();
-        if core_snapshot.generation == hub_snapshot.generation {
-            return (core_snapshot, hub_snapshot);
-        }
-        std::thread::yield_now();
-    }
-    (core.load(), hub.load())
 }
 
 impl HubClient {
@@ -154,11 +141,13 @@ impl HubClient {
         core: ConfigCell<CoreConfig>,
         hub: ConfigCell<HubConfig>,
     ) -> Result<Self> {
-        let (core_snapshot, hub_snapshot) = consistent_snapshots(&core, &hub);
+        let core_snapshot = core.load();
+        let hub_snapshot = hub.load();
         let runtime = HubRuntime::build(
             &core_snapshot.value,
             &hub_snapshot.value,
-            core_snapshot.generation.max(hub_snapshot.generation),
+            core_snapshot.generation,
+            hub_snapshot.generation,
         )?;
         Ok(Self {
             hf_endpoint: runtime.hf_endpoint.clone(),
@@ -172,25 +161,29 @@ impl HubClient {
     }
 
     fn runtime(&self) -> Arc<HubRuntime> {
-        let (core, hub) = consistent_snapshots(&self.core, &self.hub);
-        let generation = core.generation.max(hub.generation);
+        let core = self.core.load();
+        let hub = self.hub.load();
         {
             let current = self
                 .runtime
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if current.generation == generation {
+            if current.core_generation == core.generation
+                && current.hub_generation == hub.generation
+            {
                 return Arc::clone(&current);
             }
         }
-        match HubRuntime::build(&core.value, &hub.value, generation) {
+        match HubRuntime::build(&core.value, &hub.value, core.generation, hub.generation) {
             Ok(rebuilt) => {
                 let rebuilt = Arc::new(rebuilt);
                 let mut guard = self
                     .runtime
                     .write()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if guard.generation >= rebuilt.generation {
+                if guard.core_generation >= rebuilt.core_generation
+                    && guard.hub_generation >= rebuilt.hub_generation
+                {
                     return Arc::clone(&guard);
                 }
                 *guard = Arc::clone(&rebuilt);

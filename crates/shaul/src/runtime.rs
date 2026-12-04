@@ -46,19 +46,31 @@ impl RuntimeConfig {
         }
     }
 
-    /// Replaces every section with one new generation and returns it.
+    /// Replaces every section that changed with one new generation and
+    /// returns the runtime generation.
+    ///
+    /// Unchanged sections keep their previous generation, so their backends do
+    /// not rebuild internal clients or sessions for an unrelated change.
     pub fn apply(&self, config: Config) -> u64 {
         let _guard = self
             .apply_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        self.core.store(generation, config.core.clone());
-        self.hub.store(generation, config.hub.clone());
+        if self.core.load().value != config.core {
+            self.core.store(generation, config.core.clone());
+        }
+        if self.hub.load().value != config.hub {
+            self.hub.store(generation, config.hub.clone());
+        }
         #[cfg(feature = "bt")]
-        self.bt.store(generation, config.bt.clone());
+        if self.bt.load().value != config.bt {
+            self.bt.store(generation, config.bt.clone());
+        }
         #[cfg(feature = "ed2k")]
-        self.ed2k.store(generation, config.ed2k.clone());
+        if self.ed2k.load().value != config.ed2k {
+            self.ed2k.store(generation, config.ed2k.clone());
+        }
         *self
             .config
             .write()
@@ -100,5 +112,26 @@ impl RuntimeConfig {
     #[cfg(feature = "ed2k")]
     pub fn ed2k(&self) -> &ConfigCell<Ed2kConfig> {
         &self.ed2k
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_only_bumps_changed_sections() {
+        let config = Config::default();
+        let cells = RuntimeConfig::new(config.clone());
+        let mut updated = config.clone();
+        updated.network.timeout_secs += 1;
+
+        let generation = cells.apply(updated);
+
+        assert_eq!(generation, 1);
+        assert_eq!(cells.core().generation(), 1);
+        assert_eq!(cells.hub().generation(), 0);
+        #[cfg(feature = "ed2k")]
+        assert_eq!(cells.ed2k().generation(), 0);
     }
 }

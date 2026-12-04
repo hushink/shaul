@@ -359,6 +359,28 @@ async fn bt_reload_is_allowed_while_a_task_is_running() {
 
     assert_eq!(runtime.generation(), 1);
     assert_eq!(runtime.config().bt.peer_limit, Some(5));
+    assert_eq!(
+        runtime.engine().config_cell().generation(),
+        0,
+        "a BT-only reload must not rebuild core-based backends"
+    );
+}
+
+#[tokio::test]
+async fn reload_rejects_state_dir_changes() {
+    let base = tempfile::tempdir().unwrap();
+    let config = config(base.path());
+    let runtime = DownloadRuntime::new(config.clone()).unwrap();
+
+    let mut updated = config.clone();
+    updated.state_dir = Some(base.path().join("other-state"));
+    let error = runtime.reload(updated).await.unwrap_err();
+
+    assert!(
+        error.to_string().contains("state_dir"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(runtime.generation(), 0);
 }
 
 #[tokio::test]
