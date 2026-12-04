@@ -1,8 +1,8 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use base64::Engine;
@@ -18,7 +18,6 @@ use shaul_core::{
     FileOutcome, FileResume, Header, ProxySetting, ResolvedOptions, Resource, ResourceFile,
     ResourceKind, Result, ResumeCheckpoint, TaskId, TaskResume, Telemetry, Validator, VerifyMode,
     completed_bytes, merge_ranges, metrics, missing_ranges, part_path, sanitize_file_name,
-    split_range,
 };
 use tokio::io::{AsyncSeekExt, AsyncWriteExt, SeekFrom};
 use tokio::sync::Mutex;
@@ -28,6 +27,7 @@ use url::Url;
 use crate::budget::{ConnectionBudget, ConnectionPermit};
 use crate::filename::parse_content_disposition;
 use crate::rate::{RateLimiter, RateLimiters};
+use crate::work::{Piece, SegmentTable, SliceSizer, Work};
 
 const MAX_REDIRECTS: usize = 10;
 
@@ -1384,11 +1384,8 @@ impl HttpBackend {
         let total =
             total.ok_or_else(|| Error::Backend("segmented transfer without size".to_string()))?;
         let missing = missing_ranges(total, &file_resume.completed);
-        let mut chunks = Vec::new();
-        for range in missing {
-            chunks.extend(split_range(range, segment_size));
-        }
-        if chunks.is_empty() {
+        let table = Arc::new(SegmentTable::from_ranges(&missing, segment_size));
+        if table.is_empty() {
             return Ok(file_resume);
         }
 
@@ -1396,15 +1393,10 @@ impl HttpBackend {
         state.files.insert(key.to_string(), file_resume.clone());
         let resume_state = Arc::new(Mutex::new(state));
         let checkpoint_lock = Arc::new(Mutex::new(()));
-        let queue = Arc::new(std::sync::Mutex::new(VecDeque::from(chunks)));
         let range_broken = Arc::new(AtomicBool::new(false));
         let child_cancel = request.cancel.child_token();
         let if_range = strong_if_range(&file_resume.validator);
-        let workers = request
-            .options
-            .connections
-            .min(queue.lock().map(|queue| queue.len()).unwrap_or(1))
-            .max(1);
+        let workers = request.options.connections.max(1);
 
         let mut set = tokio::task::JoinSet::new();
         for _ in 0..workers {
@@ -1413,7 +1405,7 @@ impl HttpBackend {
             let file = file.clone();
             let part_name = part_name.to_path_buf();
             let key = key.to_string();
-            let queue = queue.clone();
+            let table = table.clone();
             let resume_state = resume_state.clone();
             let checkpoint_lock = checkpoint_lock.clone();
             let range_broken = range_broken.clone();
@@ -1428,7 +1420,7 @@ impl HttpBackend {
                         &file,
                         &part_name,
                         &key,
-                        queue,
+                        table,
                         resume_state,
                         checkpoint_lock,
                         range_broken,
@@ -1437,6 +1429,7 @@ impl HttpBackend {
                         total,
                         if_range,
                         rate,
+                        segment_size,
                     )
                     .await
             });
@@ -1540,7 +1533,7 @@ impl HttpBackend {
         file: &ResourceFile,
         part_name: &Path,
         key: &str,
-        queue: Arc<std::sync::Mutex<VecDeque<shaul_core::ByteRange>>>,
+        table: Arc<SegmentTable>,
         resume_state: Arc<Mutex<TaskResume>>,
         checkpoint_lock: Arc<Mutex<()>>,
         range_broken: Arc<AtomicBool>,
@@ -1549,30 +1542,47 @@ impl HttpBackend {
         total: u64,
         if_range: Option<String>,
         rate: RateLimiters,
+        slice_max: u64,
     ) -> std::result::Result<(), FetchError> {
         let mut part = tokio::fs::OpenOptions::new()
             .write(true)
             .open(part_name)
             .await
             .map_err(|error| FetchError::Fatal(Error::Io(error)))?;
+        let mut sizer = SliceSizer::new(slice_max);
         loop {
             if cancel.is_cancelled() || range_broken.load(Ordering::SeqCst) {
                 break;
             }
-            let range = {
-                let mut queue = queue
-                    .lock()
-                    .map_err(|_| FetchError::Fatal(Error::Other("work queue poisoned".into())))?;
-                queue.pop_front()
+            let piece = match table.claim_or_wait(&cancel).await {
+                Work::Piece(piece) => piece,
+                Work::Done | Work::Cancelled => break,
+                Work::Stalled => {
+                    cancel.cancel();
+                    return Err(FetchError::Fatal(Error::Other(
+                        "segment work table stalled".to_string(),
+                    )));
+                }
             };
-            let Some(range) = range else {
+            if cancel.is_cancelled() || range_broken.load(Ordering::SeqCst) {
+                table.release(Some(piece));
                 break;
+            }
+            let slice_end = piece.start.saturating_add(sizer.current()).min(piece.end);
+            let slice = match ByteRange::new(piece.start, slice_end) {
+                Ok(slice) => slice,
+                Err(error) => {
+                    table.release(Some(piece));
+                    cancel.cancel();
+                    return Err(FetchError::Fatal(error));
+                }
             };
-            match self
+            let started = Instant::now();
+            let (remainder, fatal) = match self
                 .fetch_range(
                     request,
                     file,
-                    range,
+                    slice,
                     &mut part,
                     &progress,
                     &cancel,
@@ -1587,34 +1597,50 @@ impl HttpBackend {
                     // sync_all only needs the file handle, so run it before
                     // taking the checkpoint lock that serializes manifest
                     // writes across segment workers.
-                    part.sync_all()
-                        .await
-                        .map_err(|error| FetchError::Fatal(Error::Io(error)))?;
-                    let _guard = checkpoint_lock.lock().await;
-                    let snapshot = {
-                        let mut state = resume_state.lock().await;
-                        if let Some(entry) = state.files.get_mut(key) {
-                            entry.completed.push(range);
-                            entry.normalize();
+                    let persisted = async {
+                        part.sync_all().await.map_err(Error::Io)?;
+                        let _guard = checkpoint_lock.lock().await;
+                        let snapshot = {
+                            let mut state = resume_state.lock().await;
+                            if let Some(entry) = state.files.get_mut(key) {
+                                entry.completed.push(slice);
+                                entry.normalize();
+                            }
+                            state.clone()
+                        };
+                        request.checkpoint.save(&snapshot).await
+                    }
+                    .await;
+                    match persisted {
+                        Ok(()) => {
+                            let bytes = slice_end - piece.start;
+                            table.complete(bytes);
+                            sizer.observe(bytes, started.elapsed());
+                            let remainder = (slice_end < piece.end).then_some(Piece {
+                                start: slice_end,
+                                end: piece.end,
+                            });
+                            (remainder, None)
                         }
-                        state.clone()
-                    };
-                    request
-                        .checkpoint
-                        .save(&snapshot)
-                        .await
-                        .map_err(FetchError::Fatal)?;
+                        Err(error) => (Some(piece), Some(error)),
+                    }
                 }
-                Err(FetchError::Cancelled) => break,
+                Err(FetchError::Cancelled) => (Some(piece), None),
                 Err(FetchError::RangeBroken) => {
                     range_broken.store(true, Ordering::SeqCst);
                     cancel.cancel();
-                    break;
+                    (Some(piece), None)
                 }
-                Err(error) => {
-                    cancel.cancel();
-                    return Err(error);
-                }
+                Err(FetchError::Fatal(error)) => (Some(piece), Some(error)),
+                Err(FetchError::Retryable(message)) => (Some(piece), Some(Error::Backend(message))),
+            };
+            table.release(remainder);
+            if let Some(error) = fatal {
+                cancel.cancel();
+                return Err(FetchError::Fatal(error));
+            }
+            if cancel.is_cancelled() || range_broken.load(Ordering::SeqCst) {
+                break;
             }
         }
         part.flush()

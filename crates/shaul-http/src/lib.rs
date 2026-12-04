@@ -14,6 +14,7 @@ pub mod parser;
 mod rate;
 /// Shared checkpoint and concatenation helpers for segment-based backends.
 pub mod segment;
+mod work;
 
 pub use backend::HttpBackend;
 pub use parser::DirectLinkParser;

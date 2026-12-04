@@ -31,7 +31,10 @@ Services that ignore `Range` are handled with a single-stream fallback;
 `200 + Content-Range` is treated as a partial response. Segment size shrinks
 adaptively for small files so all configured connections can participate,
 while large files keep the configured `download.segment_size` as an upper
-bound. If the selected backend declares that it cannot resume, the engine
+bound. Each worker fetches a bounded slice of its segment (about one second of
+measured throughput, at least 64 KiB), checkpoints it, and returns the tail to
+a shared work table, so an idle connection can take over the remainder of a
+slow connection's segment. If the selected backend declares that it cannot resume, the engine
 discards the saved manifest and starts from zero. FTP automatically restarts
 from zero when the server rejects
 `REST`. See [resume and hardening](resume.md).

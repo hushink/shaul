@@ -11,7 +11,8 @@ multi-protocol download engine.
 ## Features
 
 - Segmented downloads over HTTP range requests
-- Work-stealing range queue with adaptive segment sizing
+- Work-stealing range table with adaptive, time-bounded requests that idle
+  connections can reclaim from slow ones
 - Resumable transfers with `ETag`, `Last-Modified` and size validators
 - Positioned writes into one preallocated `.part` file
 - `If-Range`, `416` and `200 + Content-Range` handling
