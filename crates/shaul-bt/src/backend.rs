@@ -753,6 +753,42 @@ mod tests {
         assert!(BtBackend::new(&core, &socks_proxy).is_ok());
     }
 
+    #[tokio::test]
+    async fn restarts_an_idle_session_when_bt_config_changes() {
+        let base = tempfile::tempdir().unwrap();
+        let mut core = CoreConfig::default();
+        core.download.dir = base.path().join("downloads");
+        core.state_dir = Some(base.path().join("state"));
+        let idle = || {
+            BtConfig::builder()
+                .dht(false)
+                .trackers(false)
+                .listen(false)
+                .persistence(false)
+                .build()
+        };
+        let bt = ConfigCell::new(idle());
+        let backend = BtBackend::with_config_cells(ConfigCell::new(core), bt.clone()).unwrap();
+
+        let first = backend.session(0, &bt.load().value).await.unwrap();
+        bt.store(
+            1,
+            BtConfig::builder()
+                .dht(false)
+                .trackers(false)
+                .listen(false)
+                .persistence(false)
+                .peer_limit(3)
+                .build(),
+        );
+        let second = backend.session(1, &bt.load().value).await.unwrap();
+
+        assert!(
+            !Arc::ptr_eq(&first, &second),
+            "an idle session must be restarted for new BT settings"
+        );
+    }
+
     #[test]
     fn construction_does_not_create_directories() {
         let base = tempfile::tempdir().unwrap();

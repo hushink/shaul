@@ -1353,6 +1353,36 @@ mod tests {
     }
 
     #[test]
+    fn follows_endpoint_and_cache_cells() {
+        let core = ConfigCell::new(CoreConfig::default());
+        let hub = ConfigCell::new(
+            HubConfig::builder()
+                .hf_endpoint("https://hf.example")
+                .hf_cache(PathBuf::from("first"))
+                .build(),
+        );
+        let client = HubClient::with_config_cells(core, hub.clone()).unwrap();
+        assert_eq!(client.live_hf_endpoint().host_str(), Some("hf.example"));
+        assert_eq!(
+            client.cache_repo_dir(HubProvider::HuggingFace, "org/repo", HubRepoType::Model),
+            PathBuf::from("first").join("models--org--repo")
+        );
+
+        hub.store(
+            1,
+            HubConfig::builder()
+                .hf_endpoint("https://hf2.example")
+                .hf_cache(PathBuf::from("second"))
+                .build(),
+        );
+        assert_eq!(client.live_hf_endpoint().host_str(), Some("hf2.example"));
+        assert_eq!(
+            client.cache_repo_dir(HubProvider::HuggingFace, "org/repo", HubRepoType::Model),
+            PathBuf::from("second").join("models--org--repo")
+        );
+    }
+
+    #[test]
     fn builds_cache_dirs() {
         let hub = HubConfig::builder()
             .hf_cache(PathBuf::from("cache"))
