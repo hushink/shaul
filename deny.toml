@@ -44,6 +44,10 @@ confidence-threshold = 0.8
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# `shaul-testserver` is an unpublished workspace crate used only as a dev
+# dependency of `shaul-http`. A path is the only version requirement worth
+# specifying because the crate never reaches a registry.
+allow-wildcard-paths = true
 deny = []
 skip = []
 skip-tree = []

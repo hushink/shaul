@@ -1,0 +1,14 @@
+[package]
+name = "shaul-testserver"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Deterministic HTTP test server with fault injection for shaul integration tests"
+publish = false
+
+[dependencies]
+tokio.workspace = true
+tokio-util.workspace = true

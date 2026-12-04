@@ -4040,6 +4040,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shaul-core",
+ "shaul-testserver",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -4077,6 +4078,14 @@ dependencies = [
  "xet-core-structures",
  "xet-data",
  "xet-runtime",
+]
+
+[[package]]
+name = "shaul-testserver"
+version = "0.0.0"
+dependencies = [
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]

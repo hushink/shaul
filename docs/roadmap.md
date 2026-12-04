@@ -186,6 +186,8 @@ pub struct ExtractorFinalizer { /* registry */ }
 - [x] `ContentCache::prune` / `prune_preview`，支持按时间和总大小淘汰。
 - [x] 目标磁盘空间预检（`download.disk_space_check`，默认开启）。
 - [x] 自适应 HTTP 分片大小，小文件中提高并发切分利用率。
+- [x] 工作窃取分段表与约 1 秒的有界请求；慢连接未完成的尾部可由空闲连接
+  接管。设计见 [ADR 0022](adr/0022-http-work-stealing-segments.md)。
 - [x] `shaul clean --orphans` 清理已完成/取消任务遗留的 `.part`。
 - [x] 内置解压的条目数/展开大小上限（100,000 条目、100 GiB）。
 
