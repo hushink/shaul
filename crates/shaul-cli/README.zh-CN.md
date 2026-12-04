@@ -18,9 +18,17 @@ $ cargo install shaul-cli
 $ cargo install shaul-cli --features sqlite
 ```
 
-启用 `sqlite` feature 后，CLI 通过 `SqliteTaskStore` 把任务持久化到
-`<state_dir>/tasks.sqlite3`，而不是 JSON sidecar。两种存储共享相同的队列语义
-和跨进程锁。
+启用 `sqlite` feature 后会编译 `SqliteTaskStore` 并把它作为默认存储
+（`<state_dir>/tasks.sqlite3`）。两种存储共享相同的队列语义和跨进程锁。带该
+feature 的构建可以在运行时切换：
+
+```console
+$ shaul config set store sqlite     # 或 "sidecar"；也可用 SHAUL_STORE
+$ shaul store migrate --to sqlite   # 复制任务与续传 manifest
+```
+
+`shaul run --reload-on-change` 会在调度批次之间应用 config.toml 的修改，不会
+中断运行中的传输；Unix 下 `kill -HUP <pid>` 也会触发同样的重载。
 
 Linux（x86_64/aarch64）、macOS（x86_64/aarch64）与 Windows（x86_64）的预编译
 压缩包和安装器附在

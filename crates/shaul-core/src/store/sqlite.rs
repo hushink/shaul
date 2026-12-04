@@ -51,6 +51,17 @@ impl SqliteTaskStore {
             std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
         }
         let database = root.join("tasks.sqlite3");
+        // Create the database file first so its permissions are in place
+        // before SQLite enables WAL; the -wal and -shm files inherit them.
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&database)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&database, std::fs::Permissions::from_mode(0o600))?;
+        }
         let connection = Connection::open(&database).map_err(db_error)?;
         connection
             .busy_timeout(Duration::from_secs(5))
@@ -83,11 +94,6 @@ impl SqliteTaskStore {
                 PRAGMA user_version = 1;",
             )
             .map_err(db_error)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&database, std::fs::Permissions::from_mode(0o600))?;
-        }
         Ok(Self {
             root,
             database,
@@ -558,6 +564,28 @@ mod tests {
             second.try_acquire_run_lock(id).await.unwrap().is_some(),
             "releasing the lock must let another store acquire it"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn database_and_wal_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteTaskStore::open(dir.path()).unwrap();
+        store
+            .save(&task(dir.path(), "https://example.com/file"))
+            .await
+            .unwrap();
+
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(store.database_path()), 0o600);
+        for suffix in ["-wal", "-shm"] {
+            let path = PathBuf::from(format!("{}{suffix}", store.database_path().display()));
+            if path.exists() {
+                assert_eq!(mode(&path), 0o600, "{} is not private", path.display());
+            }
+        }
     }
 
     #[test]

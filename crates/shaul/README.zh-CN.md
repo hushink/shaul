@@ -378,7 +378,11 @@ async fn main() -> shaul::Result<()> {
 ```
 
 调用 `reload` 前需要先暂停运行中的任务；只要有任务处于 `Running`，runtime 会
-拒绝重载，以保证在途传输仍然可以被 pause/cancel。
+拒绝重载，以保证在途传输仍然可以被 pause/cancel。`reload_when_idle(config,
+timeout)` 会等待运行中任务结束而不是直接失败。runtime 可廉价克隆，所有克隆
+共享当前引擎、事件流与配置；`generation()` 统计成功重载次数，每次重载都会
+发出 `EventKind::ConfigReloaded`。启用 `sqlite` feature 时，`Config::store`
+可为默认装配选择 SQLite 存储。
 
 ## 校验、解压与内容缓存
 

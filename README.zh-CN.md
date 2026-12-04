@@ -324,9 +324,10 @@ DASH 链接用 `--include`/`--exclude` 选择变体或 Representation。
 ### 队列与自动化
 
 - 持久任务存储（默认 JSON sidecar，可选 SQLite），支持跨进程
-  pause/resume/cancel。
+  pause/resume/cancel；`shaul store migrate` 可在两种表示之间迁移已有队列。
 - 可重载的运行时配置（`DownloadRuntime`）：重建所有后端，同时保留队列、
-  续传 manifest 与事件订阅。
+  续传 manifest 与事件订阅。CLI 通过 `--reload-on-change`（或 SIGHUP）在
+  批次之间应用配置修改。
 - 批量队列控制：`pause`/`resume`/`cancel` 支持多个 id 或 `--all`；
   `list --status` 按状态过滤。
 - 优先级调度与带 jitter 的重试，重试可通过类型化事件观测。

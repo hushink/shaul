@@ -19,6 +19,7 @@ shaul-hls = { workspace = true, optional = true }
 shaul-hub.workspace = true
 shaul-http.workspace = true
 serde.workspace = true
+tokio.workspace = true
 
 [features]
 default = []
@@ -43,7 +44,6 @@ serde_json.workspace = true
 sha2.workspace = true
 tar.workspace = true
 tempfile.workspace = true
-tokio.workspace = true
 toml.workspace = true
 url.workspace = true
 

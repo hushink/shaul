@@ -383,6 +383,11 @@ async fn main() -> shaul::Result<()> {
 
 Pause running tasks before calling `reload`; while any task is `Running` the
 runtime rejects the reload so an in-flight transfer keeps pause/cancel control.
+`reload_when_idle(config, timeout)` waits for running tasks instead of failing.
+Runtimes are cheap to clone and share the current engine, event stream and
+configuration; `generation()` counts successful reloads, and each reload emits
+`EventKind::ConfigReloaded`. `Config::store` selects the SQLite store for the
+default assembly when the `sqlite` feature is enabled.
 
 ## Verification, extraction and the content cache
 

@@ -2,7 +2,8 @@ use std::path::PathBuf;
 
 use clap::{ArgAction, Args, Parser, Subcommand};
 use shaul::{
-    Auth, Checksum, Error, Header, ParseOptions, RequestOptions, Result, TaskOptions, VerifyMode,
+    Auth, Checksum, Error, Header, ParseOptions, RequestOptions, Result, TaskOptions,
+    TaskStoreKind, VerifyMode,
 };
 
 use crate::support::{
@@ -103,6 +104,8 @@ pub enum Commands {
     Info(InfoArgs),
     /// Manage configuration
     Config(ConfigArgs),
+    /// Manage the task store
+    Store(StoreArgs),
     /// Manage ED2K servers
     Ed2k(Ed2kArgs),
     /// Check config, directories, proxy and provider credentials
@@ -371,6 +374,39 @@ pub struct RunArgs {
     /// Exit when the queue is empty instead of waiting for new tasks
     #[arg(long)]
     pub once: bool,
+
+    /// Reload config.toml when it changes between scheduling batches
+    #[arg(long)]
+    pub reload_on_change: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct StoreArgs {
+    #[command(subcommand)]
+    pub command: StoreCmd,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum StoreCmd {
+    /// Copy tasks and resume manifests to the other store
+    Migrate(MigrateArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct MigrateArgs {
+    /// Destination store
+    #[arg(long, value_name = "sidecar|sqlite", value_parser = parse_store_kind)]
+    pub to: TaskStoreKind,
+
+    /// Delete tasks from the source store after a successful copy
+    #[arg(long)]
+    pub remove_source: bool,
+}
+
+fn parse_store_kind(value: &str) -> std::result::Result<TaskStoreKind, String> {
+    value
+        .parse::<TaskStoreKind>()
+        .map_err(|error| error.to_string())
 }
 
 #[derive(Args, Debug)]

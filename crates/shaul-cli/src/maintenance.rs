@@ -4,11 +4,11 @@ use std::time::Duration;
 
 use serde::Serialize;
 use shaul::{
-    Config, ContentCache, Error, ProxySetting, Result, TaskState, hf_token_available,
-    modelscope_credentials_available, part_path, validate_relative_path,
+    Config, ContentCache, Error, ProxySetting, Result, TaskState, TaskStoreKind,
+    hf_token_available, modelscope_credentials_available, part_path, validate_relative_path,
 };
 
-use crate::args::CleanArgs;
+use crate::args::{CleanArgs, MigrateArgs, StoreArgs, StoreCmd};
 
 const STREAM_TEMP_DIR_KEYS: [&str; 4] = [
     "hls.temp_dir",
@@ -156,6 +156,58 @@ pub async fn command_doctor(config: &Config, config_path: &Path, json: bool) -> 
         Ok(())
     } else {
         Err(Error::Other(format!("doctor found {errors} problem(s)")))
+    }
+}
+
+/// Task store maintenance commands.
+pub async fn command_store(config: &Config, args: StoreArgs) -> Result<()> {
+    match args.command {
+        StoreCmd::Migrate(args) => command_store_migrate(config, args).await,
+    }
+}
+
+async fn command_store_migrate(config: &Config, args: MigrateArgs) -> Result<()> {
+    let source_kind = match args.to {
+        TaskStoreKind::Sidecar => TaskStoreKind::Sqlite,
+        TaskStoreKind::Sqlite => TaskStoreKind::Sidecar,
+    };
+    let source = crate::support::open_store_kind(config, source_kind)?;
+    let destination = crate::support::open_store_kind(config, args.to)?;
+    let migrated = shaul::migrate_tasks(source.as_ref(), destination.as_ref()).await?;
+    let removed = if args.remove_source {
+        let tasks = source.list().await?;
+        let mut removed = 0;
+        for task in tasks {
+            source.delete(task.id).await?;
+            removed += 1;
+        }
+        removed
+    } else {
+        0
+    };
+    let suffix = if args.remove_source {
+        format!("; removed {removed} source task(s)")
+    } else {
+        String::new()
+    };
+    println!(
+        "migrated {migrated} task(s) from {} to {}{suffix}",
+        store_name(source_kind),
+        store_name(args.to)
+    );
+    if config.store != Some(args.to) {
+        println!(
+            "set store = \"{}\" to use the destination store",
+            store_name(args.to)
+        );
+    }
+    Ok(())
+}
+
+fn store_name(kind: TaskStoreKind) -> &'static str {
+    match kind {
+        TaskStoreKind::Sidecar => "sidecar",
+        TaskStoreKind::Sqlite => "sqlite",
     }
 }
 

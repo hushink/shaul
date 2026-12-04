@@ -18,9 +18,19 @@ $ cargo install shaul-cli
 $ cargo install shaul-cli --features sqlite
 ```
 
-The `sqlite` feature makes the CLI persist tasks in
-`<state_dir>/tasks.sqlite3` through `SqliteTaskStore` instead of JSON
-sidecars. Both stores share the same queue semantics and cross-process locks.
+The `sqlite` feature compiles `SqliteTaskStore` and makes it the default
+(`<state_dir>/tasks.sqlite3`). Both stores share the same queue semantics and
+cross-process locks. On a build with the feature you can switch stores at run
+time:
+
+```console
+$ shaul config set store sqlite     # or "sidecar"; also SHAUL_STORE
+$ shaul store migrate --to sqlite   # copy tasks and resume manifests
+```
+
+`shaul run --reload-on-change` applies config.toml edits between scheduling
+batches without interrupting running transfers. On Unix, `kill -HUP <pid>`
+triggers the same reload.
 
 Prebuilt archives and installers for Linux (x86_64/aarch64), macOS
 (x86_64/aarch64) and Windows (x86_64) are attached to the

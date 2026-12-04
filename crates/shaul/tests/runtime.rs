@@ -160,14 +160,88 @@ async fn reload_keeps_the_store_and_event_subscribers() {
         task_id: None,
         message: "after reload".to_string(),
     });
-    let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
-        .await
-        .expect("the pre-reload subscriber must survive the swap")
-        .unwrap();
+    let event = loop {
+        let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .expect("the pre-reload subscriber must survive the swap")
+            .unwrap();
+        if matches!(event.kind, EventKind::Warning { .. }) {
+            break event;
+        }
+    };
     match event.kind {
         EventKind::Warning { message, .. } => assert_eq!(message, "after reload"),
         other => panic!("unexpected event: {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn reload_is_shared_by_clones_and_reports_a_generation() {
+    let base = tempfile::tempdir().unwrap();
+    let config = config(base.path());
+    let runtime = DownloadRuntime::new(config.clone()).unwrap();
+    let mut events = runtime.engine().subscribe();
+
+    let clone = runtime.clone();
+    let mut updated = config.clone();
+    updated.network.timeout_secs = 7;
+    clone.reload(updated).await.unwrap();
+
+    assert_eq!(runtime.generation(), 1);
+    assert_eq!(runtime.engine().config().network.timeout_secs, 7);
+
+    let mut reloaded = false;
+    for _ in 0..4 {
+        let Ok(Ok(event)) = tokio::time::timeout(Duration::from_secs(1), events.recv()).await
+        else {
+            break;
+        };
+        if let EventKind::ConfigReloaded { generation } = event.kind {
+            assert_eq!(generation, 1);
+            reloaded = true;
+            break;
+        }
+    }
+    assert!(reloaded, "ConfigReloaded event was not emitted");
+}
+
+#[tokio::test]
+async fn reload_when_idle_waits_for_running_tasks() {
+    let base = tempfile::tempdir().unwrap();
+    let config = config(base.path());
+    let runtime = DownloadRuntime::new(config.clone()).unwrap();
+    let mut task = Task::new(
+        Link::new("https://example.com/file").unwrap(),
+        base.path().join("output"),
+        TaskOptions::default(),
+    );
+    task.state = TaskState::Running;
+    runtime.store().save(&task).await.unwrap();
+
+    let store = Arc::clone(runtime.store());
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        store
+            .update(
+                task.id,
+                Box::new(|task| {
+                    task.state = TaskState::Paused;
+                    Ok(())
+                }),
+            )
+            .await
+            .unwrap();
+    });
+
+    let mut updated = config.clone();
+    updated.network.timeout_secs = 9;
+    runtime
+        .reload_when_idle(updated, Duration::from_secs(2))
+        .await
+        .unwrap();
+
+    assert_eq!(runtime.generation(), 1);
+    assert_eq!(runtime.engine().config().network.timeout_secs, 9);
 }
 
 #[tokio::test]

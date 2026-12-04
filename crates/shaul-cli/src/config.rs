@@ -11,7 +11,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use shaul::{
     BtConfig, Config, DownloadConfig, Ed2kConfig, Error, Header, HubConfig, NetworkConfig, Result,
-    parse_bytes, parse_verify_mode, shaul_home, verify_mode_str,
+    TaskStoreKind, parse_bytes, parse_verify_mode, shaul_home, verify_mode_str,
 };
 
 /// Resolve the configuration path from an explicit argument, `SHAUL_CONFIG`,
@@ -43,6 +43,21 @@ pub fn load(explicit: Option<&Path>) -> Result<(Config, PathBuf)> {
         apply_file(&mut config, &path)?;
     }
     Ok((config, path))
+}
+
+/// Modification time of the config file, if it exists.
+pub fn modified(path: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
+/// Whether `path`'s modification time differs from `last`, updating `last`.
+pub fn changed(path: &Path, last: &mut Option<std::time::SystemTime>) -> bool {
+    let current = modified(path);
+    if current == *last {
+        return false;
+    }
+    *last = current;
+    current.is_some()
 }
 
 /// Load only defaults + file. Used by `config set` so environment values are
@@ -175,6 +190,9 @@ pub fn apply_env(config: &mut Config) -> Result<()> {
     }
     if let Some(value) = env("SHAUL_STATE_DIR") {
         config.state_dir = Some(PathBuf::from(value));
+    }
+    if let Some(value) = env("SHAUL_STORE") {
+        config.store = Some(value.parse::<TaskStoreKind>()?);
     }
     if let Some(value) = env_parse::<u64>("SHAUL_TIMEOUT_SECS")? {
         config.network.timeout_secs = value;
@@ -446,6 +464,14 @@ pub fn get_value(config: &Config, key: &str) -> Result<String> {
             .as_ref()
             .map(|path| path.display().to_string())
             .unwrap_or_default(),
+        "store" => config
+            .store
+            .map(|store| match store {
+                TaskStoreKind::Sidecar => "sidecar",
+                TaskStoreKind::Sqlite => "sqlite",
+            })
+            .unwrap_or("")
+            .to_string(),
         _ if key.starts_with("headers.") => {
             let name = &key["headers.".len()..];
             config.headers.get(name).cloned().unwrap_or_default()
@@ -636,6 +662,13 @@ pub fn set_value(config: &mut Config, key: &str, value: &str) -> Result<()> {
                 Some(PathBuf::from(value))
             }
         }
+        "store" => {
+            config.store = if value.trim().is_empty() {
+                None
+            } else {
+                Some(value.parse::<TaskStoreKind>()?)
+            }
+        }
         _ if key.starts_with("headers.") => {
             let name = key["headers.".len()..].to_string();
             Header::new(&name, value)?;
@@ -665,6 +698,8 @@ pub struct ConfigView<'a> {
     pub ed2k: &'a Ed2kConfig,
     /// Sidecar state directory.
     pub state_dir: &'a Option<PathBuf>,
+    /// Selected task store.
+    pub store: &'a Option<TaskStoreKind>,
     /// Default request headers.
     pub headers: &'a BTreeMap<String, String>,
 }
@@ -678,6 +713,7 @@ pub fn config_view(config: &Config) -> ConfigView<'_> {
         bt: &config.bt,
         ed2k: &config.ed2k,
         state_dir: &config.state_dir,
+        store: &config.store,
         headers: &config.headers,
     }
 }
@@ -702,6 +738,8 @@ struct PartialConfig {
     ed2k: Option<PartialEd2k>,
     #[serde(default)]
     state_dir: Option<PathBuf>,
+    #[serde(default)]
+    store: Option<TaskStoreKind>,
     #[serde(default)]
     headers: Option<BTreeMap<String, String>>,
 }
@@ -1049,6 +1087,9 @@ impl PartialConfig {
         if let Some(value) = self.state_dir {
             config.state_dir = non_empty_path(value);
         }
+        if let Some(value) = self.store {
+            config.store = Some(value);
+        }
         if let Some(headers) = self.headers {
             for (name, value) in headers {
                 Header::new(&name, &value)?;
@@ -1148,6 +1189,40 @@ mod tests {
         let partial: PartialConfig = toml::from_str("[download]\nconnections = 11\n").unwrap();
         partial.apply(&mut config).unwrap();
         assert_eq!(config.download.connections, 11);
+    }
+
+    #[test]
+    fn store_selection_round_trips_through_the_file_layer() {
+        let mut config = Config::default();
+        let partial: PartialConfig = toml::from_str("store = \"sqlite\"\n").unwrap();
+        partial.apply(&mut config).unwrap();
+        assert_eq!(config.store, Some(TaskStoreKind::Sqlite));
+        assert_eq!(get_value(&config, "store").unwrap(), "sqlite");
+        set_value(&mut config, "store", "sidecar").unwrap();
+        assert_eq!(config.store, Some(TaskStoreKind::Sidecar));
+        set_value(&mut config, "store", "").unwrap();
+        assert_eq!(config.store, None);
+        assert!(set_value(&mut config, "store", "memory").is_err());
+    }
+
+    #[test]
+    fn detects_config_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut last = modified(&path);
+        assert!(last.is_none());
+        assert!(!changed(&path, &mut last));
+
+        std::fs::write(&path, "store = \"sidecar\"\n").unwrap();
+        assert!(changed(&path, &mut last));
+        assert!(!changed(&path, &mut last));
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&path, "store = \"sqlite\"\n").unwrap();
+        assert!(changed(&path, &mut last));
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(!changed(&path, &mut last));
     }
 
     #[test]

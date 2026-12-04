@@ -18,14 +18,18 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use tokio::sync::Mutex as AsyncMutex;
 
 #[cfg(feature = "bt")]
 pub use shaul_bt::{
     BT_PROTOCOL, BitTorrentSource, BtBackend, BtConfig, BtConfigBuilder, TorrentParser,
 };
 pub mod config;
-pub use config::{Config, ConfigBuilder};
+pub use config::{Config, ConfigBuilder, TaskStoreKind};
 pub use shaul_core::*;
 #[cfg(feature = "dash")]
 pub use shaul_dash::{DashBackend, DashClient, DashParser};
@@ -119,8 +123,39 @@ pub fn default_router(config: &Config) -> Result<Router> {
 
 fn default_parts(config: &Config) -> Result<(Router, Arc<dyn TaskStore>)> {
     let router = default_router(config)?;
-    let store: Arc<dyn TaskStore> = Arc::new(FileTaskStore::new(config.state_dir()?)?);
-    Ok((router, store))
+    Ok((router, default_task_store(config)?))
+}
+
+/// Opens the task store selected by [`Config::store`], defaulting to JSON
+/// sidecars. Selecting `Sqlite` without the `sqlite` feature is an error.
+pub fn default_task_store(config: &Config) -> Result<Arc<dyn TaskStore>> {
+    match config.store.unwrap_or(TaskStoreKind::Sidecar) {
+        TaskStoreKind::Sidecar => Ok(Arc::new(FileTaskStore::new(config.state_dir()?)?)),
+        TaskStoreKind::Sqlite => sqlite_task_store(config),
+    }
+}
+
+#[cfg(feature = "sqlite")]
+fn sqlite_task_store(config: &Config) -> Result<Arc<dyn TaskStore>> {
+    Ok(Arc::new(SqliteTaskStore::open(config.state_dir()?)?))
+}
+
+#[cfg(not(feature = "sqlite"))]
+fn sqlite_task_store(_config: &Config) -> Result<Arc<dyn TaskStore>> {
+    Err(Error::Config(
+        "the sqlite task store requires the `sqlite` feature".to_string(),
+    ))
+}
+
+/// Copies every task, including its resume manifest, from `source` to
+/// `destination`. The source store is left untouched.
+pub async fn migrate_tasks(source: &dyn TaskStore, destination: &dyn TaskStore) -> Result<usize> {
+    let tasks = source.list().await?;
+    let count = tasks.len();
+    for task in tasks {
+        destination.save(&task).await?;
+    }
+    Ok(count)
 }
 
 /// Build the default engine (enabled protocol backends + sidecar store).
@@ -170,17 +205,25 @@ pub fn default_blocking_engine_with_store(
 /// while any task is `Running` so an in-flight transfer is never left without
 /// pause/cancel control. Call [`DownloadRuntime::engine`] for each operation
 /// instead of caching the returned handle across a reload.
+#[derive(Clone)]
 pub struct DownloadRuntime {
+    inner: Arc<RuntimeInner>,
+}
+
+struct RuntimeInner {
     engine: RwLock<Arc<DownloadEngine>>,
     store: Arc<dyn TaskStore>,
     events: EventSink,
     config: RwLock<Config>,
+    generation: AtomicU64,
+    reload_lock: AsyncMutex<()>,
 }
 
 impl DownloadRuntime {
-    /// Builds a runtime over the default JSON sidecar store.
+    /// Builds a runtime over the store selected by `config.store` (JSON
+    /// sidecars by default).
     pub fn new(config: Config) -> Result<Self> {
-        let store: Arc<dyn TaskStore> = Arc::new(FileTaskStore::new(config.state_dir()?)?);
+        let store = default_task_store(&config)?;
         Self::with_store(config, store)
     }
 
@@ -190,16 +233,21 @@ impl DownloadRuntime {
         let (events, _) = EventSink::channel(4096);
         let engine = build_runtime_engine(&config, store.clone(), events.clone())?;
         Ok(Self {
-            engine: RwLock::new(Arc::new(engine)),
-            store,
-            events,
-            config: RwLock::new(config),
+            inner: Arc::new(RuntimeInner {
+                engine: RwLock::new(Arc::new(engine)),
+                store,
+                events,
+                config: RwLock::new(config),
+                generation: AtomicU64::new(0),
+                reload_lock: AsyncMutex::new(()),
+            }),
         })
     }
 
     /// Returns the engine currently in effect.
     pub fn engine(&self) -> Arc<DownloadEngine> {
-        self.engine
+        self.inner
+            .engine
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
@@ -207,15 +255,21 @@ impl DownloadRuntime {
 
     /// Returns the task store shared by every engine generation.
     pub fn store(&self) -> &Arc<dyn TaskStore> {
-        &self.store
+        &self.inner.store
     }
 
     /// Returns a copy of the configuration currently in effect.
     pub fn config(&self) -> Config {
-        self.config
+        self.inner
+            .config
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    /// Number of successful reloads applied since construction.
+    pub fn generation(&self) -> u64 {
+        self.inner.generation.load(Ordering::SeqCst)
     }
 
     /// Rebuilds the router and backends with `config`.
@@ -226,8 +280,10 @@ impl DownloadRuntime {
     /// stored metadata and resume manifests; the next run resolves its
     /// options against the new configuration.
     pub async fn reload(&self, config: Config) -> Result<()> {
+        let _guard = self.inner.reload_lock.lock().await;
         let router = default_router(&config)?;
         let running = self
+            .inner
             .store
             .list()
             .await?
@@ -240,28 +296,58 @@ impl DownloadRuntime {
         }
         let mut engine = DownloadEngine::new_with_events(
             Arc::new(router),
-            self.store.clone(),
+            self.inner.store.clone(),
             config.core.clone(),
-            self.events.clone(),
+            self.inner.events.clone(),
         );
         {
-            let current = self
-                .engine
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone();
+            let current = self.engine();
             engine.set_telemetry(current.telemetry().clone());
             engine.set_finalizers(current.finalizers().clone());
         }
+        let generation = self.inner.generation.fetch_add(1, Ordering::SeqCst) + 1;
         *self
+            .inner
             .engine
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(engine);
         *self
+            .inner
             .config
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = config;
+        self.inner
+            .events
+            .emit(EventKind::ConfigReloaded { generation });
         Ok(())
+    }
+
+    /// Waits until no task is `Running`, then applies `config`.
+    ///
+    /// Returns an error when `timeout` elapses first. Use this from a
+    /// long-running worker that wants to apply saved settings without
+    /// interrupting an in-flight transfer.
+    pub async fn reload_when_idle(&self, config: Config, timeout: Duration) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let running = self
+                .inner
+                .store
+                .list()
+                .await?
+                .into_iter()
+                .any(|task| task.state == TaskState::Running);
+            if !running {
+                return self.reload(config).await;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Error::Other(
+                    "timed out waiting for running tasks before reloading the configuration"
+                        .to_string(),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
     }
 }
 

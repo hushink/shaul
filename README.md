@@ -357,9 +357,11 @@ HTTPS URLs also accept `/tree/<rev>`, `/blob/<rev>/<path>` and
 ### Queue and automation
 
 - Persistent task store (JSON sidecars by default, optional SQLite) with
-  pause, resume and cancel across processes.
+  pause, resume and cancel across processes; `shaul store migrate` moves an
+  existing queue between the two representations.
 - Reloadable runtime configuration (`DownloadRuntime`): rebuilds every backend
-  while preserving the queue, resume manifests and event subscribers.
+  while preserving the queue, resume manifests and event subscribers. The CLI
+  applies config edits between batches with `--reload-on-change` (or SIGHUP).
 - Batch queue control: `pause`/`resume`/`cancel` accept multiple ids or
   `--all`, and `list --status` filters by state.
 - Priority scheduling and jittered retries with typed retry events.

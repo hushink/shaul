@@ -2,11 +2,9 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-#[cfg(not(feature = "sqlite"))]
-use shaul::SidecarStore;
 use shaul::{
-    Auth, Checksum, Config, DownloadEngine, Error, Header, Link, Result, TaskId, TaskState,
-    TaskStore,
+    Auth, Checksum, Config, DownloadEngine, Error, FileTaskStore, Header, Link, Result, TaskId,
+    TaskState, TaskStore, TaskStoreKind,
 };
 use uuid::Uuid;
 
@@ -172,17 +170,41 @@ pub async fn resolve_task_id(engine: &DownloadEngine, value: &str) -> Result<Tas
     }
 }
 
-/// Opens the task store selected at build time: the built-in SQLite store
-/// when the `sqlite` feature is enabled, JSON sidecars otherwise.
+/// Opens the task store selected by `config.store` or, when unset, by the
+/// build: SQLite when the `sqlite` feature is enabled, JSON sidecars
+/// otherwise.
 pub fn open_store(config: &Config) -> Result<Arc<dyn TaskStore>> {
-    let dir = config.state_dir()?;
+    open_store_kind(config, config.store.unwrap_or_else(default_store_kind))
+}
+
+/// Opens a specific task store regardless of `config.store`.
+pub fn open_store_kind(config: &Config, kind: TaskStoreKind) -> Result<Arc<dyn TaskStore>> {
+    match kind {
+        TaskStoreKind::Sidecar => Ok(Arc::new(FileTaskStore::new(config.state_dir()?)?)),
+        TaskStoreKind::Sqlite => open_sqlite(config),
+    }
+}
+
+#[cfg(feature = "sqlite")]
+fn open_sqlite(config: &Config) -> Result<Arc<dyn TaskStore>> {
+    Ok(Arc::new(shaul::SqliteTaskStore::open(config.state_dir()?)?))
+}
+
+#[cfg(not(feature = "sqlite"))]
+fn open_sqlite(_config: &Config) -> Result<Arc<dyn TaskStore>> {
+    Err(Error::Config(
+        "the sqlite task store requires the `sqlite` feature".to_string(),
+    ))
+}
+
+fn default_store_kind() -> TaskStoreKind {
     #[cfg(feature = "sqlite")]
     {
-        Ok(Arc::new(shaul::SqliteTaskStore::open(dir)?))
+        TaskStoreKind::Sqlite
     }
     #[cfg(not(feature = "sqlite"))]
     {
-        Ok(Arc::new(SidecarStore::new(dir)?))
+        TaskStoreKind::Sidecar
     }
 }
 

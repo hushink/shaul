@@ -6,13 +6,38 @@
 
 use std::ops::{Deref, DerefMut};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 #[cfg(feature = "bt")]
 use shaul_bt::BtConfig;
 use shaul_core::{CoreConfig, DownloadConfig, NetworkConfig};
 #[cfg(feature = "ed2k")]
 use shaul_ed2k::Ed2kConfig;
 use shaul_hub::HubConfig;
+
+/// Backing store for the persistent task queue.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStoreKind {
+    /// One JSON sidecar per task.
+    #[default]
+    Sidecar,
+    /// A single SQLite database (`tasks.sqlite3` under the state directory).
+    Sqlite,
+}
+
+impl std::str::FromStr for TaskStoreKind {
+    type Err = shaul_core::Error;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "sidecar" | "file" => Ok(Self::Sidecar),
+            "sqlite" => Ok(Self::Sqlite),
+            other => Err(shaul_core::Error::Config(format!(
+                "unknown task store: {other} (use sidecar or sqlite)"
+            ))),
+        }
+    }
+}
 
 /// Configuration for the default engine and backend assembly.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -22,6 +47,10 @@ pub struct Config {
     /// Shared runtime configuration used by the engine and all backends.
     #[serde(flatten)]
     pub core: CoreConfig,
+    /// Task store selected by the default assembly and the CLI. `None` keeps
+    /// the JSON sidecar store.
+    #[serde(default)]
+    pub store: Option<TaskStoreKind>,
     /// Hub provider cache and endpoint settings.
     pub hub: HubConfig,
     /// BitTorrent backend settings.
@@ -84,6 +113,12 @@ impl ConfigBuilder {
     /// Sets the sidecar state directory.
     pub fn state_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
         self.config.core.state_dir = Some(dir.into());
+        self
+    }
+
+    /// Selects the task store used by the default assembly.
+    pub fn store(mut self, store: TaskStoreKind) -> Self {
+        self.config.store = Some(store);
         self
     }
 
@@ -163,6 +198,21 @@ mod tests {
             .ed2k(Ed2kConfig::builder().servers(["1.2.3.4:4661"]).build())
             .build();
         assert_eq!(config.ed2k.servers, vec!["1.2.3.4:4661".to_string()]);
+    }
+
+    #[test]
+    fn parses_task_store_selection() {
+        let config: Config = toml::from_str("store = \"sqlite\"").unwrap();
+        assert_eq!(config.store, Some(TaskStoreKind::Sqlite));
+        assert_eq!(
+            "sidecar".parse::<TaskStoreKind>().unwrap(),
+            TaskStoreKind::Sidecar
+        );
+        assert_eq!(
+            "file".parse::<TaskStoreKind>().unwrap(),
+            TaskStoreKind::Sidecar
+        );
+        assert!("memory".parse::<TaskStoreKind>().is_err());
     }
 
     #[test]
