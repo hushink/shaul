@@ -23,6 +23,7 @@ Link -> LinkParser -> Resource -> Router -> DownloadBackend
 - `LinkParser` 与 `DownloadBackend` 扩展 trait
 - 任务存储：JSON sidecar（`FileTaskStore`）与可选的 SQLite 存储
   （`SqliteTaskStore`，`sqlite` feature），原子写入与跨进程运行锁
+- `ConfigCell` 运行时配置快照，后端可按操作读取最新值
 - 续传 manifest、validator 与陈旧任务恢复
 - 分片区间计算与 SHA-256/SHA-512/SHA-1/MD5 校验
 - 安全的相对路径处理，以及压缩包识别/解压

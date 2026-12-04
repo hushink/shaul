@@ -192,7 +192,7 @@ impl HubBackend {
         } else {
             spec.revision.as_str()
         };
-        let mut url = self.client.hf_endpoint().clone();
+        let mut url = self.client.live_hf_endpoint();
         {
             let mut segments = url
                 .path_segments_mut()

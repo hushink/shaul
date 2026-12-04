@@ -377,12 +377,16 @@ async fn main() -> shaul::Result<()> {
 }
 ```
 
-调用 `reload` 前需要先暂停运行中的任务；只要有任务处于 `Running`，runtime 会
-拒绝重载，以保证在途传输仍然可以被 pause/cancel。`reload_when_idle(config,
-timeout)` 会等待运行中任务结束而不是直接失败。runtime 可廉价克隆，所有克隆
-共享当前引擎、事件流与配置；`generation()` 统计成功重载次数，每次重载都会
-发出 `EventKind::ConfigReloaded`。启用 `sqlite` feature 时，`Config::store`
-可为默认装配选择 SQLite 存储。
+大部分配置（HTTP、Hub、HLS、DASH、FTP、ED2K 以及共享的引擎默认项）从
+[`ConfigCell`](shaul_core::ConfigCell) 快照读取，会作用于新的操作而无需替换
+引擎；运行中的传输继续使用自己的快照，pause/cancel 不会失效。BitTorrent 的
+session 级设置以及 Hub 的 provider-cache/Xet 开关需要重建 Router，因此只要有
+任务处于 `Running` 就会拒绝重载；`reload_when_idle(config, timeout)` 会等待
+运行中任务结束而不是直接失败。任务级 `TaskOptions` 始终优先于新的全局默认值。
+
+runtime 可廉价克隆，所有克隆共享当前引擎、事件流与配置；`generation()` 统计
+成功重载次数，每次重载都会发出 `EventKind::ConfigReloaded`。启用 `sqlite`
+feature 时，`Config::store` 可为默认装配选择 SQLite 存储。
 
 ## 校验、解压与内容缓存
 

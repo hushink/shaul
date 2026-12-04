@@ -18,7 +18,6 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -30,6 +29,8 @@ pub use shaul_bt::{
 };
 pub mod config;
 pub use config::{Config, ConfigBuilder, TaskStoreKind};
+pub mod runtime;
+pub use runtime::RuntimeConfig;
 pub use shaul_core::*;
 #[cfg(feature = "dash")]
 pub use shaul_dash::{DashBackend, DashClient, DashParser};
@@ -49,12 +50,23 @@ pub use shaul_hub::{
 /// enabled) are registered first, then Hub parsers/backends, then FTP, HLS and
 /// DASH (when enabled), then the direct HTTP fallback.
 pub fn default_router(config: &Config) -> Result<Router> {
-    let core = &config.core;
-    let client = Arc::new(HubClient::new(core, &config.hub)?);
+    let cells = RuntimeConfig::new(config.clone());
+    default_router_with_config(config, &cells)
+}
+
+/// Build the default router with shared runtime configuration cells.
+///
+/// HTTP, Hub, HLS, DASH, FTP and ED2K backends read their configuration from
+/// `cells` on each operation; BitTorrent session settings are captured from
+/// `config` and require the runtime to rebuild the router.
+pub fn default_router_with_config(config: &Config, cells: &RuntimeConfig) -> Result<Router> {
+    let core = cells.core().clone();
+    let hub = cells.hub().clone();
+    let client = Arc::new(HubClient::with_config_cells(core.clone(), hub)?);
     #[cfg(feature = "hls")]
-    let hls_client = Arc::new(HlsClient::new(core)?);
+    let hls_client = Arc::new(HlsClient::with_config_cell(core.clone())?);
     #[cfg(feature = "dash")]
-    let dash_client = Arc::new(DashClient::new(core)?);
+    let dash_client = Arc::new(DashClient::with_config_cell(core.clone())?);
     let mut parsers = ParserRegistry::new();
     #[cfg(feature = "bt")]
     parsers.register(Arc::new(TorrentParser));
@@ -72,23 +84,19 @@ pub fn default_router(config: &Config) -> Result<Router> {
 
     #[cfg(feature = "bt")]
     let bt_backend: Option<Arc<dyn DownloadBackend>> =
-        Some(Arc::new(BtBackend::new(core, &config.bt)?));
+        Some(Arc::new(BtBackend::new(&config.core, &config.bt)?));
     #[cfg(not(feature = "bt"))]
     let bt_backend: Option<Arc<dyn DownloadBackend>> = None;
     #[cfg(feature = "ed2k")]
-    let ed2k_backend: Option<Arc<dyn DownloadBackend>> =
-        Some(shaul_core::backend_arc(Ed2kBackend::new(&config.ed2k)));
+    let ed2k_backend: Option<Arc<dyn DownloadBackend>> = Some(shaul_core::backend_arc(
+        Ed2kBackend::with_config_cell(cells.ed2k().clone()),
+    ));
     #[cfg(not(feature = "ed2k"))]
     let ed2k_backend: Option<Arc<dyn DownloadBackend>> = None;
-    let http = HttpBackend::new(core)?;
+    let http = HttpBackend::with_config_cell(core.clone())?;
     #[cfg(feature = "ftp")]
-    let ftp_backend: Option<Arc<dyn DownloadBackend>> = {
-        let mut backend = FtpBackend::new();
-        if let Some(ca) = &core.network.ca_certificate {
-            backend = backend.with_ca_certificate(ca);
-        }
-        Some(Arc::new(backend) as Arc<dyn DownloadBackend>)
-    };
+    let ftp_backend: Option<Arc<dyn DownloadBackend>> =
+        Some(Arc::new(FtpBackend::with_config_cell(core)) as Arc<dyn DownloadBackend>);
     #[cfg(not(feature = "ftp"))]
     let ftp_backend: Option<Arc<dyn DownloadBackend>> = None;
     #[cfg(feature = "hls")]
@@ -214,8 +222,7 @@ struct RuntimeInner {
     engine: RwLock<Arc<DownloadEngine>>,
     store: Arc<dyn TaskStore>,
     events: EventSink,
-    config: RwLock<Config>,
-    generation: AtomicU64,
+    cells: Arc<RuntimeConfig>,
     reload_lock: AsyncMutex<()>,
 }
 
@@ -231,14 +238,14 @@ impl DownloadRuntime {
     /// `SqliteTaskStore` when the `sqlite` feature is enabled.
     pub fn with_store(config: Config, store: Arc<dyn TaskStore>) -> Result<Self> {
         let (events, _) = EventSink::channel(4096);
-        let engine = build_runtime_engine(&config, store.clone(), events.clone())?;
+        let cells = Arc::new(RuntimeConfig::new(config.clone()));
+        let engine = build_runtime_engine(&config, store.clone(), events.clone(), &cells)?;
         Ok(Self {
             inner: Arc::new(RuntimeInner {
                 engine: RwLock::new(Arc::new(engine)),
                 store,
                 events,
-                config: RwLock::new(config),
-                generation: AtomicU64::new(0),
+                cells,
                 reload_lock: AsyncMutex::new(()),
             }),
         })
@@ -260,28 +267,30 @@ impl DownloadRuntime {
 
     /// Returns a copy of the configuration currently in effect.
     pub fn config(&self) -> Config {
-        self.inner
-            .config
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        self.inner.cells.config()
     }
 
     /// Number of successful reloads applied since construction.
     pub fn generation(&self) -> u64 {
-        self.inner.generation.load(Ordering::SeqCst)
+        self.inner.cells.generation()
     }
 
-    /// Rebuilds the router and backends with `config`.
+    /// Applies `config` to the shared runtime cells.
     ///
-    /// The new configuration is validated and every backend is constructed
-    /// before the current engine is replaced, so a failed reload leaves the
-    /// runtime unchanged. Tasks in `Pending` or `Paused` state keep their
-    /// stored metadata and resume manifests; the next run resolves its
-    /// options against the new configuration.
+    /// HTTP, Hub, HLS, DASH, FTP and ED2K backends pick up the new values on
+    /// their next operation, so running transfers keep their snapshot and the
+    /// engine is not replaced. BitTorrent session settings (and the Hub
+    /// provider-cache/Xet switches) require the router to be rebuilt: in that
+    /// case the reload is rejected while a task is `Running`, and the engine is
+    /// replaced only after the new backends have been constructed
+    /// successfully.
+    ///
+    /// Task-level [`TaskOptions`] always take precedence over the new global
+    /// defaults; reloads never modify stored tasks or resume manifests.
     pub async fn reload(&self, config: Config) -> Result<()> {
         let _guard = self.inner.reload_lock.lock().await;
-        let router = default_router(&config)?;
+        let previous = self.inner.cells.config();
+        let restart_required = restart_required(&previous, &config);
         let running = self
             .inner
             .store
@@ -289,78 +298,90 @@ impl DownloadRuntime {
             .await?
             .into_iter()
             .any(|task| task.state == TaskState::Running);
-        if running {
+        if restart_required && running {
             return Err(Error::InvalidState(
-                "pause running tasks before reloading the configuration".to_string(),
+                "pause running tasks before reloading this configuration".to_string(),
             ));
         }
-        let mut engine = DownloadEngine::new_with_events(
-            Arc::new(router),
-            self.inner.store.clone(),
-            config.core.clone(),
-            self.inner.events.clone(),
-        );
-        {
-            let current = self.engine();
-            engine.set_telemetry(current.telemetry().clone());
-            engine.set_finalizers(current.finalizers().clone());
+
+        // Validate every backend before touching the live cells.
+        let validation = default_router(&config)?;
+        drop(validation);
+
+        let generation = self.inner.cells.apply(config.clone());
+        if restart_required {
+            let router = match default_router_with_config(&config, &self.inner.cells) {
+                Ok(router) => router,
+                Err(error) => {
+                    self.inner.cells.apply(previous);
+                    return Err(error);
+                }
+            };
+            let mut engine = DownloadEngine::new_with_events(
+                Arc::new(router),
+                self.inner.store.clone(),
+                config.core.clone(),
+                self.inner.events.clone(),
+            )
+            .with_config_cell(self.inner.cells.core().clone());
+            {
+                let current = self.engine();
+                engine.set_telemetry(current.telemetry().clone());
+                engine.set_finalizers(current.finalizers().clone());
+            }
+            *self
+                .inner
+                .engine
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(engine);
         }
-        let generation = self.inner.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        *self
-            .inner
-            .engine
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(engine);
-        *self
-            .inner
-            .config
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = config;
         self.inner
             .events
             .emit(EventKind::ConfigReloaded { generation });
         Ok(())
     }
 
-    /// Waits until no task is `Running`, then applies `config`.
+    /// Applies `config`, waiting for `Running` tasks when a session-level
+    /// change requires rebuilding the router.
     ///
-    /// Returns an error when `timeout` elapses first. Use this from a
-    /// long-running worker that wants to apply saved settings without
-    /// interrupting an in-flight transfer.
+    /// Returns an error when `timeout` elapses first.
     pub async fn reload_when_idle(&self, config: Config, timeout: Duration) -> Result<()> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            let running = self
-                .inner
-                .store
-                .list()
-                .await?
-                .into_iter()
-                .any(|task| task.state == TaskState::Running);
-            if !running {
-                return self.reload(config).await;
+            match self.reload(config.clone()).await {
+                Ok(()) => return Ok(()),
+                Err(Error::InvalidState(message)) if message.contains("running") => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(Error::Other(
+                            "timed out waiting for running tasks before reloading the configuration"
+                                .to_string(),
+                        ));
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                Err(error) => return Err(error),
             }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(Error::Other(
-                    "timed out waiting for running tasks before reloading the configuration"
-                        .to_string(),
-                ));
-            }
-            tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
+}
+
+fn restart_required(previous: &Config, next: &Config) -> bool {
+    #[cfg(feature = "bt")]
+    let bt_changed = previous.bt != next.bt;
+    #[cfg(not(feature = "bt"))]
+    let bt_changed = false;
+    bt_changed || previous.hub.use_cache != next.hub.use_cache || previous.hub.xet != next.hub.xet
 }
 
 fn build_runtime_engine(
     config: &Config,
     store: Arc<dyn TaskStore>,
     events: EventSink,
+    cells: &RuntimeConfig,
 ) -> Result<DownloadEngine> {
-    let router = default_router(config)?;
-    Ok(DownloadEngine::new_with_events(
-        Arc::new(router),
-        store,
-        config.core.clone(),
-        events,
-    ))
+    let router = default_router_with_config(config, cells)?;
+    Ok(
+        DownloadEngine::new_with_events(Arc::new(router), store, config.core.clone(), events)
+            .with_config_cell(cells.core().clone()),
+    )
 }

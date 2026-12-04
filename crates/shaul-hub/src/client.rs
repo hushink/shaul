@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use directories::BaseDirs;
@@ -8,8 +9,8 @@ use reqwest::{Client, Response};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use shaul_core::{
-    Auth, Checksum, ChecksumAlgorithm, CoreConfig, Error, Header, ProxySetting, RequestOptions,
-    Result, expand_env, sanitize_file_name, validate_relative_path,
+    Auth, Checksum, ChecksumAlgorithm, ConfigCell, ConfigSnapshot, CoreConfig, Error, Header,
+    ProxySetting, RequestOptions, Result, expand_env, sanitize_file_name, validate_relative_path,
 };
 use shaul_http::client::proxy_from_config;
 use url::Url;
@@ -55,6 +56,19 @@ pub(crate) fn xet_settings_for(core: &CoreConfig) -> XetSettings {
 /// the Hub backend.
 #[derive(Clone)]
 pub struct HubClient {
+    core: ConfigCell<CoreConfig>,
+    hub: ConfigCell<HubConfig>,
+    runtime: Arc<RwLock<Arc<HubRuntime>>>,
+    // Construction-time view used by the public accessors. Internal code
+    // reads `runtime()` so endpoints, caches and headers follow live updates.
+    hf_endpoint: Url,
+    ms_endpoint: Url,
+    hf_cache: PathBuf,
+    ms_cache: PathBuf,
+}
+
+struct HubRuntime {
+    generation: u64,
     client: Client,
     hf_endpoint: Url,
     ms_endpoint: Url,
@@ -67,9 +81,8 @@ pub struct HubClient {
     xet_settings: XetSettings,
 }
 
-impl HubClient {
-    /// Build a client from shared and Hub-specific configuration.
-    pub fn new(core: &CoreConfig, hub: &HubConfig) -> Result<Self> {
+impl HubRuntime {
+    fn build(core: &CoreConfig, hub: &HubConfig, generation: u64) -> Result<Self> {
         let mut builder = Client::builder()
             // Redirects are followed manually so credential headers can be
             // stripped when a hop crosses origins.
@@ -88,6 +101,7 @@ impl HubClient {
             .build()
             .map_err(|error| Error::Backend(format!("failed to build Hub client: {error}")))?;
         Ok(Self {
+            generation,
             client,
             hf_endpoint: parse_endpoint(&hub.hf_endpoint())?,
             ms_endpoint: parse_endpoint(&hub.modelscope_endpoint())?,
@@ -100,11 +114,105 @@ impl HubClient {
             xet_settings: xet_settings_for(core),
         })
     }
+}
+
+/// Loads core and Hub snapshots from the same generation, retrying briefly
+/// while a writer is publishing a new generation.
+fn consistent_snapshots(
+    core: &ConfigCell<CoreConfig>,
+    hub: &ConfigCell<HubConfig>,
+) -> (
+    Arc<ConfigSnapshot<CoreConfig>>,
+    Arc<ConfigSnapshot<HubConfig>>,
+) {
+    for _ in 0..64 {
+        let core_snapshot = core.load();
+        let hub_snapshot = hub.load();
+        if core_snapshot.generation == hub_snapshot.generation {
+            return (core_snapshot, hub_snapshot);
+        }
+        std::thread::yield_now();
+    }
+    (core.load(), hub.load())
+}
+
+impl HubClient {
+    /// Build a client from shared and Hub-specific configuration.
+    pub fn new(core: &CoreConfig, hub: &HubConfig) -> Result<Self> {
+        Self::with_config_cells(ConfigCell::new(core.clone()), ConfigCell::new(hub.clone()))
+    }
+
+    /// Build a client that follows `core` and `hub` as they are updated at run
+    /// time. The two cells are expected to be updated together with the same
+    /// generation.
+    ///
+    /// The [`HubClient::hf_endpoint`], [`HubClient::ms_endpoint`],
+    /// [`HubClient::hf_cache`] and [`HubClient::ms_cache`] accessors return
+    /// the construction-time view; transfers and metadata requests read the
+    /// live cells.
+    pub fn with_config_cells(
+        core: ConfigCell<CoreConfig>,
+        hub: ConfigCell<HubConfig>,
+    ) -> Result<Self> {
+        let (core_snapshot, hub_snapshot) = consistent_snapshots(&core, &hub);
+        let runtime = HubRuntime::build(
+            &core_snapshot.value,
+            &hub_snapshot.value,
+            core_snapshot.generation.max(hub_snapshot.generation),
+        )?;
+        Ok(Self {
+            hf_endpoint: runtime.hf_endpoint.clone(),
+            ms_endpoint: runtime.ms_endpoint.clone(),
+            hf_cache: runtime.hf_cache.clone(),
+            ms_cache: runtime.ms_cache.clone(),
+            runtime: Arc::new(RwLock::new(Arc::new(runtime))),
+            core,
+            hub,
+        })
+    }
+
+    fn runtime(&self) -> Arc<HubRuntime> {
+        let (core, hub) = consistent_snapshots(&self.core, &self.hub);
+        let generation = core.generation.max(hub.generation);
+        {
+            let current = self
+                .runtime
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if current.generation == generation {
+                return Arc::clone(&current);
+            }
+        }
+        match HubRuntime::build(&core.value, &hub.value, generation) {
+            Ok(rebuilt) => {
+                let rebuilt = Arc::new(rebuilt);
+                let mut guard = self
+                    .runtime
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if guard.generation >= rebuilt.generation {
+                    return Arc::clone(&guard);
+                }
+                *guard = Arc::clone(&rebuilt);
+                rebuilt
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "cannot apply the new Hub configuration; keeping the previous one"
+                );
+                self.runtime
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+            }
+        }
+    }
 
     /// Network settings Xet can honor.
     #[cfg(feature = "xet")]
     pub(crate) fn xet_settings(&self) -> XetSettings {
-        self.xet_settings
+        self.runtime().xet_settings
     }
 
     /// Configured Hugging Face endpoint.
@@ -127,10 +235,21 @@ impl HubClient {
         &self.ms_cache
     }
 
+    /// Hugging Face endpoint currently in effect.
+    pub(crate) fn live_hf_endpoint(&self) -> Url {
+        self.runtime().hf_endpoint.clone()
+    }
+
+    /// ModelScope endpoint currently in effect.
+    pub(crate) fn live_ms_endpoint(&self) -> Url {
+        self.runtime().ms_endpoint.clone()
+    }
+
     /// Global headers plus task overrides, without provider credentials.
     /// This is what gets persisted in a task sidecar.
     pub fn base_request_options(&self, request: &RequestOptions) -> Result<RequestOptions> {
-        let mut options = request.merged(&self.global_headers);
+        let global_headers = self.runtime().global_headers.clone();
+        let mut options = request.merged(&global_headers);
         // Hub metadata calls and file transfers are always GET requests.
         // Non-GET methods are a direct-HTTP-only feature.
         options.method = None;
@@ -182,9 +301,10 @@ impl HubClient {
                 }
             }
         }
+        let runtime = self.runtime();
         let endpoint = match provider {
-            HubProvider::HuggingFace => &self.hf_endpoint,
-            HubProvider::ModelScope => &self.ms_endpoint,
+            HubProvider::HuggingFace => &runtime.hf_endpoint,
+            HubProvider::ModelScope => &runtime.ms_endpoint,
         };
         if credentials_added && endpoint.scheme() == "http" {
             tracing::warn!(
@@ -203,7 +323,7 @@ impl HubClient {
         revision: &str,
         path: &str,
     ) -> Result<Url> {
-        let mut url = self.hf_endpoint.clone();
+        let mut url = self.runtime().hf_endpoint.clone();
         {
             let mut segments = url
                 .path_segments_mut()
@@ -230,7 +350,7 @@ impl HubClient {
         revision: &str,
         path: &str,
     ) -> Result<Url> {
-        let mut url = self.ms_endpoint.clone();
+        let mut url = self.runtime().ms_endpoint.clone();
         {
             let mut segments = url
                 .path_segments_mut()
@@ -285,9 +405,10 @@ impl HubClient {
             .map(sanitize_file_name)
             .collect::<Vec<_>>()
             .join("--");
+        let runtime = self.runtime();
         let root = match provider {
-            HubProvider::HuggingFace => &self.hf_cache,
-            HubProvider::ModelScope => &self.ms_cache,
+            HubProvider::HuggingFace => &runtime.hf_cache,
+            HubProvider::ModelScope => &runtime.ms_cache,
         };
         root.join(format!("{prefix}--{repo}"))
     }
@@ -300,7 +421,7 @@ impl HubClient {
         revision: &str,
         request: &RequestOptions,
     ) -> Result<Vec<HubEntry>> {
-        let mut url = self.hf_endpoint.clone();
+        let mut url = self.runtime().hf_endpoint.clone();
         {
             let mut segments = url
                 .path_segments_mut()
@@ -357,7 +478,7 @@ impl HubClient {
         revision: &str,
         request: &RequestOptions,
     ) -> Result<Vec<HubEntry>> {
-        let mut url = self.ms_endpoint.clone();
+        let mut url = self.runtime().ms_endpoint.clone();
         {
             let mut segments = url
                 .path_segments_mut()
@@ -436,6 +557,7 @@ impl HubClient {
         request: &RequestOptions,
         max_bytes: usize,
     ) -> Result<(T, Option<Url>)> {
+        let runtime = self.runtime();
         let response = self.send(url.clone(), request).await?;
         let status = response.status();
         if !status.is_success() {
@@ -445,7 +567,7 @@ impl HubClient {
                 .and_then(|value| value.to_str().ok())
                 .map(|value| format!(" ({value})"))
                 .unwrap_or_default();
-            let body = read_limited_text(response, MAX_ERROR_BODY_BYTES, self.timeout)
+            let body = read_limited_text(response, MAX_ERROR_BODY_BYTES, runtime.timeout)
                 .await
                 .unwrap_or_default();
             let snippet: String = body.chars().take(300).collect();
@@ -458,7 +580,7 @@ impl HubClient {
             .get(LINK)
             .and_then(|value| value.to_str().ok())
             .map(str::to_string);
-        let text = read_limited_text(response, max_bytes, self.timeout).await?;
+        let text = read_limited_text(response, max_bytes, runtime.timeout).await?;
         let value = serde_json::from_str(&text)
             .map_err(|error| Error::Backend(format!("Hub API returned invalid JSON: {error}")))?;
         let next = match link {
@@ -469,6 +591,7 @@ impl HubClient {
     }
 
     async fn send(&self, url: Url, request: &RequestOptions) -> Result<Response> {
+        let runtime = self.runtime();
         let mut current = url;
         let mut credentials_allowed = true;
         for _ in 0..=MAX_HUB_REDIRECTS {
@@ -477,7 +600,7 @@ impl HubClient {
             } else {
                 strip_credentials(request)
             };
-            let mut builder = self.client.get(current.clone());
+            let mut builder = runtime.client.get(current.clone());
             for header in &hop.headers {
                 let name = HeaderName::from_bytes(header.name.as_bytes())
                     .map_err(|_| Error::Config(format!("invalid header name: {}", header.name)))?;
@@ -507,8 +630,8 @@ impl HubClient {
             }
             builder = builder
                 .header(ACCEPT, "application/json")
-                .header(USER_AGENT, &self.user_agent);
-            let response = tokio::time::timeout(self.timeout, builder.send())
+                .header(USER_AGENT, &runtime.user_agent);
+            let response = tokio::time::timeout(runtime.timeout, builder.send())
                 .await
                 .map_err(|_| Error::Backend("Hub API request timed out".to_string()))?
                 .map_err(|error| {

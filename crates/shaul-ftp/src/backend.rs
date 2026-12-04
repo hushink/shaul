@@ -10,10 +10,10 @@ use async_trait::async_trait;
 use percent_encoding::percent_decode_str;
 use shaul_core::rate::RateLimiter;
 use shaul_core::{
-    Auth, BackendCapabilities, ByteRange, ContentCache, DownloadBackend, DownloadOutcome,
-    DownloadRequest, Error, EventKind, EventSink, FileOutcome, FileResume, Resource, ResourceFile,
-    ResourceKind, Result, TaskResume, Validator, VerifyMode, metrics, part_path,
-    sanitize_file_name,
+    Auth, BackendCapabilities, ByteRange, ConfigCell, ContentCache, CoreConfig, DownloadBackend,
+    DownloadOutcome, DownloadRequest, Error, EventKind, EventSink, FileOutcome, FileResume,
+    Resource, ResourceFile, ResourceKind, Result, TaskResume, Validator, VerifyMode, metrics,
+    part_path, sanitize_file_name,
 };
 use suppaftp::tokio::{AsyncRustlsConnector, AsyncRustlsFtpStream};
 use suppaftp::types::FileType;
@@ -33,23 +33,35 @@ const MAX_DIRECTORY_FILES: usize = 10_000;
 
 /// Single-stream, resumable FTP backend.
 pub struct FtpBackend {
-    ca_certificate: Option<PathBuf>,
+    config: ConfigCell<CoreConfig>,
 }
 
 impl FtpBackend {
     /// Creates an FTP backend.
     pub fn new() -> Self {
         Self {
-            ca_certificate: None,
+            config: ConfigCell::new(CoreConfig::default()),
         }
+    }
+
+    /// Build an FTP backend that follows `config` as it is updated at run
+    /// time (currently the FTPS root certificate).
+    pub fn with_config_cell(config: ConfigCell<CoreConfig>) -> Self {
+        Self { config }
     }
 
     /// Adds PEM root certificates used to verify explicit FTPS servers.
     ///
     /// Without this, FTPS uses the operating system trust store.
     pub fn with_ca_certificate(mut self, path: impl Into<PathBuf>) -> Self {
-        self.ca_certificate = Some(path.into());
+        let mut config = self.config.load().value.clone();
+        config.network.ca_certificate = Some(path.into());
+        self.config = ConfigCell::new(config);
         self
+    }
+
+    fn ca_certificate(&self) -> Option<PathBuf> {
+        self.config.load().value.network.ca_certificate.clone()
     }
 
     async fn download_directory(&self, request: DownloadRequest) -> Result<DownloadOutcome> {
@@ -77,9 +89,10 @@ impl FtpBackend {
             .map_err(|_| Error::Backend("FTP path is not valid UTF-8".to_string()))?
             .into_owned();
 
+        let ca_certificate = self.ca_certificate();
         let mut stream = connect_stream(
             &request,
-            self.ca_certificate.as_deref(),
+            ca_certificate.as_deref(),
             secure,
             implicit,
             &host,
@@ -410,9 +423,10 @@ impl DownloadBackend for FtpBackend {
         };
         let part = part_path(&final_path);
 
+        let ca_certificate = self.ca_certificate();
         let (mut stream, size, last_modified) = connect_and_probe(
             &request,
-            self.ca_certificate.as_deref(),
+            ca_certificate.as_deref(),
             secure,
             implicit,
             &host,
@@ -591,9 +605,10 @@ impl DownloadBackend for FtpBackend {
                     file_resume.normalize();
                     task_resume.files.insert(key.clone(), file_resume.clone());
                     request.checkpoint.save(&task_resume).await?;
+                    let ca_certificate = self.ca_certificate();
                     match connect_and_probe(
                         &request,
-                        self.ca_certificate.as_deref(),
+                        ca_certificate.as_deref(),
                         secure,
                         implicit,
                         &host,

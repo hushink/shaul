@@ -11,9 +11,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use shaul_core::rate::RateLimiter;
 use shaul_core::{
-    BackendCapabilities, CancellationToken, DownloadBackend, DownloadOutcome, DownloadRequest,
-    Error, EventKind, FileOutcome, ResolvedOptions, Resource, ResourceKind, Result,
-    validate_relative_path,
+    BackendCapabilities, CancellationToken, ConfigCell, ConfigSnapshot, DownloadBackend,
+    DownloadOutcome, DownloadRequest, Error, EventKind, FileOutcome, ResolvedOptions, Resource,
+    ResourceKind, Result, validate_relative_path,
 };
 use shaul_http::segment::{
     apply_conflict_policy, create_dir_all, ensure_parent, relative_path, remove_dir_all_if_exists,
@@ -97,7 +97,7 @@ impl LowIdSource {
 
 /// Download-only ED2K backend.
 pub struct Ed2kBackend {
-    config: Ed2kConfig,
+    config: ConfigCell<Ed2kConfig>,
     user_hash: [u8; 16],
     peer_slots: Arc<Semaphore>,
 }
@@ -105,44 +105,56 @@ pub struct Ed2kBackend {
 impl Ed2kBackend {
     /// Creates a backend from the global shaul configuration.
     pub fn new(config: &Ed2kConfig) -> Self {
-        let peer_limit = config.peer_limit.unwrap_or(8).max(1);
+        Self::with_config_cell(ConfigCell::new(config.clone()))
+    }
+
+    /// Creates a backend that follows `config` as it is updated at run time.
+    pub fn with_config_cell(config: ConfigCell<Ed2kConfig>) -> Self {
+        let peer_limit = config.load().value.peer_limit.unwrap_or(8).max(1);
         Self {
-            config: config.clone(),
+            config,
             user_hash: random_user_hash(),
             peer_slots: Arc::new(Semaphore::new(peer_limit)),
         }
     }
 
+    fn config(&self) -> Arc<ConfigSnapshot<Ed2kConfig>> {
+        self.config.load()
+    }
+
     fn peer_limit(&self) -> usize {
-        self.config.peer_limit.unwrap_or(8).max(1)
+        self.config().value.peer_limit.unwrap_or(8).max(1)
     }
 
     fn client_name(&self) -> String {
-        self.config
+        self.config()
+            .value
             .client_name
             .clone()
             .unwrap_or_else(|| format!("shaul/{}", env!("CARGO_PKG_VERSION")))
     }
 
     fn server_config(&self, tcp_port: u16) -> ServerSessionConfig {
+        let config = self.config();
         ServerSessionConfig {
             user_hash: self.user_hash,
             client_id: 0,
             tcp_port,
             client_name: self.client_name(),
-            connect_timeout: Duration::from_secs(self.config.connect_timeout_secs.max(1)),
-            io_timeout: Duration::from_secs(self.config.io_timeout_secs.max(1)),
+            connect_timeout: Duration::from_secs(config.value.connect_timeout_secs.max(1)),
+            io_timeout: Duration::from_secs(config.value.io_timeout_secs.max(1)),
         }
     }
 
     fn peer_config(&self, client_id: u32, tcp_port: u16) -> PeerSessionConfig {
+        let config = self.config();
         PeerSessionConfig {
             user_hash: self.user_hash,
             client_id,
             tcp_port,
             client_name: self.client_name(),
-            connect_timeout: Duration::from_secs(self.config.connect_timeout_secs.max(1)),
-            io_timeout: Duration::from_secs(self.config.io_timeout_secs.max(1)),
+            connect_timeout: Duration::from_secs(config.value.connect_timeout_secs.max(1)),
+            io_timeout: Duration::from_secs(config.value.io_timeout_secs.max(1)),
             queue_timeout: Duration::from_secs(QUEUE_TIMEOUT_SECS),
         }
     }
@@ -150,7 +162,7 @@ impl Ed2kBackend {
     /// Returns the peer's user hash when this source advertises CryptLayer
     /// support and obfuscation is enabled.
     fn obfuscation_hash(&self, source: &DirectSource) -> Option<[u8; 16]> {
-        if !self.config.obfuscation {
+        if !self.config().value.obfuscation {
             return None;
         }
         let hash = source.user_hash?;
@@ -159,9 +171,10 @@ impl Ed2kBackend {
     }
 
     fn configured_servers(&self) -> Vec<ConfiguredServer> {
+        let config = self.config();
         let mut servers = Vec::new();
         let mut seen = HashMap::new();
-        for raw in &self.config.servers {
+        for raw in &config.value.servers {
             match SocketAddr::from_str(raw.trim()) {
                 Ok(address) => {
                     if let std::collections::hash_map::Entry::Vacant(slot) = seen.entry(address) {
@@ -178,7 +191,7 @@ impl Ed2kBackend {
                 ),
             }
         }
-        if let Some(path) = &self.config.server_list {
+        if let Some(path) = &config.value.server_list {
             match read_server_met_details(path) {
                 Ok(entries) => {
                     for details in entries {
@@ -208,8 +221,9 @@ impl Ed2kBackend {
 
     /// Whether Kad would be consulted for sources.
     fn kad_configured(&self) -> bool {
-        self.config.kad
-            && (self.config.kad_nodes.is_some() || !self.config.kad_bootstrap.is_empty())
+        let config = self.config();
+        config.value.kad
+            && (config.value.kad_nodes.is_some() || !config.value.kad_bootstrap.is_empty())
     }
 
     /// Looks `metadata` up in the Kad DHT and appends any sources found.
@@ -222,7 +236,8 @@ impl Ed2kBackend {
         if !self.kad_configured() {
             return;
         }
-        let timeout = Duration::from_secs(self.config.kad_timeout_secs.max(1));
+        let config = self.config();
+        let timeout = Duration::from_secs(config.value.kad_timeout_secs.max(1));
         let mut client = match KadClient::bind(timeout).await {
             Ok(client) => client,
             Err(error) => {
@@ -230,7 +245,7 @@ impl Ed2kBackend {
                 return;
             }
         };
-        if let Some(path) = &self.config.kad_nodes {
+        if let Some(path) = &config.value.kad_nodes {
             match read_nodes_dat(path) {
                 Ok(contacts) => client.add_contacts(contacts),
                 Err(error) => tracing::warn!(
@@ -243,7 +258,7 @@ impl Ed2kBackend {
 
         let mut seeds = Vec::new();
         let mut seen_seeds = HashSet::new();
-        for raw in &self.config.kad_bootstrap {
+        for raw in &config.value.kad_bootstrap {
             match SocketAddrV4::from_str(raw.trim()) {
                 Ok(address) => {
                     if seen_seeds.insert(address) {
@@ -346,7 +361,7 @@ impl Ed2kBackend {
                     )
                 }
             }
-            if self.config.udp_source_query {
+            if self.config().value.udp_source_query {
                 match query_sources_udp(
                     server.address,
                     *metadata.hash.as_bytes(),
@@ -403,7 +418,7 @@ impl Ed2kBackend {
         }
 
         let had_low_ids = !low_sources.is_empty();
-        if !self.config.callback {
+        if !self.config().value.callback {
             low_sources.clear();
         }
         if sources.is_empty() && low_sources.is_empty() {
@@ -427,7 +442,7 @@ impl Ed2kBackend {
         metadata: &Ed2kMetadata,
         options: &ResolvedOptions,
     ) -> Result<(Vec<DirectSource>, Vec<LowIdSource>)> {
-        let obfuscated = self.config.server_obfuscation && obfuscation_port.is_some();
+        let obfuscated = self.config().value.server_obfuscation && obfuscation_port.is_some();
         let mut session = if obfuscated {
             let connect_address =
                 with_port(server, obfuscation_port.expect("checked obfuscation port"));
@@ -559,7 +574,7 @@ impl Ed2kBackend {
         };
         let mut aich_part_hashes = None;
 
-        if self.config.verify_aich
+        if self.config().value.verify_aich
             && let Some(root) = metadata.aich
         {
             let identifier = FileIdentifier {
@@ -758,7 +773,7 @@ impl Ed2kBackend {
             .await
             .map_err(|_| backend_error("ED2K peer limiter is closed".to_string()))?;
         let label = low.label();
-        let listener = CallbackListener::bind(self.config.listen_port)
+        let listener = CallbackListener::bind(self.config().value.listen_port)
             .await
             .map_err(|error| backend_error(format!("{label}: {error}")))?;
         let listen_port = listener.port();
@@ -792,7 +807,7 @@ impl Ed2kBackend {
         }
         drop(server);
 
-        let wait = Duration::from_secs(self.config.callback_timeout_secs.max(1));
+        let wait = Duration::from_secs(self.config().value.callback_timeout_secs.max(1));
         let mut session = listener
             .accept_matching(
                 low.client_id,
@@ -899,7 +914,7 @@ impl Ed2kBackend {
     }
 
     async fn verify_aich_hash(&self, path: &Path, metadata: &Ed2kMetadata) -> Result<()> {
-        if !self.config.verify_aich {
+        if !self.config().value.verify_aich {
             return Ok(());
         }
         let Some(expected) = metadata.aich else {

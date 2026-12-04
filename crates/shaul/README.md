@@ -381,9 +381,15 @@ async fn main() -> shaul::Result<()> {
 }
 ```
 
-Pause running tasks before calling `reload`; while any task is `Running` the
-runtime rejects the reload so an in-flight transfer keeps pause/cancel control.
-`reload_when_idle(config, timeout)` waits for running tasks instead of failing.
+Most settings (HTTP, Hub, HLS, DASH, FTP, ED2K and the shared engine defaults)
+are read from [`ConfigCell`](shaul_core::ConfigCell) snapshots, so they apply to
+new operations without replacing the engine; running transfers keep their
+snapshot and cannot lose pause/cancel control. BitTorrent session settings and
+the Hub provider-cache/Xet switches require rebuilding the router, so those
+reloads are rejected while a task is `Running`; `reload_when_idle(config,
+timeout)` waits for them instead of failing. Task-level `TaskOptions` always
+take precedence over the new global defaults.
+
 Runtimes are cheap to clone and share the current engine, event stream and
 configuration; `generation()` counts successful reloads, and each reload emits
 `EventKind::ConfigReloaded`. `Config::store` selects the SQLite store for the

@@ -55,14 +55,16 @@ impl LinkParser for HuggingFaceParser {
     }
 
     fn supports(&self, link: &Link) -> bool {
-        parse_hf_link(link, None, self.client.hf_endpoint())
+        let endpoint = self.client.live_hf_endpoint();
+        parse_hf_link(link, None, &endpoint)
             .ok()
             .flatten()
             .is_some()
     }
 
     async fn parse(&self, link: &Link, options: &ParseOptions) -> Result<Resource> {
-        let spec = parse_hf_link(link, options.revision.as_deref(), self.client.hf_endpoint())?
+        let endpoint = self.client.live_hf_endpoint();
+        let spec = parse_hf_link(link, options.revision.as_deref(), &endpoint)?
             .ok_or_else(|| Error::InvalidLink(format!("not a Hugging Face link: {link}")))?;
         let metadata_request = self
             .client
@@ -171,14 +173,16 @@ impl LinkParser for ModelScopeParser {
     }
 
     fn supports(&self, link: &Link) -> bool {
-        parse_ms_link(link, None, self.client.ms_endpoint())
+        let endpoint = self.client.live_ms_endpoint();
+        parse_ms_link(link, None, &endpoint)
             .ok()
             .flatten()
             .is_some()
     }
 
     async fn parse(&self, link: &Link, options: &ParseOptions) -> Result<Resource> {
-        let spec = parse_ms_link(link, options.revision.as_deref(), self.client.ms_endpoint())?
+        let endpoint = self.client.live_ms_endpoint();
+        let spec = parse_ms_link(link, options.revision.as_deref(), &endpoint)?
             .ok_or_else(|| Error::InvalidLink(format!("not a ModelScope link: {link}")))?;
         let metadata_request = self
             .client

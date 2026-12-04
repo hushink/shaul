@@ -25,6 +25,8 @@ and runs verification and archive-extraction finalizers.
 - Task stores: JSON sidecars (`FileTaskStore`) and an optional SQLite store
   (`SqliteTaskStore`, `sqlite` feature), with atomic writes and cross-process
   run locks
+- `ConfigCell` runtime configuration snapshots that backends can read per
+  operation
 - Resume manifests and validators with stale-task recovery
 - Segmented-range arithmetic and SHA-256/SHA-512/SHA-1/MD5 checksums
 - Safe relative-path handling and archive detection/extraction

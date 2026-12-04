@@ -113,9 +113,14 @@ async fn reload_applies_new_backend_configuration() {
     );
 
     seen.lock().unwrap().clear();
+    let engine_before = runtime.engine();
     let mut updated = config.clone();
     updated.network.user_agent = "shaul-ua-two".to_string();
     runtime.reload(updated).await.unwrap();
+    assert!(
+        Arc::ptr_eq(&engine_before, &runtime.engine()),
+        "a cell-only reload must not replace the engine"
+    );
 
     download_once(&runtime, &url, base.path().join("second")).await;
     assert!(
@@ -188,7 +193,17 @@ async fn reload_is_shared_by_clones_and_reports_a_generation() {
     clone.reload(updated).await.unwrap();
 
     assert_eq!(runtime.generation(), 1);
-    assert_eq!(runtime.engine().config().network.timeout_secs, 7);
+    assert_eq!(runtime.config().network.timeout_secs, 7);
+    assert_eq!(
+        runtime
+            .engine()
+            .config_cell()
+            .load()
+            .value
+            .network
+            .timeout_secs,
+        7
+    );
 
     let mut reloaded = false;
     for _ in 0..4 {
@@ -234,14 +249,14 @@ async fn reload_when_idle_waits_for_running_tasks() {
     });
 
     let mut updated = config.clone();
-    updated.network.timeout_secs = 9;
+    updated.hub.use_cache = !config.hub.use_cache;
     runtime
-        .reload_when_idle(updated, Duration::from_secs(2))
+        .reload_when_idle(updated.clone(), Duration::from_secs(2))
         .await
         .unwrap();
 
     assert_eq!(runtime.generation(), 1);
-    assert_eq!(runtime.engine().config().network.timeout_secs, 9);
+    assert_eq!(runtime.config().hub.use_cache, updated.hub.use_cache);
 }
 
 #[tokio::test]
@@ -325,7 +340,7 @@ async fn reload_keeps_stale_task_recovery_working() {
 }
 
 #[tokio::test]
-async fn reload_is_refused_while_a_task_is_running() {
+async fn reload_is_refused_while_a_task_is_running_for_session_level_changes() {
     let base = tempfile::tempdir().unwrap();
     let config = config(base.path());
     let runtime = DownloadRuntime::new(config.clone()).unwrap();
@@ -337,10 +352,37 @@ async fn reload_is_refused_while_a_task_is_running() {
     task.state = TaskState::Running;
     runtime.store().save(&task).await.unwrap();
 
-    let error = runtime.reload(config).await.unwrap_err();
+    let mut updated = config.clone();
+    updated.hub.use_cache = !config.hub.use_cache;
+    let error = runtime.reload(updated).await.unwrap_err();
     assert!(
         error.to_string().contains("running"),
         "unexpected error: {error}"
+    );
+}
+
+#[tokio::test]
+async fn core_reload_is_allowed_while_a_task_is_running() {
+    let base = tempfile::tempdir().unwrap();
+    let config = config(base.path());
+    let runtime = DownloadRuntime::new(config.clone()).unwrap();
+    let mut task = Task::new(
+        Link::new("https://example.com/file").unwrap(),
+        base.path().join("output"),
+        TaskOptions::default(),
+    );
+    task.state = TaskState::Running;
+    runtime.store().save(&task).await.unwrap();
+
+    let mut updated = config.clone();
+    updated.network.timeout_secs = 12;
+    runtime.reload(updated).await.unwrap();
+
+    assert_eq!(runtime.generation(), 1);
+    assert_eq!(runtime.config().network.timeout_secs, 12);
+    assert_eq!(
+        runtime.store().load(task.id).await.unwrap().state,
+        TaskState::Running
     );
 }
 
