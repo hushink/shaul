@@ -354,6 +354,36 @@ Cancelling a segmented transfer pauses it (state `Paused`) and keeps the
 checkpointed `.part` file; run it again to resume. A task locked by a live
 runner returns `invalid task state: already running`.
 
+## Reloading configuration at run time
+
+`DownloadRuntime` keeps the engine, task store and event stream together so
+saved settings can be applied without rebuilding the queue. `reload` rebuilds
+the router and every backend, so the HTTP, Hub, FTP, HLS, DASH, BitTorrent and
+ED2K configuration all take effect for subsequent tasks. Pending and paused
+tasks, resume manifests, run locks and event subscribers are preserved; a
+failed rebuild leaves the previous engine in place.
+
+```rust,no_run
+use shaul::{Config, DownloadRuntime};
+
+#[tokio::main]
+async fn main() -> shaul::Result<()> {
+    let runtime = DownloadRuntime::new(Config::default())?;
+    let mut updated = runtime.config();
+    updated.network.timeout_secs = 30;
+    runtime.reload(updated).await?;
+
+    let engine = runtime.engine();
+    for task in engine.list().await? {
+        println!("{} {:?}", task.id, task.state);
+    }
+    Ok(())
+}
+```
+
+Pause running tasks before calling `reload`; while any task is `Running` the
+runtime rejects the reload so an in-flight transfer keeps pause/cancel control.
+
 ## Verification, extraction and the content cache
 
 ```rust,no_run

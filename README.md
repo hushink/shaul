@@ -358,6 +358,8 @@ HTTPS URLs also accept `/tree/<rev>`, `/blob/<rev>/<path>` and
 
 - Persistent task store (JSON sidecars by default, optional SQLite) with
   pause, resume and cancel across processes.
+- Reloadable runtime configuration (`DownloadRuntime`): rebuilds every backend
+  while preserving the queue, resume manifests and event subscribers.
 - Batch queue control: `pause`/`resume`/`cancel` accept multiple ids or
   `--all`, and `list --status` filters by state.
 - Priority scheduling and jittered retries with typed retry events.

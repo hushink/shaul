@@ -352,6 +352,34 @@ async fn main() -> shaul::Result<()> {
 再次运行即可续传。若任务正被另一个存活的 worker 持有，会返回
 `invalid task state: already running`。
 
+## 运行时重载配置
+
+`DownloadRuntime` 把引擎、任务存储与事件流放在一起，保存新配置后无需重建
+队列即可生效。`reload` 会重建 Router 和所有后端，因此 HTTP、Hub、FTP、HLS、
+DASH、BitTorrent 与 ED2K 的配置都会作用于后续任务；Pending/Paused 任务、
+续传 manifest、运行锁和事件订阅都会保留。构建失败时旧的引擎保持不变。
+
+```rust,no_run
+use shaul::{Config, DownloadRuntime};
+
+#[tokio::main]
+async fn main() -> shaul::Result<()> {
+    let runtime = DownloadRuntime::new(Config::default())?;
+    let mut updated = runtime.config();
+    updated.network.timeout_secs = 30;
+    runtime.reload(updated).await?;
+
+    let engine = runtime.engine();
+    for task in engine.list().await? {
+        println!("{} {:?}", task.id, task.state);
+    }
+    Ok(())
+}
+```
+
+调用 `reload` 前需要先暂停运行中的任务；只要有任务处于 `Running`，runtime 会
+拒绝重载，以保证在途传输仍然可以被 pause/cancel。
+
 ## 校验、解压与内容缓存
 
 ```rust,no_run

@@ -46,6 +46,20 @@ impl DownloadEngine {
     /// observe their events.
     pub fn new(router: Arc<Router>, store: Arc<dyn TaskStore>, config: CoreConfig) -> Self {
         let (events, _) = EventSink::channel(4096);
+        Self::new_with_events(router, store, config, events)
+    }
+
+    /// Creates an engine that shares `events` with other engines.
+    ///
+    /// Long-lived runtimes use this to rebuild the engine with a new router
+    /// and configuration while keeping existing subscribers attached to the
+    /// same event stream.
+    pub fn new_with_events(
+        router: Arc<Router>,
+        store: Arc<dyn TaskStore>,
+        config: CoreConfig,
+        events: EventSink,
+    ) -> Self {
         Self {
             router,
             store,
@@ -86,6 +100,11 @@ impl DownloadEngine {
     /// Replaces the finalizer pipeline used for subsequent tasks.
     pub fn set_finalizers(&mut self, finalizers: FinalizerPipeline) {
         self.finalizers = finalizers;
+    }
+
+    /// Returns the installed finalizer pipeline.
+    pub fn finalizers(&self) -> &FinalizerPipeline {
+        &self.finalizers
     }
 
     /// Subscribes to the engine's event stream. Only events emitted after the

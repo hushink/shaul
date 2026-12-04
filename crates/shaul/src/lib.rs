@@ -18,7 +18,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 #[cfg(feature = "bt")]
 pub use shaul_bt::{
@@ -156,4 +156,125 @@ pub fn default_blocking_engine_with_store(
 ) -> Result<BlockingEngine> {
     let router = default_router(&config)?;
     BlockingEngine::new(router, store, config.core)
+}
+
+/// Long-lived engine that can apply configuration changes at run time.
+///
+/// [`DownloadRuntime::reload`] rebuilds the router and every backend from a
+/// new [`Config`], so the settings owned by each crate (HTTP, Hub, FTP, HLS,
+/// DASH, BitTorrent and ED2K) take effect for subsequent tasks. The task
+/// store is shared across reloads, which preserves pending and paused tasks,
+/// resume manifests, run locks and stale-task recovery.
+///
+/// Running tasks must be paused before a reload; the runtime rejects a reload
+/// while any task is `Running` so an in-flight transfer is never left without
+/// pause/cancel control. Call [`DownloadRuntime::engine`] for each operation
+/// instead of caching the returned handle across a reload.
+pub struct DownloadRuntime {
+    engine: RwLock<Arc<DownloadEngine>>,
+    store: Arc<dyn TaskStore>,
+    events: EventSink,
+    config: RwLock<Config>,
+}
+
+impl DownloadRuntime {
+    /// Builds a runtime over the default JSON sidecar store.
+    pub fn new(config: Config) -> Result<Self> {
+        let store: Arc<dyn TaskStore> = Arc::new(FileTaskStore::new(config.state_dir()?)?);
+        Self::with_store(config, store)
+    }
+
+    /// Builds a runtime over a caller-provided task store, such as
+    /// `SqliteTaskStore` when the `sqlite` feature is enabled.
+    pub fn with_store(config: Config, store: Arc<dyn TaskStore>) -> Result<Self> {
+        let (events, _) = EventSink::channel(4096);
+        let engine = build_runtime_engine(&config, store.clone(), events.clone())?;
+        Ok(Self {
+            engine: RwLock::new(Arc::new(engine)),
+            store,
+            events,
+            config: RwLock::new(config),
+        })
+    }
+
+    /// Returns the engine currently in effect.
+    pub fn engine(&self) -> Arc<DownloadEngine> {
+        self.engine
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Returns the task store shared by every engine generation.
+    pub fn store(&self) -> &Arc<dyn TaskStore> {
+        &self.store
+    }
+
+    /// Returns a copy of the configuration currently in effect.
+    pub fn config(&self) -> Config {
+        self.config
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Rebuilds the router and backends with `config`.
+    ///
+    /// The new configuration is validated and every backend is constructed
+    /// before the current engine is replaced, so a failed reload leaves the
+    /// runtime unchanged. Tasks in `Pending` or `Paused` state keep their
+    /// stored metadata and resume manifests; the next run resolves its
+    /// options against the new configuration.
+    pub async fn reload(&self, config: Config) -> Result<()> {
+        let router = default_router(&config)?;
+        let running = self
+            .store
+            .list()
+            .await?
+            .into_iter()
+            .any(|task| task.state == TaskState::Running);
+        if running {
+            return Err(Error::InvalidState(
+                "pause running tasks before reloading the configuration".to_string(),
+            ));
+        }
+        let mut engine = DownloadEngine::new_with_events(
+            Arc::new(router),
+            self.store.clone(),
+            config.core.clone(),
+            self.events.clone(),
+        );
+        {
+            let current = self
+                .engine
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            engine.set_telemetry(current.telemetry().clone());
+            engine.set_finalizers(current.finalizers().clone());
+        }
+        *self
+            .engine
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(engine);
+        *self
+            .config
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = config;
+        Ok(())
+    }
+}
+
+fn build_runtime_engine(
+    config: &Config,
+    store: Arc<dyn TaskStore>,
+    events: EventSink,
+) -> Result<DownloadEngine> {
+    let router = default_router(config)?;
+    Ok(DownloadEngine::new_with_events(
+        Arc::new(router),
+        store,
+        config.core.clone(),
+        events,
+    ))
 }
