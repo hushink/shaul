@@ -8,7 +8,7 @@ use serde_json::Error as JsonError;
 pub mod sqlite;
 
 use crate::error::{Error, Result};
-use crate::task::{Task, TaskId, TaskResume};
+use crate::task::{Task, TaskId, TaskResume, TaskState};
 use crate::util::now_ms;
 
 /// In-place mutation applied by [`TaskStore::update`] while the task is
@@ -32,6 +32,18 @@ pub trait TaskStore: Send + Sync {
     async fn load(&self, id: TaskId) -> Result<Task>;
     /// Returns all stored tasks ordered by creation time.
     async fn list(&self) -> Result<Vec<Task>>;
+    /// Returns tasks in any of `states`, ordered by creation time.
+    ///
+    /// The default filters [`TaskStore::list`]; stores backed by a database may
+    /// push the filter down.
+    async fn list_by_state(&self, states: &[TaskState]) -> Result<Vec<Task>> {
+        Ok(self
+            .list()
+            .await?
+            .into_iter()
+            .filter(|task| states.contains(&task.state))
+            .collect())
+    }
     /// Deletes a task. Deleting a task that does not exist is not an error.
     async fn delete(&self, id: TaskId) -> Result<()>;
     /// Applies `update` to the stored task under a lock and returns the saved

@@ -430,11 +430,12 @@ fn spawn_reload_signal() -> Arc<std::sync::atomic::AtomicBool> {
 
 async fn command_list(config: &Config, args: ListArgs, json: bool) -> Result<()> {
     let states = parse_states(&args.status)?;
-    let engine = build_engine(config)?;
-    let mut tasks = engine.list().await?;
-    if !states.is_empty() {
-        tasks.retain(|task| states.contains(&task.state));
-    }
+    let store = support::open_store(config)?;
+    let tasks = if states.is_empty() {
+        store.list().await?
+    } else {
+        store.list_by_state(&states).await?
+    };
     if json {
         let redacted: Vec<_> = tasks.iter().map(redacted_task).collect();
         println!("{}", serde_json::to_string_pretty(&redacted)?);

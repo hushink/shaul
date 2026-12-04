@@ -172,16 +172,37 @@ impl TaskStore for SqliteTaskStore {
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(db_error)?;
             drop(statement);
-            let mut tasks = Vec::with_capacity(rows.len());
-            for (id, data) in rows {
-                let mut task: Task = serde_json::from_str(&data)?;
-                if let Some(resume) = load_resume_row(connection, &id)? {
-                    task.resume = Some(resume);
-                }
-                task.refresh_from_resume();
-                tasks.push(task);
+            attach_resumes(connection, rows)
+        })
+        .await
+    }
+
+    async fn list_by_state(&self, states: &[TaskState]) -> Result<Vec<Task>> {
+        let states: Vec<String> = states
+            .iter()
+            .map(|state| state_name(state).to_string())
+            .collect();
+        self.run(move |connection| {
+            if states.is_empty() {
+                return Ok(Vec::new());
             }
-            Ok(tasks)
+            let placeholders = std::iter::repeat_n("?", states.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT id, data FROM tasks WHERE state IN ({placeholders}) \
+                 ORDER BY created_at_ms, id"
+            );
+            let mut statement = connection.prepare(&sql).map_err(db_error)?;
+            let rows = statement
+                .query_map(rusqlite::params_from_iter(states.iter()), |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(db_error)?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(db_error)?;
+            drop(statement);
+            attach_resumes(connection, rows)
         })
         .await
     }
@@ -326,6 +347,19 @@ fn save_task(connection: &Connection, task: &Task) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn attach_resumes(connection: &Connection, rows: Vec<(String, String)>) -> Result<Vec<Task>> {
+    let mut tasks = Vec::with_capacity(rows.len());
+    for (id, data) in rows {
+        let mut task: Task = serde_json::from_str(&data)?;
+        if let Some(resume) = load_resume_row(connection, &id)? {
+            task.resume = Some(resume);
+        }
+        task.refresh_from_resume();
+        tasks.push(task);
+    }
+    Ok(tasks)
 }
 
 fn load_task(connection: &Connection, id: TaskId) -> Result<Task> {
@@ -586,6 +620,22 @@ mod tests {
                 assert_eq!(mode(&path), 0o600, "{} is not private", path.display());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn lists_tasks_by_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteTaskStore::open(dir.path()).unwrap();
+        let pending = task(dir.path(), "https://example.com/pending");
+        store.save(&pending).await.unwrap();
+        let mut completed = task(dir.path(), "https://example.com/completed");
+        completed.state = TaskState::Completed;
+        store.save(&completed).await.unwrap();
+
+        let listed = store.list_by_state(&[TaskState::Completed]).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, completed.id);
+        assert!(store.list_by_state(&[]).await.unwrap().is_empty());
     }
 
     #[test]
