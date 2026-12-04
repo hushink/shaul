@@ -285,6 +285,78 @@ async fn requires_configured_headers() {
 }
 
 #[tokio::test]
+async fn delays_the_configured_requests() {
+    let server = TestServer::builder()
+        .route(Route::new("/f", 64).fault(Fault::Delay {
+            millis: 120,
+            count: 1,
+        }))
+        .start()
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let delayed = send(&server, &get("/f")).await;
+    let elapsed = started.elapsed();
+    assert_eq!(delayed.status, 200);
+    assert!(
+        elapsed >= Duration::from_millis(90),
+        "a delayed response arrived after only {elapsed:?}"
+    );
+    let normal = send(&server, &get("/f")).await;
+    assert_eq!(normal.body, pattern(64, 0));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn resets_the_configured_requests() {
+    let server = TestServer::builder()
+        .route(Route::new("/f", 64).fault(Fault::Reset { count: 1 }))
+        .start()
+        .await
+        .unwrap();
+    let mut stream = TcpStream::connect(server.address()).await.unwrap();
+    stream.write_all(get("/f").as_bytes()).await.unwrap();
+    let mut buffer = Vec::new();
+    let _ = stream.read_to_end(&mut buffer).await;
+    assert!(buffer.is_empty(), "a reset must not send a response");
+    let records = server.wait_for_requests(1, Duration::from_secs(2)).await;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].status, 0);
+    let retry = send(&server, &get("/f")).await;
+    assert_eq!(retry.status, 200);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn throttles_only_the_selected_connection() {
+    const LEN: u64 = 64 * 1024;
+    let server = TestServer::builder()
+        .route(Route::new("/f", LEN).fault(Fault::ThrottleConnection {
+            connection: 0,
+            bytes_per_sec: 128 * 1024,
+        }))
+        .start()
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let first = send(&server, &get("/f")).await;
+    let slow = started.elapsed();
+    assert_eq!(first.body.len() as u64, LEN);
+    assert!(
+        slow >= Duration::from_millis(300),
+        "connection 0 arrived after only {slow:?}"
+    );
+    let second_started = Instant::now();
+    let second = send(&server, &get("/f")).await;
+    assert_eq!(second.body.len() as u64, LEN);
+    assert!(
+        second_started.elapsed() < slow,
+        "connection 1 must not be throttled"
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn throttles_response_bodies() {
     let server = TestServer::builder()
         .route(Route::new("/slow", 128 * 1024).fault(Fault::Throttle {
