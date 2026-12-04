@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.1.0](https://github.com/hushink/shaul/compare/shaul-v3.0.1...shaul-v3.1.0) - 2026-12-04
+
+### Added
+
+- *(hub)* read provider cache and Xet switches from the config cell
+- *(runtime)* apply only changed configuration sections
+- *(bt)* apply session settings without rebuilding the router
+- *(runtime)* read backend configuration from shared cells
+- *(runtime)* reload task stores and configuration at run time
+- *(runtime)* reload all backend configuration without rebuilding the queue
+- *(core)* add a SQLite task store and select it in the CLI by feature
+
+### Fixed
+
+- *(runtime)* share config cells with the default engines
+
+### Other
+
+- *(sqlite)* avoid a redundant intra-doc link
+- *(sqlite)* push task-state filters into the query
+- *(runtime)* cover dynamic Hub and BitTorrent configuration
+- refresh the release status and the ED2K obfuscation note
+
 ## [3.0.1](https://github.com/hushink/shaul/compare/shaul-v3.0.0...shaul-v3.0.1) - 2026-12-03
 
 ### Fixed
