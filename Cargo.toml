@@ -40,6 +40,7 @@ num-traits = "0.2"
 percent-encoding = "2"
 quick-xml = "0.42"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "socks", "http2"] }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12", "logging"] }
 rustls-native-certs = "0.8"
 rustls-pki-types = "1"

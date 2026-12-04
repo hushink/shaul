@@ -9,6 +9,11 @@ repository.workspace = true
 description = "Command line interface for shaul"
 readme = "README.md"
 
+[features]
+default = []
+# Use the built-in SQLite task store instead of JSON sidecars.
+sqlite = ["shaul/sqlite"]
+
 [[bin]]
 name = "shaul"
 path = "src/main.rs"

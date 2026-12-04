@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use serde::Serialize;
 use shaul::{
-    Config, ContentCache, Error, ProxySetting, Result, SidecarStore, TaskState, TaskStore,
-    hf_token_available, modelscope_credentials_available, part_path, validate_relative_path,
+    Config, ContentCache, Error, ProxySetting, Result, TaskState, hf_token_available,
+    modelscope_credentials_available, part_path, validate_relative_path,
 };
 
 use crate::args::CleanArgs;
@@ -161,7 +161,7 @@ pub async fn command_doctor(config: &Config, config_path: &Path, json: bool) -> 
 
 /// Print task, byte and content-cache statistics.
 pub async fn command_stats(config: &Config, json: bool) -> Result<()> {
-    let store = SidecarStore::new(config.state_dir()?)?;
+    let store = crate::support::open_store(config)?;
     let tasks = store.list().await?;
     let mut by_state = BTreeMap::new();
     let mut failures = BTreeMap::new();
@@ -250,7 +250,7 @@ pub async fn command_clean(config: &Config, args: CleanArgs, json: bool) -> Resu
         ));
     }
 
-    let store = SidecarStore::new(config.state_dir()?)?;
+    let store = crate::support::open_store(config)?;
     let tasks = store.list().await?;
     let mut selected = Vec::new();
     for task in &tasks {

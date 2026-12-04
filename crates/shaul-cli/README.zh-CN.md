@@ -14,7 +14,13 @@
 
 ```console
 $ cargo install shaul-cli
+# 或使用内置 SQLite 任务存储构建：
+$ cargo install shaul-cli --features sqlite
 ```
+
+启用 `sqlite` feature 后，CLI 通过 `SqliteTaskStore` 把任务持久化到
+`<state_dir>/tasks.sqlite3`，而不是 JSON sidecar。两种存储共享相同的队列语义
+和跨进程锁。
 
 Linux（x86_64/aarch64）、macOS（x86_64/aarch64）与 Windows（x86_64）的预编译
 压缩包和安装器附在

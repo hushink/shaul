@@ -1,7 +1,13 @@
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use shaul::{Auth, Checksum, DownloadEngine, Error, Header, Link, Result, TaskId, TaskState};
+#[cfg(not(feature = "sqlite"))]
+use shaul::SidecarStore;
+use shaul::{
+    Auth, Checksum, Config, DownloadEngine, Error, Header, Link, Result, TaskId, TaskState,
+    TaskStore,
+};
 use uuid::Uuid;
 
 pub fn parse_headers(values: &[String]) -> Result<Vec<Header>> {
@@ -163,6 +169,20 @@ pub async fn resolve_task_id(engine: &DownloadEngine, value: &str) -> Result<Tas
         _ => Err(Error::Other(format!(
             "task id prefix is ambiguous: {value}"
         ))),
+    }
+}
+
+/// Opens the task store selected at build time: the built-in SQLite store
+/// when the `sqlite` feature is enabled, JSON sidecars otherwise.
+pub fn open_store(config: &Config) -> Result<Arc<dyn TaskStore>> {
+    let dir = config.state_dir()?;
+    #[cfg(feature = "sqlite")]
+    {
+        Ok(Arc::new(shaul::SqliteTaskStore::open(dir)?))
+    }
+    #[cfg(not(feature = "sqlite"))]
+    {
+        Ok(Arc::new(SidecarStore::new(dir)?))
     }
 }
 

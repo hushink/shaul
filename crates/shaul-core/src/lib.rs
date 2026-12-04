@@ -89,7 +89,9 @@ pub use path::{safe_join, sanitize_file_name, sanitize_relative_path, validate_r
 pub use range::{ByteRange, completed_bytes, merge_ranges, missing_ranges, split_range};
 pub use resource::{Resource, ResourceFile, ResourceKind};
 pub use router::{RoutedResource, Router, backend_arc, parser_arc};
-pub use store::{RunLockGuard, SidecarStore, TaskStore, TaskUpdate};
+#[cfg(feature = "sqlite")]
+pub use store::sqlite::SqliteTaskStore;
+pub use store::{FileTaskStore, RunLockGuard, SidecarStore, TaskStore, TaskUpdate};
 pub use task::{
     FileItem, FileResume, FileState, Task, TaskId, TaskOptions, TaskResume, TaskState, Validator,
     VerifyMode, destination_file, part_path,

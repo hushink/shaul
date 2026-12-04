@@ -288,9 +288,11 @@ fn main() -> shaul::Result<()> {
 
 ## 持久队列、暂停/恢复与取消
 
-任务以 JSON sidecar 持久化。store 会按规范化后的链接 + 目标目录对活动任务
-去重；已经持有跨进程锁的任务不能被第二个执行者启动。`requeue_stale` 会恢复
-那些因进程崩溃而遗留为 `Running`、但 OS 锁已释放的任务。
+任务通过 `TaskStore` 持久化。默认是 JSON sidecar（`FileTaskStore`，历史名称
+为 `SidecarStore`）；启用 `sqlite` feature 后会提供 `SqliteTaskStore`，把队列
+放进单个数据库。两种 store 都会按规范化后的链接 + 目标目录对活动任务去重；
+已经持有跨进程锁的任务不能被第二个执行者启动。`requeue_stale` 会恢复那些
+因进程崩溃而遗留为 `Running`、但 OS 锁已释放的任务。
 
 ```rust,no_run
 use std::path::PathBuf;
@@ -420,7 +422,7 @@ use async_trait::async_trait;
 use shaul::{
     BackendCapabilities, Config, DownloadBackend, DownloadEngine, DownloadOutcome,
     DownloadRequest, Error, EventKind, FileOutcome, Link, LinkParser, ParseOptions,
-    ParserRegistry, Resource, ResourceFile, ResourceKind, Result, Router, SidecarStore,
+    FileTaskStore, ParserRegistry, Resource, ResourceFile, ResourceKind, Result, Router,
     TaskStore, backend_arc, parser_arc,
 };
 use url::Url;
@@ -515,7 +517,7 @@ async fn main() -> Result<()> {
 
     let parsers = ParserRegistry::new().with(parser_arc(MemoryParser));
     let router = Router::new(parsers, vec![backend_arc(MemoryBackend)]);
-    let store: Arc<dyn TaskStore> = Arc::new(SidecarStore::new(config.state_dir()?)?);
+    let store: Arc<dyn TaskStore> = Arc::new(FileTaskStore::new(config.state_dir()?)?);
     let engine = DownloadEngine::new(Arc::new(router), store, config);
 
     let task = engine

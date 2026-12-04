@@ -119,7 +119,7 @@ pub fn default_router(config: &Config) -> Result<Router> {
 
 fn default_parts(config: &Config) -> Result<(Router, Arc<dyn TaskStore>)> {
     let router = default_router(config)?;
-    let store: Arc<dyn TaskStore> = Arc::new(SidecarStore::new(config.state_dir()?)?);
+    let store: Arc<dyn TaskStore> = Arc::new(FileTaskStore::new(config.state_dir()?)?);
     Ok((router, store))
 }
 
@@ -134,5 +134,26 @@ pub fn default_engine(config: Config) -> Result<(DownloadEngine, Arc<dyn TaskSto
 /// sidecar store. Use this when the caller does not own a Tokio runtime.
 pub fn default_blocking_engine(config: Config) -> Result<BlockingEngine> {
     let (router, store) = default_parts(&config)?;
+    BlockingEngine::new(router, store, config.core)
+}
+
+/// Build the default engine with a caller-provided task store.
+///
+/// Use this to select a different persistence backend, for example the
+/// built-in `SqliteTaskStore` when the `sqlite` feature is enabled.
+pub fn default_engine_with_store(
+    config: Config,
+    store: Arc<dyn TaskStore>,
+) -> Result<DownloadEngine> {
+    let router = default_router(&config)?;
+    Ok(DownloadEngine::new(Arc::new(router), store, config.core))
+}
+
+/// Blocking variant of [`default_engine_with_store`].
+pub fn default_blocking_engine_with_store(
+    config: Config,
+    store: Arc<dyn TaskStore>,
+) -> Result<BlockingEngine> {
+    let router = default_router(&config)?;
     BlockingEngine::new(router, store, config.core)
 }

@@ -27,6 +27,8 @@ dash = ["dep:shaul-dash"]
 ed2k = ["dep:shaul-ed2k"]
 ftp = ["dep:shaul-ftp"]
 hls = ["dep:shaul-hls"]
+# Built-in SQLite task store (`shaul::SqliteTaskStore`).
+sqlite = ["shaul-core/sqlite"]
 xet = ["shaul-hub/xet"]
 
 [package.metadata.docs.rs]

@@ -4,6 +4,9 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use serde_json::Error as JsonError;
 
+#[cfg(feature = "sqlite")]
+pub mod sqlite;
+
 use crate::error::{Error, Result};
 use crate::task::{Task, TaskId, TaskResume};
 use crate::util::now_ms;
@@ -96,6 +99,12 @@ pub trait TaskStore: Send + Sync {
 pub struct SidecarStore {
     root: PathBuf,
 }
+
+/// Preferred name for [`SidecarStore`], the JSON-file-backed [`TaskStore`].
+///
+/// The struct keeps its historical name until the next major release to avoid
+/// a source-breaking rename; new code should use this alias.
+pub type FileTaskStore = SidecarStore;
 
 impl SidecarStore {
     /// Creates a store rooted at `root`, creating the directory if it does not
@@ -348,23 +357,30 @@ impl SidecarStore {
     }
 
     fn try_acquire_run_lock_sync(&self, id: TaskId) -> Result<Option<RunLockGuard>> {
-        let dir = self.root.join("locks");
-        std::fs::create_dir_all(&dir)?;
-        let path = dir.join(format!("{id}.lock"));
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&path)?;
-        match file.try_lock() {
-            Ok(()) => {
-                let guard: RunLockGuard = Box::new(RunLock { _file: file });
-                Ok(Some(guard))
-            }
-            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-            Err(std::fs::TryLockError::Error(error)) => Err(Error::Io(error)),
+        try_acquire_file_run_lock(&self.root, id)
+    }
+}
+
+/// Cross-process run lock shared by every store that keeps its state under a
+/// directory. The lock file lives in `<root>/locks/<id>.lock` so switching
+/// between the file and SQLite stores preserves exclusion.
+fn try_acquire_file_run_lock(root: &Path, id: TaskId) -> Result<Option<RunLockGuard>> {
+    let dir = root.join("locks");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{id}.lock"));
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)?;
+    match file.try_lock() {
+        Ok(()) => {
+            let guard: RunLockGuard = Box::new(RunLock { _file: file });
+            Ok(Some(guard))
         }
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => Err(Error::Io(error)),
     }
 }
 

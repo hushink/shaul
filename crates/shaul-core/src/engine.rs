@@ -1030,6 +1030,30 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn sqlite_store_run_locks_prevent_duplicate_runs() {
+        use crate::store::sqlite::SqliteTaskStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SqliteTaskStore::open(dir.path()).unwrap());
+        let router = Router::new(ParserRegistry::new(), Vec::new());
+        let engine = DownloadEngine::new(Arc::new(router), store.clone(), CoreConfig::default());
+        let task = Task::new(
+            Link::new("https://example.com/file").unwrap(),
+            PathBuf::from("."),
+            TaskOptions::default(),
+        );
+        store.save(&task).await.unwrap();
+        let _lock = store.try_acquire_run_lock(task.id).await.unwrap().unwrap();
+
+        let error = engine.run_task(task.id).await.unwrap_err();
+        assert!(
+            error.to_string().contains("already running"),
+            "unexpected error: {error}"
+        );
+    }
+
     #[tokio::test]
     async fn requeues_running_tasks_only_without_an_active_runner() {
         let dir = tempfile::tempdir().unwrap();

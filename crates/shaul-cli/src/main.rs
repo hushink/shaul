@@ -131,8 +131,7 @@ fn init_logging(verbose: u8) {
 }
 
 fn build_engine(config: &Config) -> Result<DownloadEngine> {
-    let (engine, _store) = shaul::default_engine(config.clone())?;
-    Ok(engine)
+    shaul::default_engine_with_store(config.clone(), support::open_store(config)?)
 }
 
 fn apply_download_overrides(config: &mut Config, args: &DownloadArgs) {

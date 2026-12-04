@@ -14,7 +14,13 @@ The crate installs a binary named `shaul`.
 
 ```console
 $ cargo install shaul-cli
+# Or build with the built-in SQLite task store:
+$ cargo install shaul-cli --features sqlite
 ```
+
+The `sqlite` feature makes the CLI persist tasks in
+`<state_dir>/tasks.sqlite3` through `SqliteTaskStore` instead of JSON
+sidecars. Both stores share the same queue semantics and cross-process locks.
 
 Prebuilt archives and installers for Linux (x86_64/aarch64), macOS
 (x86_64/aarch64) and Windows (x86_64) are attached to the

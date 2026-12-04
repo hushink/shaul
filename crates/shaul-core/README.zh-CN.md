@@ -21,7 +21,8 @@ Link -> LinkParser -> Resource -> Router -> DownloadBackend
 
 - `Link`、`Resource`、`Router` 与 `ParserRegistry`
 - `LinkParser` 与 `DownloadBackend` 扩展 trait
-- 任务 sidecar（`SidecarStore`）、原子写入与跨进程运行锁
+- 任务存储：JSON sidecar（`FileTaskStore`）与可选的 SQLite 存储
+  （`SqliteTaskStore`，`sqlite` feature），原子写入与跨进程运行锁
 - 续传 manifest、validator 与陈旧任务恢复
 - 分片区间计算与 SHA-256/SHA-512/SHA-1/MD5 校验
 - 安全的相对路径处理，以及压缩包识别/解压
@@ -46,12 +47,12 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ## 示例
 
 ```rust,no_run
-use shaul_core::{CoreConfig, SidecarStore, TaskStore};
+use shaul_core::{CoreConfig, FileTaskStore, TaskStore};
 
 #[tokio::main]
 async fn main() -> shaul_core::Result<()> {
     let config = CoreConfig::builder().build();
-    let store = SidecarStore::new(config.state_dir()?)?;
+    let store = FileTaskStore::new(config.state_dir()?)?;
     let tasks = store.list().await?;
     println!("{} task(s)", tasks.len());
     Ok(())

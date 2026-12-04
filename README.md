@@ -27,7 +27,7 @@ the `shaul` command.
   protocol-agnostic `Resource`; a `Router` selects the first backend that can
   handle it; a `DownloadEngine` manages tasks and persistence. HLS and DASH
   segments stay inside the backend, so the task still produces one output file.
-- **Resume that checks its assumptions.** Sidecar checkpoints record byte
+- **Resume that checks its assumptions.** Resume manifests record byte
   ranges, checksums and validators. A changed `ETag`, `Last-Modified` or size
   restarts the file safely; servers that ignore `Range` fall back to one stream.
 - **Built for large model repositories.** Hugging Face and ModelScope
@@ -235,7 +235,7 @@ HTTPS URLs also accept `/tree/<rev>`, `/blob/<rev>/<path>` and
   authentication, timeouts, retries, rate limits and connection budgets apply.
 - AES-128 encrypted segments, including key rotation and explicit or
   media-sequence IVs. Keys are fetched at run time, kept in memory and never
-  written to the task sidecar.
+  written to the task store.
 - `#EXT-X-BYTERANGE` segments and init maps, including implicit offsets.
 - Segment-level resume: a playlist SHA-256 guards the completed segment files
   in `<output>.shaul.hls.parts/`.
@@ -356,8 +356,8 @@ HTTPS URLs also accept `/tree/<rev>`, `/blob/<rev>/<path>` and
 
 ### Queue and automation
 
-- Persistent sidecar task store with pause, resume and cancel across
-  processes.
+- Persistent task store (JSON sidecars by default, optional SQLite) with
+  pause, resume and cancel across processes.
 - Batch queue control: `pause`/`resume`/`cancel` accept multiple ids or
   `--all`, and `list --status` filters by state.
 - Priority scheduling and jittered retries with typed retry events.
@@ -456,8 +456,8 @@ Common environment variables include `SHAUL_CONFIG`, `SHAUL_DIR`,
 See the CLI's
 `config` commands for the full set.
 
-Provider tokens are resolved at run time and are not written to task
-sidecars. On Unix, task sidecars are created with mode 0600. `--json` output
+Provider tokens are resolved at run time and are not written to the task
+store. On Unix, file-store sidecars are created with mode 0600. `--json` output
 redacts sensitive headers and removes query strings from HTTP task views.
 
 ## Semantics worth knowing
