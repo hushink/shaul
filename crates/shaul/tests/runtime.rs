@@ -339,6 +339,28 @@ async fn reload_keeps_stale_task_recovery_working() {
     );
 }
 
+#[cfg(feature = "bt")]
+#[tokio::test]
+async fn bt_reload_is_allowed_while_a_task_is_running() {
+    let base = tempfile::tempdir().unwrap();
+    let config = config(base.path());
+    let runtime = DownloadRuntime::new(config.clone()).unwrap();
+    let mut task = Task::new(
+        Link::new("https://example.com/file").unwrap(),
+        base.path().join("output"),
+        TaskOptions::default(),
+    );
+    task.state = TaskState::Running;
+    runtime.store().save(&task).await.unwrap();
+
+    let mut updated = config.clone();
+    updated.bt.peer_limit = Some(5);
+    runtime.reload(updated).await.unwrap();
+
+    assert_eq!(runtime.generation(), 1);
+    assert_eq!(runtime.config().bt.peer_limit, Some(5));
+}
+
 #[tokio::test]
 async fn reload_is_refused_while_a_task_is_running_for_session_level_changes() {
     let base = tempfile::tempdir().unwrap();

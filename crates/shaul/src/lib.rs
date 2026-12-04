@@ -56,9 +56,9 @@ pub fn default_router(config: &Config) -> Result<Router> {
 
 /// Build the default router with shared runtime configuration cells.
 ///
-/// HTTP, Hub, HLS, DASH, FTP and ED2K backends read their configuration from
-/// `cells` on each operation; BitTorrent session settings are captured from
-/// `config` and require the runtime to rebuild the router.
+/// HTTP, Hub, HLS, DASH, FTP, ED2K and BitTorrent backends read their
+/// configuration from `cells`; BitTorrent restarts its session lazily when the
+/// BitTorrent configuration changes and no download is active.
 pub fn default_router_with_config(config: &Config, cells: &RuntimeConfig) -> Result<Router> {
     let core = cells.core().clone();
     let hub = cells.hub().clone();
@@ -83,8 +83,9 @@ pub fn default_router_with_config(config: &Config, cells: &RuntimeConfig) -> Res
     parsers.register(shaul_core::parser_arc(DirectLinkParser));
 
     #[cfg(feature = "bt")]
-    let bt_backend: Option<Arc<dyn DownloadBackend>> =
-        Some(Arc::new(BtBackend::new(&config.core, &config.bt)?));
+    let bt_backend: Option<Arc<dyn DownloadBackend>> = Some(Arc::new(
+        BtBackend::with_config_cells(core.clone(), cells.bt().clone())?,
+    ));
     #[cfg(not(feature = "bt"))]
     let bt_backend: Option<Arc<dyn DownloadBackend>> = None;
     #[cfg(feature = "ed2k")]
@@ -200,16 +201,18 @@ pub fn default_blocking_engine_with_store(
 
 /// Long-lived engine that can apply configuration changes at run time.
 ///
-/// [`DownloadRuntime::reload`] rebuilds the router and every backend from a
-/// new [`Config`], so the settings owned by each crate (HTTP, Hub, FTP, HLS,
-/// DASH, BitTorrent and ED2K) take effect for subsequent tasks. The task
-/// store is shared across reloads, which preserves pending and paused tasks,
-/// resume manifests, run locks and stale-task recovery.
+/// Configuration is shared through [`ConfigCell`] snapshots.
+/// [`DownloadRuntime::reload`] updates those cells, so HTTP, Hub, HLS, DASH,
+/// FTP, ED2K and BitTorrent settings reach subsequent operations without
+/// replacing the engine. BitTorrent session-level changes restart the session
+/// lazily when no BitTorrent download is active.
 ///
-/// Running tasks must be paused before a reload; the runtime rejects a reload
-/// while any task is `Running` so an in-flight transfer is never left without
-/// pause/cancel control. Call [`DownloadRuntime::engine`] for each operation
-/// instead of caching the returned handle across a reload.
+/// Only path changes and the Hub provider-cache/Xet switches require a new
+/// router; those reloads are rejected while a task is `Running`, so an
+/// in-flight transfer is never left without pause/cancel control. The task
+/// store is shared across reloads, which preserves pending and paused tasks,
+/// resume manifests, run locks and stale-task recovery. Call
+/// [`DownloadRuntime::engine`] for each operation.
 #[derive(Clone)]
 pub struct DownloadRuntime {
     inner: Arc<RuntimeInner>,
@@ -274,10 +277,11 @@ impl DownloadRuntime {
 
     /// Applies `config` to the shared runtime cells.
     ///
-    /// HTTP, Hub, HLS, DASH, FTP and ED2K backends pick up the new values on
-    /// their next operation, so running transfers keep their snapshot and the
-    /// engine is not replaced. BitTorrent session settings (and the Hub
-    /// provider-cache/Xet switches) require the router to be rebuilt: in that
+    /// HTTP, Hub, HLS, DASH, FTP, ED2K and BitTorrent backends pick up the new
+    /// values on their next operation, so running transfers keep their snapshot
+    /// and the engine is not replaced. BitTorrent restarts its session when no
+    /// BitTorrent download is active. Only path changes and the Hub
+    /// provider-cache/Xet switches require the router to be rebuilt: in that
     /// case the reload is rejected while a task is `Running`, and the engine is
     /// replaced only after the new backends have been constructed
     /// successfully.
@@ -363,11 +367,11 @@ impl DownloadRuntime {
 }
 
 fn restart_required(previous: &Config, next: &Config) -> bool {
-    #[cfg(feature = "bt")]
-    let bt_changed = previous.bt != next.bt;
-    #[cfg(not(feature = "bt"))]
-    let bt_changed = false;
-    bt_changed || previous.hub.use_cache != next.hub.use_cache || previous.hub.xet != next.hub.xet
+    let paths_changed = previous.core.state_dir != next.core.state_dir
+        || previous.core.download.dir != next.core.download.dir;
+    paths_changed
+        || previous.hub.use_cache != next.hub.use_cache
+        || previous.hub.xet != next.hub.xet
 }
 
 fn build_runtime_engine(

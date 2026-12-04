@@ -377,12 +377,13 @@ async fn main() -> shaul::Result<()> {
 }
 ```
 
-大部分配置（HTTP、Hub、HLS、DASH、FTP、ED2K 以及共享的引擎默认项）从
-[`ConfigCell`](shaul_core::ConfigCell) 快照读取，会作用于新的操作而无需替换
-引擎；运行中的传输继续使用自己的快照，pause/cancel 不会失效。BitTorrent 的
-session 级设置以及 Hub 的 provider-cache/Xet 开关需要重建 Router，因此只要有
-任务处于 `Running` 就会拒绝重载；`reload_when_idle(config, timeout)` 会等待
-运行中任务结束而不是直接失败。任务级 `TaskOptions` 始终优先于新的全局默认值。
+大部分配置（HTTP、Hub、HLS、DASH、FTP、ED2K、BitTorrent 以及共享的引擎
+默认项）从 [`ConfigCell`](shaul_core::ConfigCell) 快照读取，会作用于新的操作
+而无需替换引擎；运行中的传输继续使用自己的快照，pause/cancel 不会失效。
+BitTorrent 会在没有活动的 BT 下载时惰性重启 session。只有路径变更与 Hub 的
+provider-cache/Xet 开关需要重建 Router，因此只要有任务处于 `Running` 就会
+拒绝这些重载；`reload_when_idle(config, timeout)` 会等待运行中任务结束而不是
+直接失败。任务级 `TaskOptions` 始终优先于新的全局默认值。
 
 runtime 可廉价克隆，所有克隆共享当前引擎、事件流与配置；`generation()` 统计
 成功重载次数，每次重载都会发出 `EventKind::ConfigReloaded`。启用 `sqlite`
