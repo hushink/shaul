@@ -129,11 +129,6 @@ pub fn default_router_with_config(config: &Config, cells: &RuntimeConfig) -> Res
     Ok(Router::new(parsers, backends))
 }
 
-fn default_parts(config: &Config) -> Result<(Router, Arc<dyn TaskStore>)> {
-    let router = default_router(config)?;
-    Ok((router, default_task_store(config)?))
-}
-
 /// Opens the task store selected by [`Config::store`], defaulting to JSON
 /// sidecars. Selecting `Sqlite` without the `sqlite` feature is an error.
 pub fn default_task_store(config: &Config) -> Result<Arc<dyn TaskStore>> {
@@ -166,18 +161,18 @@ pub async fn migrate_tasks(source: &dyn TaskStore, destination: &dyn TaskStore) 
     Ok(count)
 }
 
-/// Build the default engine (enabled protocol backends + sidecar store).
+/// Build the default engine (enabled protocol backends + selected store).
 pub fn default_engine(config: Config) -> Result<(DownloadEngine, Arc<dyn TaskStore>)> {
-    let (router, store) = default_parts(&config)?;
-    let engine = DownloadEngine::new(Arc::new(router), store.clone(), config.core);
+    let store = default_task_store(&config)?;
+    let engine = default_engine_with_store(config, store.clone())?;
     Ok((engine, store))
 }
 
 /// Build the blocking engine facade over the same default backends and
-/// sidecar store. Use this when the caller does not own a Tokio runtime.
+/// selected store. Use this when the caller does not own a Tokio runtime.
 pub fn default_blocking_engine(config: Config) -> Result<BlockingEngine> {
-    let (router, store) = default_parts(&config)?;
-    BlockingEngine::new(router, store, config.core)
+    let store = default_task_store(&config)?;
+    default_blocking_engine_with_store(config, store)
 }
 
 /// Build the default engine with a caller-provided task store.
@@ -188,8 +183,9 @@ pub fn default_engine_with_store(
     config: Config,
     store: Arc<dyn TaskStore>,
 ) -> Result<DownloadEngine> {
-    let router = default_router(&config)?;
-    Ok(DownloadEngine::new(Arc::new(router), store, config.core))
+    let cells = RuntimeConfig::new(config.clone());
+    let (events, _) = EventSink::channel(4096);
+    build_runtime_engine(&config, store, events, &cells)
 }
 
 /// Blocking variant of [`default_engine_with_store`].
@@ -197,8 +193,9 @@ pub fn default_blocking_engine_with_store(
     config: Config,
     store: Arc<dyn TaskStore>,
 ) -> Result<BlockingEngine> {
-    let router = default_router(&config)?;
-    BlockingEngine::new(router, store, config.core)
+    let cells = RuntimeConfig::new(config.clone());
+    let router = default_router_with_config(&config, &cells)?;
+    BlockingEngine::new_with_config_cell(router, store, config.core, cells.core().clone())
 }
 
 /// Long-lived engine that can apply configuration changes at run time.
