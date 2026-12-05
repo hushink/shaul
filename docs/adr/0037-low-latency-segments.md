@@ -20,20 +20,24 @@ shaul 是文件下载器，不负责播放。需要判断“块级”支持对�
   - 不实现 chunk 级调度或 `availabilityTimeComplete=false` 的提前完成语义；
     若服务器在分片未完成时关闭响应，现有重试逻辑会重新请求。
 - HLS：
-  - 解析器仍忽略 `#EXT-X-PART`、`#EXT-X-PRELOAD-HINT`、`#EXT-X-SERVER-CONTROL`
-    和 `#EXT-X-SKIP`；
-  - 录制使用播放列表中的完整分片（`#EXTINF` + URI）。LL-HLS 播放列表在分片
-    完成后仍会列出完整分片，因此最终文件内容完整，代价是比 part 级录制多
-    等待一个分片的完成时间；
-  - 不发送 blocking reload 查询参数，也不需要处理 delta updates。
-- 本次不实现 part/chunk 级拼接。若后续需要更低的首字节延迟或尾部 part，
-  应单独设计状态机并补充 fixture；当前取舍已记录在此。
+  - 解析 `#EXT-X-PART`（`URI`、`DURATION`、`BYTERANGE`、`INDEPENDENT`、
+    `GAP`、AES-128 key 继承）和 `#EXT-X-PART-INF:PART-TARGET`；
+  - 直播录制以 part 为块：按 URI 去重、按出现顺序拼接；当完整分片出现且已录
+    part 的总时长覆盖分片时长时跳过完整分片；若 part 不完整（轮询遗漏或
+    窗口跳跃），回滚该 sequence 已录 part 并下载完整分片，保证最终字节完整；
+  - 轮询间隔优先使用 `PART-TARGET`（限制在 0.05–60 秒），否则沿用
+    `TARGETDURATION`；
+  - `#EXT-X-PRELOAD-HINT` 只忽略而不下载（part 尚未生成）；不发送 blocking
+    reload 参数，也不处理 `#EXT-X-SKIP` delta updates；
+  - 交替音轨仍按完整分片录制，part 级录制只覆盖视频主轨。
+- DASH 不实现 chunk 级调度或 part 级拼接；若后续需要更低的首字节延迟或
+  chunk 级语义，应单独设计状态机并补充 fixture。
 
 ## Consequences
 
-- 文件内容正确、可续传/可清理；低延迟只影响录制启动和尾部延迟，不影响
-  最终字节。
-- 不引入 part 编号、PRELOAD-HINT 竞态、blocking reload 超时和 SKIP 合并的
-  复杂度。
-- DASH 服务器若不支持提前请求，仍按普通分片工作。
-- 需要“边播边下”或秒级延迟的用户应使用播放器或独立工具。
+- HLS 直播录制可获得 part 级延迟；完整分片回退保证最终文件不含缺口或重复。
+- 不引入 PRELOAD-HINT 竞态、blocking reload 超时和 SKIP 合并的复杂度；
+  延迟下限由 `PART-TARGET` 轮询间隔决定。
+- DASH 服务器若不支持提前请求，仍按普通分片工作；chunk 级调度仍不存在。
+- 需要“边播边下”或对视频/音频都做 part 级同步的用户应使用播放器或独立
+  工具。

@@ -62,9 +62,13 @@ backend is protocol-isolated: `shaul-core` does not depend on HLS.
 - Bounded live capture with `live_duration_secs` (`--live-duration`) or
   `live_segments` (`--live-segments`); the backend polls at the target
   duration, records new media sequence numbers, and stops at the limit or
-  `#EXT-X-ENDLIST`. Low-latency playlists are recorded from their completed
-  segments; `#EXT-X-PART`/`#EXT-X-PRELOAD-HINT` are ignored (see
-  [ADR 0037](../../docs/adr/0037-low-latency-segments.md))
+  `#EXT-X-ENDLIST`
+- Low-latency live playlists: `#EXT-X-PART` parts (including `BYTERANGE`,
+  `INDEPENDENT`, `GAP` and AES-128 inheritance) are deduplicated and recorded
+  in order. Polling uses `#EXT-X-PART-INF:PART-TARGET`. If the completed segment
+  arrives before every part was recorded, the partial parts are rolled back and
+  the whole segment is downloaded instead. `#EXT-X-PRELOAD-HINT` is ignored.
+  See [ADR 0037](../../docs/adr/0037-low-latency-segments.md)
 - Alternate audio renditions (`#EXT-X-MEDIA`) for VOD and bounded live captures
   with `--mux-audio` (or `TaskOptions::mux_audio`): the `DEFAULT`, then
   `AUTOSELECT`, then first rendition is downloaded and muxed with the video by
@@ -78,6 +82,9 @@ Not supported yet:
 - SAMPLE-AES encryption
 - Unbounded live capture (a duration or segment limit is required)
 - Live resume (a new run starts from the current window)
+- Blocking playlist reload and `#EXT-X-SKIP` delta updates
+- Part-level recording for alternate audio tracks (audio uses completed
+  segments)
 - DASH (use the separate `shaul-dash` crate)
 - `--mirror` (ignored for HLS tasks)
 

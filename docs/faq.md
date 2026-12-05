@@ -196,11 +196,14 @@ files used for resume and concatenation. `#EXT-X-BYTERANGE` segments and init
 maps are supported, including implicit offsets; a server that ignores `Range`
 is handled by reading the full object and discarding the prefix. Bounded live
 capture is supported with `--live-duration` and/or `--live-segments` (see
-below). SAMPLE-AES and alternate audio renditions are not supported yet.
-`--mirror` and the final-output content cache do not apply to HLS tasks.
-Completed segments live in `<output>.shaul.hls.parts/`; `shaul clean --orphans`
-removes that directory for completed or cancelled tasks, along with the
-concatenation `.part`.
+below). Low-latency playlists record `#EXT-X-PART` parts and poll at
+`#EXT-X-PART-INF:PART-TARGET`; incomplete parts fall back to the completed
+segment. SAMPLE-AES is not supported yet. Alternate audio renditions can be
+muxed with `--mux-audio`; live audio uses completed segments. `--mirror` does
+not apply to HLS tasks, while VOD outputs participate in the source-keyed
+content cache when caching is enabled. Completed segments live in
+`<output>.shaul.hls.parts/`; `shaul clean --orphans` removes that directory for
+completed or cancelled tasks, along with the concatenation `.part`.
 
 ## Can I record a live HLS stream?
 
@@ -210,7 +213,10 @@ or both; at least one limit is required. The media playlist must be live (no
 from the playlist window present when the task runs, polls the playlist every
 target duration, downloads only new media sequence numbers, and stops when a
 limit is reached or `#EXT-X-ENDLIST` appears. Durations are measured from
-`#EXTINF` values, not wall-clock time.
+`#EXTINF` values, not wall-clock time. Low-latency playlists use
+`#EXT-X-PART` sizes and poll at `PART-TARGET`; recorded parts are deduplicated
+by URI, and an incomplete part sequence is discarded in favor of the completed
+segment.
 
 Live captures are not resumable: each run starts from a fresh temp directory
 and the current window. Cancelling or failing leaves the recorded segments for
@@ -243,7 +249,7 @@ and the current window. `shaul clean --orphans` removes temp files from failed
 dynamic captures as well as completed/cancelled tasks. Dynamic multi-period
 manifests and alternate audio muxing (`--mux-audio`) are supported. Static text
 and image tracks can be downloaded as sidecars with `--subtitles` and
-`--thumbnails`. DRM and low-latency chunked delivery are not supported.
+`--thumbnails`. DRM and low-latency chunked DASH delivery are not supported.
 
 ## Does shaul support multi-period DASH?
 
@@ -294,7 +300,7 @@ supported when all periods use compatible representations (see below), and
 `--mux-audio` remuxes a separate audio AdaptationSet through an external
 `ffmpeg`. `--subtitles` downloads static text AdaptationSets as sidecar files
 named `<output>.<lang>.<ext>`, and `--thumbnails` saves image segments under
-`<output>.thumbnails/`. DRM (`ContentProtection`) and low-latency chunked
+`<output>.thumbnails/`. DRM (`ContentProtection`) and low-latency chunked DASH
 delivery are not supported yet. `--mirror` URLs are alternate
 DASH manifest sources; `xlink:href` references are resolved while loading the
 manifest. The final-output content cache does not apply. Completed

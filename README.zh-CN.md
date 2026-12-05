@@ -235,6 +235,9 @@ DASH 链接用 `--include`/`--exclude` 选择变体或 Representation。
   按 `#EXT-X-TARGETDURATION` 轮询，只记录新的 media sequence，达到上限或出现
   `#EXT-X-ENDLIST` 时停止。新分片按 `--connections` 并发下载。直播录制不支持
   续传。
+- 低延迟 playlist 会按顺序录制 `#EXT-X-PART`，并按
+  `#EXT-X-PART-INF:PART-TARGET` 轮询；完整分片到达时若 part 未录完会回滚该
+  分片的 part，保证输出无缺口、无重复。`#EXT-X-PRELOAD-HINT` 会被忽略。
 - 支持 TS，以及带单个 `#EXT-X-MAP` 的 fMP4。暂不支持 SAMPLE-AES。
 
 ### DASH
@@ -280,7 +283,7 @@ DASH 链接用 `--include`/`--exclude` 选择变体或 Representation。
   本机时钟）计算可用窗口；`availabilityTimeOffset` 会提前分片可用时间，
   `--live-from-start` 改为从 DVR 窗口起点录制。新分片按 `--connections`
   并发下载。动态录制不支持续传。
-- 暂不支持 DRM（`ContentProtection`）与低延迟分块传输。
+- 暂不支持 DRM（`ContentProtection`）与 DASH 低延迟分块传输。
 
 ### ED2K
 

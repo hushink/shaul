@@ -92,6 +92,12 @@ pub struct MediaPlaylist {
     pub target_duration: Option<u64>,
     /// `#EXT-X-PLAYLIST-TYPE`, when present.
     pub playlist_type: Option<String>,
+    /// `#EXT-X-PART-INF:PART-TARGET` in seconds, when present.
+    pub part_target: Option<f64>,
+    /// Low-latency parts for the segment after the last complete segment.
+    pub parts: Vec<Part>,
+    /// Media sequence number the parts belong to.
+    pub parts_sequence: u64,
     /// Overall encryption summary for the playlist.
     pub encryption: Encryption,
 }
@@ -132,6 +138,23 @@ pub struct Segment {
     pub key: Option<Key>,
     /// Media sequence number of this segment.
     pub sequence: u64,
+}
+
+/// One low-latency `#EXT-X-PART`.
+#[derive(Clone, Debug)]
+pub struct Part {
+    /// Resolved part URL.
+    pub uri: Url,
+    /// `DURATION` in seconds.
+    pub duration: f64,
+    /// `BYTERANGE` within the part URL, when present.
+    pub byte_range: Option<ByteRange>,
+    /// Whether the part starts with an independent frame.
+    pub independent: bool,
+    /// Whether the producer declared a gap (`GAP=YES`).
+    pub gap: bool,
+    /// AES-128 key that applies to this part, when encrypted.
+    pub key: Option<Key>,
 }
 
 /// A parsed `#EXT-X-BYTERANGE` value.
@@ -283,6 +306,63 @@ impl Playlist {
                 })?);
                 continue;
             }
+            if let Some(value) = line.strip_prefix("#EXT-X-PART-INF:") {
+                let attributes = parse_attributes(value);
+                if let Some(target) = attributes.get("PART-TARGET") {
+                    let target = target.parse::<f64>().map_err(|_| {
+                        Error::InvalidLink(format!("invalid HLS PART-TARGET: {target}"))
+                    })?;
+                    if !target.is_finite() || target <= 0.0 {
+                        return Err(Error::InvalidLink(
+                            "HLS PART-TARGET must be finite and positive".to_string(),
+                        ));
+                    }
+                    media.part_target = Some(target);
+                }
+                continue;
+            }
+            if let Some(value) = line.strip_prefix("#EXT-X-PART:") {
+                let attributes = parse_attributes(value);
+                let Some(uri) = attributes.get("URI") else {
+                    return Err(Error::InvalidLink("#EXT-X-PART is missing URI".to_string()));
+                };
+                let duration = attributes
+                    .get("DURATION")
+                    .ok_or_else(|| {
+                        Error::InvalidLink("#EXT-X-PART is missing DURATION".to_string())
+                    })?
+                    .parse::<f64>()
+                    .map_err(|_| Error::InvalidLink("invalid #EXT-X-PART DURATION".to_string()))?;
+                if !duration.is_finite() || duration <= 0.0 {
+                    return Err(Error::InvalidLink(
+                        "#EXT-X-PART DURATION must be finite and positive".to_string(),
+                    ));
+                }
+                if media.parts.len() >= MAX_SEGMENTS {
+                    return Err(Error::InvalidLink(format!(
+                        "HLS playlist has more than {MAX_SEGMENTS} parts"
+                    )));
+                }
+                let byte_range = attributes
+                    .get("BYTERANGE")
+                    .map(|value| parse_byte_range(value))
+                    .transpose()?
+                    .map(|mut range| {
+                        range.offset.get_or_insert(0);
+                        range
+                    });
+                media.parts.push(Part {
+                    uri: resolve_uri(base, uri)?,
+                    duration,
+                    byte_range,
+                    independent: attributes
+                        .get("INDEPENDENT")
+                        .is_some_and(|value| value == "YES"),
+                    gap: attributes.get("GAP").is_some_and(|value| value == "YES"),
+                    key: media.current_key.clone(),
+                });
+                continue;
+            }
             if let Some(value) = line.strip_prefix("#EXT-X-MAP:") {
                 let attributes = parse_attributes(value);
                 let Some(uri) = attributes.get("URI") else {
@@ -364,6 +444,7 @@ impl Playlist {
         }
 
         resolve_segment_ranges(&mut media.segments)?;
+        let segments_count = media.segments.len() as u64;
 
         if !master.is_empty() {
             if !media.segments.is_empty() || media.init.is_some() {
@@ -386,6 +467,10 @@ impl Playlist {
             media_sequence: media.media_sequence,
             target_duration: media.target_duration,
             playlist_type: media.playlist_type,
+            part_target: media.part_target,
+            parts: media.parts,
+            parts_sequence: media.media_sequence + segments_count,
+
             encryption: media.encryption,
         }))
     }
@@ -402,6 +487,8 @@ struct MediaState {
     media_sequence: u64,
     target_duration: Option<u64>,
     playlist_type: Option<String>,
+    part_target: Option<f64>,
+    parts: Vec<Part>,
     current_key: Option<Key>,
     encryption: Encryption,
 }
@@ -821,6 +908,39 @@ https://cdn.example.com/seg-001.ts
             media.segments[1].uri.as_str(),
             "https://cdn.example.com/seg-001.ts"
         );
+    }
+
+    #[test]
+    fn parses_low_latency_parts() {
+        let text = r#"#EXTM3U
+#EXT-X-VERSION:9
+#EXT-X-TARGETDURATION:4
+#EXT-X-PART-INF:PART-TARGET=1.0
+#EXT-X-MEDIA-SEQUENCE:10
+#EXTINF:4.0,
+seg10.ts
+#EXT-X-PART:DURATION=1.0,URI="part11.0.ts",INDEPENDENT=YES
+#EXT-X-PART:DURATION=1.0,URI="part11.1.ts",BYTERANGE="500@0"
+#EXT-X-PART:DURATION=1.0,URI="part11.2.ts",GAP=YES
+#EXT-X-PRELOAD-HINT:TYPE=PART,URI="part11.3.ts"
+"#;
+        let Playlist::Media(media) = Playlist::parse(&base(), text).unwrap() else {
+            panic!("expected a media playlist");
+        };
+        assert_eq!(media.part_target, Some(1.0));
+        assert_eq!(media.parts_sequence, 11);
+        assert_eq!(media.parts.len(), 3);
+        assert_eq!(
+            media.parts[0].uri.as_str(),
+            "https://example.com/media/part11.0.ts"
+        );
+        assert!(media.parts[0].independent);
+        assert!(!media.parts[0].gap);
+        assert_eq!(media.parts[1].byte_range.unwrap().length, 500);
+        assert!(media.parts[2].gap);
+
+        let invalid = text.replace("PART-TARGET=1.0", "PART-TARGET=0");
+        assert!(Playlist::parse(&base(), &invalid).is_err());
     }
 
     #[test]

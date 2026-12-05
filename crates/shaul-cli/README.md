@@ -127,8 +127,10 @@ tasks for resume; `--status` overrides the default.
 single-init-map fMP4 playlists, AES-128 encrypted segments,
 `#EXT-X-BYTERANGE` and segment-level resume. Live HLS playlists can be recorded
 with `--live-duration` and/or `--live-segments`; recording polls at the
-playlist's target duration and stops at the limit or `#EXT-X-ENDLIST`. Live
-captures are not resumable. DASH supports static manifests with one or more
+playlist's target duration and stops at the limit or `#EXT-X-ENDLIST`.
+Low-latency playlists record `#EXT-X-PART` parts and poll at `PART-TARGET`;
+incomplete parts fall back to the completed segment. Live captures are not
+resumable. DASH supports static manifests with one or more
 Periods using SegmentTemplate, SegmentList or SegmentBase addressing and
 segment-level resume; static multi-Period lists concatenate only when
 MIME/codecs match and every Period has no init or the same init. Dynamic

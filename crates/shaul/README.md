@@ -38,16 +38,17 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 | `xet` | Hugging Face Xet downloads with HTTP fallback |
 
 HLS supports TS and single-init-map fMP4 playlists, AES-128 encryption,
-`#EXT-X-BYTERANGE`, segment-level VOD resume, concurrent segment downloads and
+`#EXT-X-BYTERANGE`, segment-level VOD resume, concurrent segment downloads,
 bounded live capture through `live_duration_secs`/`live_segments` in
-`TaskOptions` (not resumable). SAMPLE-AES is not supported yet. DASH supports static and dynamic
+`TaskOptions` (not resumable), and low-latency `#EXT-X-PART` recording with
+completed-segment fallback. SAMPLE-AES is not supported yet. DASH supports static and dynamic
 single-period manifests with SegmentTemplate, SegmentList or SegmentBase
 addressing, segment-level VOD resume, compatible static multi-period
 concatenation (with `remux_periods`/`transcode_periods` for incompatible
 Periods), bounded dynamic captures with SegmentTemplate + SegmentTimeline
 or a constant-duration template (including `availabilityTimeOffset`), dynamic
 multi-period manifests, and `--live-from-start` DVR-window recording. DRM and
-low-latency chunked delivery are not supported yet.
+low-latency chunked DASH delivery are not supported yet.
 
 ## Quick start
 

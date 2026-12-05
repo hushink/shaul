@@ -39,13 +39,14 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 HLS 支持 TS、单 init map 的 fMP4、AES-128 加密、`#EXT-X-BYTERANGE`、
 点播分片级续传、分片并发下载，以及通过 `TaskOptions` 的
-`live_duration_secs`/`live_segments` 进行有界直播录制（不可续传）；暂不支持
-SAMPLE-AES。DASH 支持静态与动态单 Period 清单、SegmentTemplate/SegmentList/
+`live_duration_secs`/`live_segments` 进行有界直播录制（不可续传），并支持
+低延迟 `#EXT-X-PART` 录制（part 不完整时回退完整分片）；暂不支持 SAMPLE-AES。
+DASH 支持静态与动态单 Period 清单、SegmentTemplate/SegmentList/
 SegmentBase 寻址、点播分片级续传和兼容的静态多 Period 拼接（不兼容 Period
 可用 `remux_periods`/`transcode_periods`）；动态清单支持
 SegmentTemplate + SegmentTimeline 或 constant-duration 模板的有界直播录制、
 `availabilityTimeOffset`、动态多 Period 与 `--live-from-start` DVR 窗口录制。
-暂不支持 DRM 与低延迟分块传输。
+暂不支持 DRM 与 DASH 低延迟分块传输。
 
 ## 快速开始
 

@@ -123,7 +123,8 @@ cancel 默认选择 pending/running/paused，对 resume 默认选择 paused/fail
 的 fMP4、AES-128 加密分片、`#EXT-X-BYTERANGE` 和分片级续传。直播 HLS 可用
 `--live-duration` 和/或 `--live-segments` 录制；后端按 playlist 的 target
 duration 轮询，达到上限或出现 `#EXT-X-ENDLIST` 时停止，且直播录制不支持
-续传。DASH 支持静态多 Period 清单、SegmentTemplate/SegmentList/SegmentBase
+续传。低延迟 playlist 会录制 `#EXT-X-PART` 并按 `PART-TARGET` 轮询；part 不
+完整时回退到完整分片。DASH 支持静态多 Period 清单、SegmentTemplate/SegmentList/SegmentBase
 寻址和分片级续传；静态多 Period 仅在 MIME/codecs 一致、且所有 Period 都没有
 init 或使用同一 init 时拼接。动态单 Period 清单使用 SegmentTemplate +
 SegmentTimeline 或带 `availabilityStartTime` 的 constant-duration
