@@ -302,7 +302,7 @@ mod kani_proofs {
     fn coalesce_sorted_preserves_completed_bytes() {
         let count: u8 = kani::any();
         kani::assume(count <= 3);
-        let mut ranges = Vec::new();
+        let mut ranges: Vec<ByteRange> = Vec::new();
         let mut before = 0_u64;
         for _ in 0..count {
             let start = small(8);
@@ -337,7 +337,7 @@ mod kani_proofs {
         let total = small(8) + 1;
         let count: u8 = kani::any();
         kani::assume(count <= 2);
-        let mut completed = Vec::new();
+        let mut completed: Vec<ByteRange> = Vec::new();
         let mut covered = 0_u64;
         for _ in 0..count {
             let start = small(8);
