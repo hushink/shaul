@@ -33,7 +33,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 | --- | --- |
 | `bt` | BitTorrent, magnet links and `.torrent` files |
 | `dash` | Static VOD DASH (`.mpd`) representations, concatenated into one file |
-| `ftp` | Single-stream resumable `ftp://` and explicit `ftps://` downloads |
+| `ftp` | Resumable `ftp://` and explicit `ftps://` downloads, with multi-connection ranges when the server advertises `REST STREAM` |
 | `hls` | VOD HLS (`.m3u8`) playlists, concatenated into one file |
 | `xet` | Hugging Face Xet downloads with HTTP fallback |
 
@@ -698,8 +698,9 @@ fn attach(mut engine: shaul::DownloadEngine) -> shaul::DownloadEngine {
 - HLS VOD/live capture through the `hls` feature, and DASH VOD/live capture
   through the `dash` feature
 - BitTorrent, magnet and `.torrent` support through the `bt` feature
-- Single-stream `ftp://` downloads with `SIZE`/`MDTM`/`REST` resume, and
-  explicit `ftps://` with `AUTH TLS` on control and data connections
+- `ftp://` downloads with `SIZE`/`MDTM`/`REST` resume and parallel ranges when
+  the server advertises `REST STREAM`, plus explicit `ftps://` with `AUTH TLS`
+  on control and data connections
 - Concurrent multi-file downloads
 - Opt-in content-addressed cache for verified files
 - Persistent queue with priorities, pause/resume/cancel and retry events

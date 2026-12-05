@@ -33,7 +33,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 | --- | --- |
 | `bt` | BitTorrent、magnet 链接和 `.torrent` 文件 |
 | `dash` | 静态点播 DASH（`.mpd`）Representation，拼接成一个输出文件 |
-| `ftp` | 单流、可续传的 `ftp://` 与显式 `ftps://` 下载 |
+| `ftp` | 可续传的 `ftp://` 与显式 `ftps://` 下载；服务器广告 `REST STREAM` 时使用多连接分段 |
 | `hls` | 点播 HLS（`.m3u8`），拼接成一个输出文件 |
 | `xet` | Hugging Face Xet 下载，失败时回退 HTTP |
 
@@ -686,7 +686,8 @@ fn attach(mut engine: shaul::DownloadEngine) -> shaul::DownloadEngine {
 - 通过 `hls` feature 支持 HLS 点播与有界直播录制，通过 `dash` feature 支持
   DASH 点播与有界动态录制
 - 通过 `bt` feature 支持 BitTorrent、magnet 与 `.torrent`
-- 通过 `ftp` feature 支持单流 `ftp://` 下载，使用 `SIZE`/`MDTM`/`REST` 续传；
+- 通过 `ftp` feature 支持 `ftp://` 下载，使用 `SIZE`/`MDTM`/`REST` 续传；
+  服务器广告 `REST STREAM` 时按区间多连接并行；
   显式 `ftps://` 对控制与数据连接执行 `AUTH TLS`
 - 多文件并发下载
 - 可选的、面向已校验文件的内容寻址缓存

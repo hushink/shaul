@@ -8,10 +8,12 @@
 FTP backend for [shaul](https://crates.io/crates/shaul).
 
 This crate adds an optional `ftp://` / `ftps://` / `ftpsi://` parser and a
-single-stream, resumable FTP backend. It uses [`suppaftp`](https://crates.io/crates/suppaftp)
-and supports `SIZE`, `MDTM` and `REST` when the server provides them. FTP does
-not expose Range requests, so downloads are not segmented. A URL ending in `/`
-downloads the directory recursively.
+resumable FTP backend. It uses [`suppaftp`](https://crates.io/crates/suppaftp)
+and supports `SIZE`, `MDTM` and `REST` when the server provides them. FTP has
+no Range requests, but when the server advertises `REST STREAM` via `FEAT`
+large files are split across up to `connections` parallel control/data
+connections; small files and servers without REST stay on one stream. A URL
+ending in `/` downloads the directory recursively.
 
 ## Usage
 
@@ -37,8 +39,12 @@ backend is protocol-isolated: `shaul-core` does not depend on FTP or
 - Directory URLs (`ftp://…/dir/`) are listed with `MLSD` and fall back to
   `LIST`. Symbolic links are skipped, nesting is capped at 8 levels and 10,000
   files, and unsafe listing names are rejected.
-- Resume uses `REST` plus `SIZE`/`MDTM`; if the server rejects `REST`, shaul
-  reconnects and restarts from zero.
+- Resume uses `REST` plus `SIZE`/`MDTM` and stores completed byte ranges. If
+  the server advertises `REST STREAM` but rejects a restart, shaul reconnects
+  and restarts from zero with a single stream.
+- Large downloads use one control/data connection per worker and record each
+  completed range, so a cancelled multi-connection transfer resumes only the
+  missing chunks.
 - FTP transfers participate in the opt-in content-addressed cache when a
   checksum and size are known.
 - Global and per-task bandwidth limits apply to the FTP data stream.
