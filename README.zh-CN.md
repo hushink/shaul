@@ -292,6 +292,9 @@ DASH 链接用 `--include`/`--exclude` 选择变体或 Representation。
 - 使用 eMule Red 变体 ED2K 哈希与 part 哈希校验数据。链接带 AICH 根时按 AICH
   树校验；损坏数据定位到 184,320 字节块，通过 `OP_AICHREQUEST` 块级修复。
 - 续传逐 part 复核 MD4/AICH 哈希；完整临时文件可完全不联网直接完成。
+- 接受 peer 发来的 zlib 压缩文件分片（`OP_COMPRESSEDPART` /
+  `OP_COMPRESSEDPART_I64`），解压后按 MD4/AICH 校验；本客户端从不发送压缩
+  数据或压缩控制包。
 - 严格仅下载：拒绝一切上传请求，不向服务器或 peer 发布文件，也从不发送源交换
   应答。
 - 服务器来自 `[ed2k]` 配置（`servers` / `server_list`），不内置任何服务器。
@@ -305,7 +308,7 @@ DASH 链接用 `--include`/`--exclude` 选择变体或 Representation。
 - 只读 Kad（Kademlia DHT）：加载 eMule `nodes.dat`（v1/v2/v3）和/或
   bootstrap 种子，沿文件哈希向 DHT 靠近，并向最近的节点查询源。发出的请求
   使用 Kad2 UDP 混淆，也接受 zlib 压缩的 Kad 响应。从不写入 Kad：不发布源、
-  关键词、注释，也不应答任何 Kad 请求。暂不支持文件数据传输压缩。
+  关键词、注释，也不应答任何 Kad 请求。
 
 ### 校验与后处理
 
