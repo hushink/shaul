@@ -16,8 +16,9 @@ use shaul_core::{
     BackendCapabilities, ByteRange, Checksum, ChecksumAlgorithm, ConfigCell, ContentCache,
     CoreConfig, DownloadBackend, DownloadOutcome, DownloadRequest, Error, EventKind, EventSink,
     FileOutcome, FileResume, Header, ProxySetting, ResolvedOptions, Resource, ResourceFile,
-    ResourceKind, Result, ResumeCheckpoint, TaskId, TaskResume, Telemetry, Validator, VerifyMode,
-    completed_bytes, merge_ranges, metrics, missing_ranges, part_path, sanitize_file_name,
+    ResourceKind, Result, ResumeCheckpoint, TaskControl, TaskId, TaskResume, Telemetry, Validator,
+    VerifyMode, completed_bytes, merge_ranges, metrics, missing_ranges, part_path,
+    sanitize_file_name,
 };
 use tokio::io::{AsyncSeekExt, AsyncWriteExt, SeekFrom};
 use tokio::sync::Mutex;
@@ -238,24 +239,39 @@ impl HttpBackend {
 
     fn request_rate(&self, request: &DownloadRequest, host: &str) -> Result<RateLimiters> {
         let runtime = self.runtime()?;
-        let task = request
-            .options
-            .task_rate_limit
-            .filter(|value| *value > 0)
-            .map(|rate| {
-                let mut rates = runtime
-                    .task_rates
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if let Some((existing, limiter)) = rates.get(&request.task_id)
-                    && *existing == rate
-                {
-                    return limiter.clone();
+        let task = if let Some(control) = request.events.control(request.task_id) {
+            let mut rates = runtime
+                .task_rates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            Some(match rates.get(&request.task_id) {
+                Some((0, limiter)) => limiter.clone(),
+                _ => {
+                    let limiter = Arc::new(RateLimiter::shared(control.rate_limit_shared()));
+                    rates.insert(request.task_id, (0, limiter.clone()));
+                    limiter
                 }
-                let limiter = Arc::new(RateLimiter::new(rate));
-                rates.insert(request.task_id, (rate, limiter.clone()));
-                limiter
-            });
+            })
+        } else {
+            request
+                .options
+                .task_rate_limit
+                .filter(|value| *value > 0)
+                .map(|rate| {
+                    let mut rates = runtime
+                        .task_rates
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Some((existing, limiter)) = rates.get(&request.task_id)
+                        && *existing == rate
+                    {
+                        return limiter.clone();
+                    }
+                    let limiter = Arc::new(RateLimiter::new(rate));
+                    rates.insert(request.task_id, (rate, limiter.clone()));
+                    limiter
+                })
+        };
         let host = runtime.per_host_rate.map(|rate| {
             let mut rates = runtime
                 .host_rates
@@ -1643,9 +1659,10 @@ impl HttpBackend {
         let child_cancel = request.cancel.child_token();
         let if_range = strong_if_range(&file_resume.validator);
         let workers = request.options.connections.max(1);
+        let control = request.events.control(request.task_id);
 
         let mut set = tokio::task::JoinSet::new();
-        for _ in 0..workers {
+        for index in 0..workers {
             let backend = self.clone();
             let request = request.clone();
             let file = file.clone();
@@ -1659,6 +1676,7 @@ impl HttpBackend {
             let cancel = child_cancel.clone();
             let if_range = if_range.clone();
             let rate = rate.clone();
+            let control = control.clone();
             set.spawn(async move {
                 backend
                     .segment_worker(
@@ -1676,6 +1694,8 @@ impl HttpBackend {
                         if_range,
                         rate,
                         segment_size,
+                        control,
+                        index,
                     )
                     .await
             });
@@ -1789,6 +1809,8 @@ impl HttpBackend {
         if_range: Option<String>,
         rate: RateLimiters,
         slice_max: u64,
+        control: Option<Arc<TaskControl>>,
+        index: usize,
     ) -> std::result::Result<(), FetchError> {
         let mut part = tokio::fs::OpenOptions::new()
             .write(true)
@@ -1799,6 +1821,24 @@ impl HttpBackend {
         loop {
             if cancel.is_cancelled() || range_broken.load(Ordering::SeqCst) {
                 break;
+            }
+            if let Some(control) = &control {
+                while index >= control.connections() {
+                    if cancel.is_cancelled() || table.is_empty() {
+                        return Ok(());
+                    }
+                    let changed = table.wait_change();
+                    tokio::pin!(changed);
+                    changed.as_mut().enable();
+                    if table.is_empty() || index < control.connections() {
+                        continue;
+                    }
+                    tokio::select! {
+                        _ = changed => {}
+                        _ = control.wait_for_change() => {}
+                        _ = cancel.cancelled() => return Ok(()),
+                    }
+                }
             }
             let piece = match table.claim_or_wait(&cancel).await {
                 Work::Piece(piece) => piece,

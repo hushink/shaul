@@ -12,8 +12,8 @@ use shaul_core::rate::RateLimiter;
 use shaul_core::{
     Auth, BackendCapabilities, ByteRange, ConfigCell, ContentCache, CoreConfig, DownloadBackend,
     DownloadOutcome, DownloadRequest, Error, EventKind, EventSink, FileOutcome, FileResume,
-    Resource, ResourceFile, ResourceKind, Result, TaskResume, Validator, VerifyMode, merge_ranges,
-    metrics, missing_ranges, part_path, sanitize_file_name, split_range,
+    Resource, ResourceFile, ResourceKind, Result, TaskControl, TaskResume, Validator, VerifyMode,
+    merge_ranges, metrics, missing_ranges, part_path, sanitize_file_name, split_range,
 };
 use suppaftp::tokio::{AsyncRustlsConnector, AsyncRustlsFtpStream};
 use suppaftp::types::FileType;
@@ -155,7 +155,7 @@ impl FtpBackend {
         total: u64,
         completed: Vec<ByteRange>,
         task_resume: &mut TaskResume,
-        rate_bps: Option<u64>,
+        rate_bps: Option<Arc<RateLimiter>>,
     ) -> Result<SegmentedFtpOutcome> {
         let chunk_size = effective_segment_size(
             total,
@@ -221,7 +221,8 @@ impl FtpBackend {
         let checkpoint_lock = Arc::new(AsyncMutex::new(()));
         let rest_failed = Arc::new(AtomicBool::new(false));
         let child_cancel = request.cancel.child_token();
-        let rate = rate_bps.map(|bps| Arc::new(RateLimiter::new(bps)));
+        let rate = rate_bps;
+        let control = request.events.control(request.task_id);
         let ca_certificate = self.ca_certificate();
         let workers = request
             .options
@@ -230,7 +231,7 @@ impl FtpBackend {
             .min(queue.lock().map(|queue| queue.len()).unwrap_or(1));
 
         let mut set = tokio::task::JoinSet::new();
-        for _ in 0..workers {
+        for index in 0..workers {
             set.spawn(segmented_ftp_worker(
                 request.clone(),
                 remote_path.to_string(),
@@ -248,6 +249,8 @@ impl FtpBackend {
                 rate.clone(),
                 rest_failed.clone(),
                 ca_certificate.clone(),
+                control.clone(),
+                index,
             ));
         }
 
@@ -358,6 +361,8 @@ async fn segmented_ftp_worker(
     rate: Option<Arc<RateLimiter>>,
     rest_failed: Arc<AtomicBool>,
     ca_certificate: Option<PathBuf>,
+    control: Option<Arc<TaskControl>>,
+    index: usize,
 ) -> std::result::Result<(), SegmentError> {
     let mut part_file = tokio::fs::OpenOptions::new()
         .write(true)
@@ -367,6 +372,22 @@ async fn segmented_ftp_worker(
     loop {
         if cancel.is_cancelled() || rest_failed.load(Ordering::SeqCst) {
             break;
+        }
+        if let Some(control) = &control {
+            while index >= control.connections() {
+                if cancel.is_cancelled() {
+                    return Ok(());
+                }
+                let empty = queue.lock().map(|queue| queue.is_empty()).unwrap_or(true);
+                if empty {
+                    return Ok(());
+                }
+                tokio::select! {
+                    _ = control.wait_for_change() => {}
+                    _ = cancel.cancelled() => return Ok(()),
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                }
+            }
         }
         let chunk = {
             let mut queue = queue.lock().map_err(|_| {
@@ -484,6 +505,20 @@ async fn segmented_ftp_worker(
             .map_err(SegmentError::Fatal)?;
     }
     Ok(())
+}
+
+fn task_rate(request: &DownloadRequest) -> Option<Arc<RateLimiter>> {
+    let global = request.options.rate_limit.filter(|rate| *rate > 0);
+    if let Some(control) = request.events.control(request.task_id) {
+        return Some(Arc::new(match global {
+            Some(global) => RateLimiter::min_with_shared(global, control.rate_limit_shared()),
+            None => RateLimiter::shared(control.rate_limit_shared()),
+        }));
+    }
+    request
+        .options
+        .rate_limit_bps()
+        .map(|rate| Arc::new(RateLimiter::new(rate)))
 }
 
 fn contiguous_end(completed: &[ByteRange]) -> u64 {
@@ -940,7 +975,7 @@ impl DownloadBackend for FtpBackend {
                         total,
                         completed,
                         &mut task_resume,
-                        request.options.rate_limit_bps(),
+                        task_rate(&request),
                     )
                     .await?
                 {
@@ -1082,7 +1117,7 @@ impl DownloadBackend for FtpBackend {
             }
         };
 
-        let limiter = request.options.rate_limit_bps().map(RateLimiter::new);
+        let limiter = task_rate(&request);
         let mut buffer = vec![0u8; READ_BUFFER_SIZE];
         let mut since_checkpoint = 0u64;
         loop {

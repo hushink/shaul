@@ -425,6 +425,33 @@ async fn core_reload_is_allowed_while_a_task_is_running() {
 }
 
 #[tokio::test]
+async fn task_handle_exposes_live_controls() {
+    let base = tempfile::tempdir().unwrap();
+    let config = config(base.path());
+    let runtime = DownloadRuntime::new(config).unwrap();
+    let engine = runtime.engine();
+    let task = engine
+        .add(
+            Link::new("https://example.com/file").unwrap(),
+            base.path().join("out"),
+            TaskOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    let handle = engine.handle(task.id).await.unwrap();
+    assert_eq!(handle.id(), task.id);
+    handle.set_connections(3);
+    assert_eq!(handle.connections(), 3);
+    handle.set_rate_limit(4096);
+    assert_eq!(handle.rate_limit(), 4096);
+    assert_eq!(handle.pause().await.unwrap().state, TaskState::Paused);
+    assert_eq!(handle.resume().await.unwrap().state, TaskState::Pending);
+    assert_eq!(handle.cancel().await.unwrap().state, TaskState::Cancelled);
+    assert_eq!(handle.status().await.unwrap().state, TaskState::Cancelled);
+}
+
+#[tokio::test]
 async fn reload_updates_per_crate_configs_and_keeps_the_old_engine_on_failure() {
     let base = tempfile::tempdir().unwrap();
     let config = config(base.path());

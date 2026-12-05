@@ -16,7 +16,7 @@ use crate::config::{CoreConfig, ResolvedOptions};
 use crate::config_cell::ConfigCell;
 use crate::disk::ensure_free_space;
 use crate::error::{Error, Result};
-use crate::event::{EventKind, EventSink};
+use crate::event::{DownloadEvent, EventKind, EventSink, TaskControl};
 use crate::finalizer::{FinalizeContext, FinalizerPipeline};
 use crate::link::Link;
 use crate::parser::ParseOptions;
@@ -278,6 +278,15 @@ impl DownloadEngine {
         let mut options = config.value.resolve(&task.destination, &task.options)?;
         if !capabilities.resume {
             options.resume = false;
+        }
+        if self.events.control(id).is_none() {
+            self.events.register_control(
+                id,
+                Arc::new(TaskControl::new(
+                    options.connections,
+                    options.task_rate_limit.unwrap_or(0),
+                )),
+            );
         }
         let resume = if capabilities.resume && options.resume {
             task.resume.clone()
@@ -774,25 +783,7 @@ impl DownloadEngine {
     /// later be restarted with [`DownloadEngine::resume`] or `run_task`;
     /// pausing a completed task is an error.
     pub async fn pause(&self, id: TaskId) -> Result<Task> {
-        let task = self
-            .store
-            .update(
-                id,
-                Box::new(|task| {
-                    if task.state == TaskState::Completed {
-                        return Err(Error::InvalidState("task already completed".to_string()));
-                    }
-                    task.state = TaskState::Paused;
-                    reset_downloading_files(task);
-                    Ok(())
-                }),
-            )
-            .await?;
-        if let Some(token) = self.running.lock().await.get(&id) {
-            token.cancel();
-        }
-        self.events.emit(EventKind::TaskPaused { task_id: id });
-        Ok(task)
+        pause_task(&self.store, &self.running, &self.events, id).await
     }
 
     /// Marks a task cancelled and cancels its in-flight transfer, if any. A
@@ -800,54 +791,14 @@ impl DownloadEngine {
     /// [`DownloadEngine::resume`] to move it back to pending. Cancelling an
     /// already completed task is an error.
     pub async fn cancel(&self, id: TaskId) -> Result<Task> {
-        let task = self
-            .store
-            .update(
-                id,
-                Box::new(|task| {
-                    if task.state == TaskState::Completed {
-                        return Err(Error::InvalidState("task already completed".to_string()));
-                    }
-                    task.state = TaskState::Cancelled;
-                    reset_downloading_files(task);
-                    Ok(())
-                }),
-            )
-            .await?;
-        if let Some(token) = self.running.lock().await.get(&id) {
-            token.cancel();
-        }
-        self.events.emit(EventKind::TaskCancelled { task_id: id });
-        Ok(task)
+        cancel_task(&self.store, &self.running, &self.events, id).await
     }
 
     /// Moves a task back to `Pending` and clears its error so the next run
     /// retries it, reusing any saved resume manifest. Resuming a running or
     /// already completed task is an error.
     pub async fn resume(&self, id: TaskId) -> Result<Task> {
-        let task = self
-            .store
-            .update(
-                id,
-                Box::new(|task| {
-                    if task.state == TaskState::Running {
-                        return Err(Error::InvalidState("task is already running".to_string()));
-                    }
-                    if task.state == TaskState::Completed {
-                        return Err(Error::InvalidState("task already completed".to_string()));
-                    }
-                    task.state = TaskState::Pending;
-                    task.error = None;
-                    reset_downloading_files(task);
-                    Ok(())
-                }),
-            )
-            .await?;
-        self.events.emit(EventKind::TaskStateChanged {
-            task_id: id,
-            state: TaskState::Pending,
-        });
-        Ok(task)
+        resume_task(&self.store, &self.running, &self.events, id).await
     }
 
     /// Returns all tasks known to the store, oldest first.
@@ -859,6 +810,188 @@ impl DownloadEngine {
     pub async fn status(&self, id: TaskId) -> Result<Task> {
         self.store.load(id).await
     }
+
+    /// Returns a handle for a stored task.
+    ///
+    /// The handle exposes the latest status, pause/cancel/resume and live
+    /// per-task controls. It registers a control for the task if one does not
+    /// exist yet; the control is shared with backends while the task runs.
+    pub async fn handle(&self, id: TaskId) -> Result<TaskHandle> {
+        let task = self.store.load(id).await?;
+        let resolved = self.config.resolve(&task.destination, &task.options)?;
+        let control = self.events.control(id).unwrap_or_else(|| {
+            let control = Arc::new(TaskControl::new(
+                resolved.connections,
+                resolved.task_rate_limit.unwrap_or(0),
+            ));
+            self.events.register_control(id, control.clone());
+            control
+        });
+        Ok(TaskHandle {
+            id,
+            store: Arc::clone(&self.store),
+            running: Arc::clone(&self.running),
+            events: self.events.clone(),
+            control,
+        })
+    }
+}
+
+/// Cloneable handle to one task's status, events and live controls.
+///
+/// Obtained from [`DownloadEngine::handle`]. Pausing, cancelling and resuming
+/// through the handle mirror the engine methods. Rate-limit changes apply to
+/// in-flight HTTP and FTP transfers; connection-limit changes are applied by
+/// workers between claims and, when raised above the configured worker pool,
+/// on the next run.
+#[derive(Clone)]
+pub struct TaskHandle {
+    id: TaskId,
+    store: Arc<dyn TaskStore>,
+    running: Arc<Mutex<HashMap<TaskId, CancellationToken>>>,
+    events: EventSink,
+    control: Arc<TaskControl>,
+}
+
+impl TaskHandle {
+    /// Task identifier.
+    pub fn id(&self) -> TaskId {
+        self.id
+    }
+
+    /// Loads the latest stored task state, including its resume manifest.
+    pub async fn status(&self) -> Result<Task> {
+        self.store.load(self.id).await
+    }
+
+    /// Opens a new receiver on the engine's event stream.
+    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<DownloadEvent> {
+        self.events.subscribe()
+    }
+
+    /// Pauses the task and cancels any in-flight transfer.
+    pub async fn pause(&self) -> Result<Task> {
+        pause_task(&self.store, &self.running, &self.events, self.id).await
+    }
+
+    /// Cancels the task and its in-flight transfer.
+    pub async fn cancel(&self) -> Result<Task> {
+        cancel_task(&self.store, &self.running, &self.events, self.id).await
+    }
+
+    /// Moves the task back to pending. Call [`DownloadEngine::run_task`] to
+    /// start it again; the handle does not own the engine.
+    pub async fn resume(&self) -> Result<Task> {
+        resume_task(&self.store, &self.running, &self.events, self.id).await
+    }
+
+    /// Current connection limit for this task.
+    pub fn connections(&self) -> usize {
+        self.control.connections()
+    }
+
+    /// Updates the connection limit for this task.
+    pub fn set_connections(&self, connections: usize) {
+        self.control.set_connections(connections);
+    }
+
+    /// Current per-task rate limit in bytes per second; `0` means unlimited.
+    pub fn rate_limit(&self) -> u64 {
+        self.control.rate_limit()
+    }
+
+    /// Updates the per-task rate limit; `0` removes it.
+    pub fn set_rate_limit(&self, bytes_per_second: u64) {
+        self.control.set_rate_limit(bytes_per_second);
+    }
+
+    /// Returns the shared control used by backends.
+    pub fn control(&self) -> &Arc<TaskControl> {
+        &self.control
+    }
+}
+
+async fn pause_task(
+    store: &Arc<dyn TaskStore>,
+    running: &Arc<Mutex<HashMap<TaskId, CancellationToken>>>,
+    events: &EventSink,
+    id: TaskId,
+) -> Result<Task> {
+    let task = store
+        .update(
+            id,
+            Box::new(|task| {
+                if task.state == TaskState::Completed {
+                    return Err(Error::InvalidState("task already completed".to_string()));
+                }
+                task.state = TaskState::Paused;
+                reset_downloading_files(task);
+                Ok(())
+            }),
+        )
+        .await?;
+    if let Some(token) = running.lock().await.get(&id) {
+        token.cancel();
+    }
+    events.emit(EventKind::TaskPaused { task_id: id });
+    Ok(task)
+}
+
+async fn cancel_task(
+    store: &Arc<dyn TaskStore>,
+    running: &Arc<Mutex<HashMap<TaskId, CancellationToken>>>,
+    events: &EventSink,
+    id: TaskId,
+) -> Result<Task> {
+    let task = store
+        .update(
+            id,
+            Box::new(|task| {
+                if task.state == TaskState::Completed {
+                    return Err(Error::InvalidState("task already completed".to_string()));
+                }
+                task.state = TaskState::Cancelled;
+                reset_downloading_files(task);
+                Ok(())
+            }),
+        )
+        .await?;
+    if let Some(token) = running.lock().await.get(&id) {
+        token.cancel();
+    }
+    events.emit(EventKind::TaskCancelled { task_id: id });
+    Ok(task)
+}
+
+async fn resume_task(
+    store: &Arc<dyn TaskStore>,
+    running: &Arc<Mutex<HashMap<TaskId, CancellationToken>>>,
+    events: &EventSink,
+    id: TaskId,
+) -> Result<Task> {
+    let _ = running;
+    let task = store
+        .update(
+            id,
+            Box::new(|task| {
+                if task.state == TaskState::Running {
+                    return Err(Error::InvalidState("task is already running".to_string()));
+                }
+                if task.state == TaskState::Completed {
+                    return Err(Error::InvalidState("task already completed".to_string()));
+                }
+                task.state = TaskState::Pending;
+                task.error = None;
+                reset_downloading_files(task);
+                Ok(())
+            }),
+        )
+        .await?;
+    events.emit(EventKind::TaskStateChanged {
+        task_id: id,
+        state: TaskState::Pending,
+    });
+    Ok(task)
 }
 
 fn required_download_bytes(request: &DownloadRequest) -> Option<u64> {
@@ -1031,6 +1164,29 @@ mod tests {
             high_old.clone(),
         ]);
         assert_eq!(ordered, vec![high_old.id, high_new.id, normal.id, low.id]);
+    }
+
+    #[tokio::test]
+    async fn task_handle_reports_status_and_applies_controls() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, store) = engine_with_store(dir.path());
+        let task = task("handle", None, 1);
+        store.save(&task).await.unwrap();
+
+        let handle = engine.handle(task.id).await.unwrap();
+        assert_eq!(handle.id(), task.id);
+        assert_eq!(handle.status().await.unwrap().id, task.id);
+        handle.set_connections(7);
+        assert_eq!(handle.connections(), 7);
+        handle.set_rate_limit(1234);
+        assert_eq!(handle.rate_limit(), 1234);
+
+        let paused = handle.pause().await.unwrap();
+        assert_eq!(paused.state, TaskState::Paused);
+        let resumed = handle.resume().await.unwrap();
+        assert_eq!(resumed.state, TaskState::Pending);
+        let cancelled = handle.cancel().await.unwrap();
+        assert_eq!(cancelled.state, TaskState::Cancelled);
     }
 
     #[tokio::test]

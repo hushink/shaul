@@ -354,6 +354,24 @@ Cancelling a segmented transfer pauses it (state `Paused`) and keeps the
 checkpointed `.part` file; run it again to resume. A task locked by a live
 runner returns `invalid task state: already running`.
 
+## Task handles and live controls
+
+`engine.handle(id)` returns a cloneable `TaskHandle` for one task. It exposes
+the latest status, a new event receiver and the same pause/cancel/resume
+operations as the engine, plus live per-task controls:
+
+```rust
+let handle = engine.handle(task.id).await?;
+handle.set_rate_limit(2 * 1024 * 1024); // applies to in-flight HTTP/FTP transfers
+handle.set_connections(4);              // applied by workers between claims
+let status = handle.status().await?;
+handle.pause().await?;
+// handle.subscribe() opens another event receiver.
+```
+
+Connection decreases take effect between claims. Increases work up to the
+worker pool created when the task started; larger values apply on the next run.
+
 ## Reloading configuration at run time
 
 `DownloadRuntime` keeps the engine, task store and event stream together so
@@ -704,6 +722,7 @@ fn attach(mut engine: shaul::DownloadEngine) -> shaul::DownloadEngine {
 - Concurrent multi-file downloads
 - Opt-in content-addressed cache for verified files
 - Persistent queue with priorities, pause/resume/cancel and retry events
+- `TaskHandle` for live per-task status, events and connection/rate controls
 - Typed events, NDJSON output and low-cardinality telemetry metrics
 
 ## Examples

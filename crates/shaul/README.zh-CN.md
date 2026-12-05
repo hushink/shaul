@@ -352,6 +352,23 @@ async fn main() -> shaul::Result<()> {
 再次运行即可续传。若任务正被另一个存活的 worker 持有，会返回
 `invalid task state: already running`。
 
+## 任务句柄与运行中控制
+
+`engine.handle(id)` 返回可克隆的 `TaskHandle`，提供最新状态、新的事件接收器，
+以及与引擎一致的暂停/取消/恢复操作，并支持运行中调整：
+
+```rust
+let handle = engine.handle(task.id).await?;
+handle.set_rate_limit(2 * 1024 * 1024); // 立即作用于在途 HTTP/FTP 传输
+handle.set_connections(4);              // worker 在下一次领取前生效
+let status = handle.status().await?;
+handle.pause().await?;
+// handle.subscribe() 可再开一个事件接收器。
+```
+
+降低连接数会在两次领取之间生效；提高连接数在任务启动时创建的 worker 池范围内
+生效，更大的值需要下次运行。
+
 ## 运行时重载配置
 
 `DownloadRuntime` 把引擎、任务存储与事件流放在一起，保存新配置后无需重建
@@ -691,7 +708,8 @@ fn attach(mut engine: shaul::DownloadEngine) -> shaul::DownloadEngine {
   显式 `ftps://` 对控制与数据连接执行 `AUTH TLS`
 - 多文件并发下载
 - 可选的、面向已校验文件的内容寻址缓存
-- 持久队列，支持优先级、暂停/恢复/取消与重试事件
+- 持久队列，支持优先级、暂停/恢复/取消与重试事件；`TaskHandle` 提供运行中
+  状态、事件以及连接数/限速调整
 - 类型化事件、NDJSON 输出与低基数 telemetry 指标
 
 ## 示例

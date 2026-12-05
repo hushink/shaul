@@ -6,8 +6,8 @@
 - 已完成线：1.5 流媒体加固（交替音轨/转封装）与 DASH 多 Period/直播均已
   交付；本地 Xet CAS fixture 已补齐。DASH 专属后续见
   [shaul-dash README](../crates/shaul-dash/README.zh-CN.md#todo--future-work)。
-- 下一开发线：NTLM（单独评估）、TaskHandle 运行中控制等；HTTP 侧已吸收
-  Prism 的工作窃取、自适应请求与学习型主机上限。
+- 下一开发线：NTLM（单独评估）、GCRA 层级限速、MCP/本地 IPC 等；HTTP 侧已
+  吸收 Prism 的工作窃取、自适应请求与学习型主机上限。
 - 目标：在不破坏 1.0 兼容性的前提下，把 shaul 从“能下载”推进到“可长期运行、可嵌入、可扩展”的生产级下载引擎。
 
 ## 原则
@@ -204,6 +204,8 @@ pub struct ExtractorFinalizer { /* registry */ }
 - [x] 磁盘预分配：`fallocate`/文件分配信息预留块，不支持时回退 `set_len`；
   HTTP 与 FTP 的 `.part` 文件均已接入。设计见
   [ADR 0027](adr/0027-disk-preallocation.md)。
+- [x] `TaskHandle`：单任务状态/事件、pause/cancel/resume，以及运行中连接数
+  与限速调整。设计见 [ADR 0028](adr/0028-task-handles.md)。
 - [x] `shaul clean --orphans` 清理已完成/取消任务遗留的 `.part`。
 - [x] 内置解压的条目数/展开大小上限（100,000 条目、100 GiB）。
 
