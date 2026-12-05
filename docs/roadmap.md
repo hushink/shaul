@@ -6,10 +6,9 @@
 - 已完成线：1.5 流媒体加固（交替音轨/转封装）与 DASH 多 Period/直播均已
   交付；本地 Xet CAS fixture 已补齐。DASH 专属后续见
   [shaul-dash README](../crates/shaul-dash/README.zh-CN.md#todo--future-work)。
-- MCP 本地 stdio 服务已交付（`shaul mcp`，见
-  [ADR 0032](adr/0032-mcp-stdio-server.md)）；GCRA 层级限速已在 HTTP/FTP/ED2K
-  交付（见 [ADR 0029](adr/0029-hierarchical-gcra-rate-limiting.md)）；NTLM
-  经评估暂不实现（见 [ADR 0031](adr/0031-ntlm-evaluation.md)）。
+- GCRA 层级限速已在 HTTP/FTP/ED2K 交付（见
+  [ADR 0029](adr/0029-hierarchical-gcra-rate-limiting.md)）；NTLM 经评估暂不
+  实现（见 [ADR 0031](adr/0031-ntlm-evaluation.md)）；MCP/本地 IPC 明确不做。
 - DASH 静态 Period 转码已交付（`--transcode-periods`，见
   [ADR 0033](adr/0033-dash-period-transcoding.md)）；DASH/HLS 点播的源键控输出
   缓存已交付（见 [ADR 0034](adr/0034-source-keyed-output-cache.md)）。

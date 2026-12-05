@@ -53,7 +53,7 @@ suppaftp = { version = "13.1", default-features = false, features = ["tokio", "t
 tar = "0.4"
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "signal", "macros", "sync", "time", "fs", "io-util", "io-std"] }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "signal", "macros", "sync", "time", "fs", "io-util"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12", "logging"] }
 toml = "1"

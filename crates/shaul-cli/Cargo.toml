@@ -44,5 +44,4 @@ uuid.workspace = true
 [dev-dependencies]
 hex.workspace = true
 sha2.workspace = true
-shaul-testserver = { path = "../shaul-testserver" }
 tempfile.workspace = true

@@ -107,9 +107,6 @@ $ shaul download https://example.com/video/manifest.mpd --include '*1080*'
 $ shaul download https://example.com/live/manifest.mpd --live-duration 10m
 $ shaul download https://example.com/live/manifest.mpd --live-segments 300
 
-# 供 Agent 客户端使用的 Model Context Protocol 服务（stdin/stdout 上的 JSON-RPC）
-$ shaul mcp
-
 # Hugging Face 仓库快照
 $ export HF_TOKEN=hf_...
 $ shaul download https://huggingface.co/org/repo \
