@@ -112,6 +112,9 @@ $ shaul download https://example.com/video/manifest.mpd --include '*1080*'
 $ shaul download https://example.com/live/manifest.mpd --live-duration 10m
 $ shaul download https://example.com/live/manifest.mpd --live-segments 300
 
+# Model Context Protocol server for agent clients (JSON-RPC over stdin/stdout)
+$ shaul mcp
+
 # Hugging Face repository snapshot
 $ export HF_TOKEN=hf_...
 $ shaul download https://huggingface.co/org/repo \

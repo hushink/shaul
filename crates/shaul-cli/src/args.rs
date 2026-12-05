@@ -114,6 +114,8 @@ pub enum Commands {
     Stats,
     /// Remove finished tasks and/or content-cache entries
     Clean(CleanArgs),
+    /// Serve the Model Context Protocol over stdin/stdout
+    Mcp,
     /// Generate shell completions
     Completions { shell: clap_complete::Shell },
 }

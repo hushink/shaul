@@ -7,6 +7,7 @@ mod args;
 mod config;
 mod config_edit;
 mod maintenance;
+mod mcp;
 mod render;
 mod support;
 
@@ -99,6 +100,7 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Doctor => maintenance::command_doctor(&config, &config_path, json).await,
         Commands::Stats => maintenance::command_stats(&config, json).await,
         Commands::Clean(args) => maintenance::command_clean(&config, args, json).await,
+        Commands::Mcp => mcp::serve(config).await,
         Commands::Completions { shell } => {
             let mut command = Cli::command();
             clap_complete::generate(shell, &mut command, "shaul", &mut std::io::stdout());

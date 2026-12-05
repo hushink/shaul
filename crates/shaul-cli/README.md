@@ -94,7 +94,16 @@ $ shaul stats
 $ shaul clean --finished --cache
 $ shaul config init|show|get|set|edit|path
 $ shaul completions bash
+
+# Model Context Protocol server for agent clients (JSON-RPC over stdio)
+$ shaul mcp
 ```
+
+`shaul mcp` serves the Model Context Protocol (`2024-11-05`) over stdin/stdout.
+Tools are `add_download`, `list_tasks`, `task_status`, `start_task`,
+`pause_task`, `resume_task` and `cancel_task`. Downloads run in the background;
+stdout carries protocol messages only and diagnostics go to stderr. Task
+summaries redact link, header and mirror credentials.
 
 Common flags: `--dir`, `--output`, `--checksum`, `--verify/--no-verify`,
 `--extract/--no-extract`, `--extract-dir`, `--delete-archive`,

@@ -92,7 +92,15 @@ $ shaul stats
 $ shaul clean --finished --cache
 $ shaul config init|show|get|set|edit|path
 $ shaul completions bash
+
+# 供 Agent 客户端使用的 Model Context Protocol 服务（stdin/stdout 上的 JSON-RPC）
+$ shaul mcp
 ```
+
+`shaul mcp` 在 stdin/stdout 上提供 Model Context Protocol（`2024-11-05`）。
+工具包括 `add_download`、`list_tasks`、`task_status`、`start_task`、
+`pause_task`、`resume_task` 和 `cancel_task`。下载在后台运行；stdout 只承载
+协议消息，诊断日志写到 stderr。任务摘要会隐藏链接、请求头和镜像中的凭据。
 
 常用参数：`--dir`、`--output`、`--checksum`、`--verify/--no-verify`、
 `--extract/--no-extract`、`--extract-dir`、`--delete-archive`、
