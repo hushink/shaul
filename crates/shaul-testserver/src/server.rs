@@ -557,8 +557,13 @@ async fn serve(
 
     let body_len = content_end - content_start;
     let truncated = plan.truncate.is_some_and(|after| after < body_len);
+    let content_type = route
+        .route
+        .content_type
+        .as_deref()
+        .unwrap_or("application/octet-stream");
     let mut head = format!(
-        "HTTP/1.1 {status} {}\r\nContent-Length: {body_len}\r\nAccept-Ranges: bytes\r\nContent-Type: application/octet-stream\r\n",
+        "HTTP/1.1 {status} {}\r\nContent-Length: {body_len}\r\nAccept-Ranges: bytes\r\nContent-Type: {content_type}\r\n",
         reason(status)
     );
     if let Some(tag) = route.route.strong_tag() {
@@ -594,6 +599,7 @@ async fn serve(
         content_start,
         body_len,
         route.route.seed,
+        route.route.body.as_deref(),
         plan.throttle,
         limit,
     )
@@ -608,6 +614,7 @@ async fn write_body(
     start: u64,
     len: u64,
     seed: u8,
+    body: Option<&[u8]>,
     throttle: Option<u64>,
     limit: u64,
 ) -> u64 {
@@ -621,8 +628,18 @@ async fn write_body(
             deadline += Duration::from_secs_f64(size as f64 / rate as f64);
             tokio::time::sleep_until(deadline.into()).await;
         }
-        let bytes = pattern_range(start + offset, size, seed);
-        if stream.write_all(&bytes).await.is_err() {
+        let written = match body {
+            Some(body) => {
+                let begin = usize::try_from(start + offset).unwrap_or(body.len());
+                let end = begin.saturating_add(usize::try_from(size).unwrap_or(0));
+                stream.write_all(&body[begin..end.min(body.len())]).await
+            }
+            None => {
+                let bytes = pattern_range(start + offset, size, seed);
+                stream.write_all(&bytes).await
+            }
+        };
+        if written.is_err() {
             return offset;
         }
         offset += size;

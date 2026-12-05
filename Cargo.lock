@@ -3845,6 +3845,7 @@ dependencies = [
  "shaul-hls",
  "shaul-http",
  "shaul-hub",
+ "shaul-testserver",
  "tar",
  "tempfile",
  "tokio",
