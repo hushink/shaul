@@ -226,6 +226,10 @@ pub struct TaskOptions {
     /// external `ffmpeg`.
     #[serde(default)]
     pub remux_periods: Option<bool>,
+    /// Re-encode DASH Periods to a common codec pair before joining them.
+    /// Implies [`TaskOptions::remux_periods`].
+    #[serde(default)]
+    pub transcode_periods: Option<bool>,
     /// Download DASH text tracks as separate sidecar files.
     #[serde(default)]
     pub subtitles: Option<bool>,

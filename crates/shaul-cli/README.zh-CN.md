@@ -130,8 +130,10 @@ SegmentTimeline 或带 `availabilityStartTime` 的 constant-duration
 SegmentTemplate；动态录制使用同样的 `--live-duration` / `--live-segments`
 限制，按 `minimumUpdatePeriod` 轮询，清单变为静态或 Period 结束时停止。
 动态多 Period 清单会跨轮询持续跟进。`availabilityTimeOffset` 生效，
-`--live-from-start` 让 constant-duration 录制从 DVR 窗口起点开始。暂不支持
-SAMPLE-AES 与 DRM。
+`--live-from-start` 让 constant-duration 录制从 DVR 窗口起点开始。静态多
+Period 在 init/MIME/codecs 不兼容时可用 `--remux-periods`（流拷贝）或
+`--transcode-periods`（MP4 转 H.264/AAC，WebM 转 VP9/Opus；隐含
+`--remux-periods`）拼接。暂不支持 SAMPLE-AES 与 DRM。
 
 `--method`、`--data`、`--data-file` 只适用于直接 HTTP(S) 链接。未指定
 `--method` 时，`--data` 隐含 `POST`。这类请求是单请求语义：不分片、不续传、

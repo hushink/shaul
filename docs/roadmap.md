@@ -10,6 +10,8 @@
   [ADR 0032](adr/0032-mcp-stdio-server.md)）；GCRA 层级限速已在 HTTP/FTP/ED2K
   交付（见 [ADR 0029](adr/0029-hierarchical-gcra-rate-limiting.md)）；NTLM
   经评估暂不实现（见 [ADR 0031](adr/0031-ntlm-evaluation.md)）。
+- DASH 静态 Period 转码已交付（`--transcode-periods`，见
+  [ADR 0033](adr/0033-dash-period-transcoding.md)）。
 - 下一开发线：DASH/HLS 低延迟分块、DRM 与 Kani 验证；HTTP 侧已吸收 Prism 的
   工作窃取、自适应请求与学习型主机上限。
 - 目标：在不破坏 1.0 兼容性的前提下，把 shaul 从“能下载”推进到“可长期运行、可嵌入、可扩展”的生产级下载引擎。

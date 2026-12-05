@@ -64,6 +64,15 @@ external `ffmpeg` stream copy:
 $ shaul download https://example.com/video/manifest.mpd --remux-periods
 ```
 
+When the codecs cannot be joined with a stream copy, `--transcode-periods`
+re-encodes every Period to H.264/AAC for MP4 or VP9/Opus for WebM before
+joining. It implies `--remux-periods` and requires an `ffmpeg` build with those
+encoders:
+
+```console
+$ shaul download https://example.com/video/manifest.mpd --transcode-periods
+```
+
 Download static text tracks as sidecar files next to the output:
 
 ```console
@@ -156,10 +165,8 @@ These items are not implemented and do not change the currently supported
 behavior. DASH-specific follow-ups are tracked here instead of the project
 roadmap:
 
-- Transcoding Periods whose codecs cannot be joined with an ffmpeg stream copy
-  (`--remux-periods` only copies streams; it does not re-encode)
-- Low-latency chunked delivery (chunked CMAF); `availabilityTimeOffset` and
-  DVR-window start selection are supported
+- Low-latency chunked delivery (chunked CMAF); `availabilityTimeOffset`,
+  DVR-window start selection and Period transcoding are supported
 - DRM (`ContentProtection`, CENC)
 - Content-addressed cache for the final output
 

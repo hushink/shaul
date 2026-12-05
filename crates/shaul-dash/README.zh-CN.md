@@ -59,6 +59,14 @@ $ shaul download https://example.com/video/manifest.mpd --period 2
 $ shaul download https://example.com/video/manifest.mpd --remux-periods
 ```
 
+codecs 无法通过流拷贝拼接时，`--transcode-periods` 会先把每个 Period 重新
+编码为 MP4 的 H.264/AAC 或 WebM 的 VP9/Opus，再拼接输出。该选项隐含
+`--remux-periods`，并要求 ffmpeg 构建包含对应编码器：
+
+```console
+$ shaul download https://example.com/video/manifest.mpd --transcode-periods
+```
+
 把静态文本轨下载为输出文件旁边的 sidecar 文件：
 
 ```console
@@ -135,10 +143,8 @@ $ shaul download https://example.com/video/manifest.mpd --thumbnails
 以下项目尚未实现，不影响当前已支持的能力。DASH 专属的后续工作集中记录在
 此 crate README，而不是根 roadmap：
 
-- 无法通过 ffmpeg 流拷贝拼接、必须重新编码的 Period codecs（
-  `--remux-periods` 只做流拷贝，不转码）
-- 低延迟分块传输（chunked CMAF）；`availabilityTimeOffset` 与从 DVR 窗口
-  起点录制已支持
+- 低延迟分块传输（chunked CMAF）；`availabilityTimeOffset`、从 DVR 窗口起点
+  录制与 Period 转码已支持
 - DRM（`ContentProtection`、CENC）
 - 最终输出的内容寻址缓存
 

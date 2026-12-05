@@ -273,7 +273,9 @@ HTTPS URLs also accept `/tree/<rev>`, `/blob/<rev>/<path>` and
   Periods are incompatible, `--period <id|1-based index>` downloads one Period
   (video and, with `--mux-audio`, audio from that same Period), or
   `--remux-periods` downloads each Period separately and joins them with an
-  external `ffmpeg` stream copy.
+  external `ffmpeg` stream copy. `--transcode-periods` re-encodes each Period
+  to H.264/AAC (MP4) or VP9/Opus (WebM) first, for codecs a stream copy cannot
+  join; it implies `--remux-periods`.
 - Separate audio AdaptationSets can be muxed with `--mux-audio` through an
   external `ffmpeg`; `--audio-include`/`--audio-exclude` select the rendition.
 - `--subtitles` downloads static text AdaptationSets as sidecar files named
@@ -301,9 +303,8 @@ HTTPS URLs also accept `/tree/<rev>`, `/blob/<rev>/<path>` and
   the local clock) to compute availability; `availabilityTimeOffset` makes
   segments available earlier, and `--live-from-start` records from the start
   of the DVR window. Dynamic captures are not resumable.
-- DRM (`ContentProtection`), transcoding Period codecs that cannot be joined
-  with an ffmpeg stream copy, and low-latency chunked delivery are not
-  supported yet.
+- DRM (`ContentProtection`) and low-latency chunked delivery are not supported
+  yet.
 
 ### ED2K
 

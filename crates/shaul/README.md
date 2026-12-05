@@ -43,7 +43,8 @@ bounded live capture through `live_duration_secs`/`live_segments` in
 `TaskOptions` (not resumable). SAMPLE-AES is not supported yet. DASH supports static and dynamic
 single-period manifests with SegmentTemplate, SegmentList or SegmentBase
 addressing, segment-level VOD resume, compatible static multi-period
-concatenation, bounded dynamic captures with SegmentTemplate + SegmentTimeline
+concatenation (with `remux_periods`/`transcode_periods` for incompatible
+Periods), bounded dynamic captures with SegmentTemplate + SegmentTimeline
 or a constant-duration template (including `availabilityTimeOffset`), dynamic
 multi-period manifests, and `--live-from-start` DVR-window recording. DRM and
 low-latency chunked delivery are not supported yet.

@@ -225,6 +225,8 @@ pub struct ResolvedOptions {
     pub period: Option<String>,
     /// Whether incompatible static DASH Periods may be remuxed with ffmpeg.
     pub remux_periods: bool,
+    /// Whether DASH Periods are re-encoded to a common codec pair.
+    pub transcode_periods: bool,
     /// Whether DASH text tracks are downloaded as sidecar files.
     pub subtitles: bool,
     /// Whether DASH image tracks are downloaded as sidecar files.
@@ -399,6 +401,7 @@ impl CoreConfig {
             live_from_start: options.live_from_start.unwrap_or(false),
             period: options.period.clone(),
             remux_periods: options.remux_periods.unwrap_or(false),
+            transcode_periods: options.transcode_periods.unwrap_or(false),
             subtitles: options.subtitles.unwrap_or(false),
             thumbnails: options.thumbnails.unwrap_or(false),
             mux_audio: options.mux_audio.unwrap_or(false),
@@ -930,6 +933,23 @@ mod tests {
         };
         let resolved = config.resolve(Path::new("."), &options).unwrap();
         assert!(resolved.remux_periods);
+    }
+
+    #[test]
+    fn resolves_period_transcoding_opt_in() {
+        let config = CoreConfig::default();
+        let resolved = config
+            .resolve(Path::new("."), &TaskOptions::default())
+            .unwrap();
+        assert!(!resolved.transcode_periods);
+
+        let options = TaskOptions {
+            transcode_periods: Some(true),
+            ..TaskOptions::default()
+        };
+        let resolved = config.resolve(Path::new("."), &options).unwrap();
+        assert!(resolved.transcode_periods);
+        assert!(!resolved.remux_periods);
     }
 
     #[test]

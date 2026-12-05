@@ -523,10 +523,16 @@ impl DashBackend {
         let inputs = period_files;
         let output = output_part.clone();
         let format = selected.extension;
-        let result =
-            tokio::task::spawn_blocking(move || remuxer.concat_periods(&inputs, &output, format))
-                .await
-                .map_err(|error| Error::Backend(format!("ffmpeg task failed: {error}")))?;
+        let transcode = request.options.transcode_periods;
+        let result = tokio::task::spawn_blocking(move || {
+            if transcode {
+                remuxer.transcode_periods(&inputs, &output, format)
+            } else {
+                remuxer.concat_periods(&inputs, &output, format)
+            }
+        })
+        .await
+        .map_err(|error| Error::Backend(format!("ffmpeg task failed: {error}")))?;
         if let Err(error) = result {
             let _ = remove_if_exists(&output_part).await;
             return Err(error);
@@ -851,7 +857,7 @@ impl DownloadBackend for DashBackend {
             None => manifest.select_with_remux(
                 &request.options.include,
                 &request.options.exclude,
-                request.options.remux_periods,
+                request.options.remux_periods || request.options.transcode_periods,
             )?,
         };
         let audio_selection = if request.options.mux_audio {
@@ -869,7 +875,7 @@ impl DownloadBackend for DashBackend {
                 None => manifest.select_audio_with_remux(
                     &request.options.audio_include,
                     &request.options.audio_exclude,
-                    request.options.remux_periods,
+                    request.options.remux_periods || request.options.transcode_periods,
                 )?,
             }
         } else {
@@ -3056,6 +3062,111 @@ mod tests {
         .await;
         assert_eq!(bytes, b"P1IA1A2AI1a1a2P2IB1B2BI1b1b2");
         assert_eq!(calls, 3);
+    }
+
+    #[derive(Default)]
+    struct TranscodeRecorder {
+        concat_calls: Arc<AtomicU64>,
+        transcode_calls: Arc<AtomicU64>,
+    }
+
+    impl Remuxer for TranscodeRecorder {
+        fn remux(&self, video: &Path, audio: &Path, output: &Path) -> Result<()> {
+            let mut bytes = std::fs::read(video).map_err(Error::Io)?;
+            bytes.extend(std::fs::read(audio).map_err(Error::Io)?);
+            std::fs::write(output, bytes).map_err(Error::Io)
+        }
+
+        fn concat_periods(&self, inputs: &[PathBuf], output: &Path, _format: &str) -> Result<()> {
+            self.concat_calls.fetch_add(1, Ordering::Relaxed);
+            write_joined(inputs, output)
+        }
+
+        fn transcode_periods(
+            &self,
+            inputs: &[PathBuf],
+            output: &Path,
+            _format: &str,
+        ) -> Result<()> {
+            self.transcode_calls.fetch_add(1, Ordering::Relaxed);
+            write_joined(inputs, output)
+        }
+    }
+
+    fn write_joined(inputs: &[PathBuf], output: &Path) -> Result<()> {
+        let mut bytes = Vec::new();
+        for input in inputs {
+            bytes.extend(std::fs::read(input).map_err(Error::Io)?);
+        }
+        std::fs::write(output, bytes).map_err(Error::Io)
+    }
+
+    #[tokio::test]
+    async fn transcode_periods_reencodes_incompatible_periods() {
+        let (origin, server) = spawn_period_remux_server().await;
+        let destination = tempfile::tempdir().unwrap();
+        let core = CoreConfig::default();
+        let client = Arc::new(DashClient::new(&core).unwrap());
+        let http = HttpBackend::new(&core).unwrap();
+        let concat_calls = Arc::new(AtomicU64::new(0));
+        let transcode_calls = Arc::new(AtomicU64::new(0));
+        let mut backend = DashBackend::new(client, http);
+        backend.remuxer = Arc::new(TranscodeRecorder {
+            concat_calls: concat_calls.clone(),
+            transcode_calls: transcode_calls.clone(),
+        });
+
+        let metadata = BTreeMap::from([(ORIGIN_KEY.to_string(), origin.clone())]);
+        let file = ResourceFile {
+            path: "out".to_string(),
+            url: format!("{origin}/manifest.mpd").parse().unwrap(),
+            size: None,
+            checksum: None,
+            headers: Vec::new(),
+            metadata: metadata.clone(),
+            use_response_filename: false,
+        };
+        let resource = Resource {
+            kind: ResourceKind::Custom {
+                protocol: DASH_PROTOCOL.to_string(),
+            },
+            name: "out".to_string(),
+            files: vec![file],
+            request: Default::default(),
+            checksum: None,
+            revision: None,
+            metadata,
+        };
+        let options = core
+            .resolve(
+                destination.path(),
+                &TaskOptions {
+                    // Transcoding implies remuxing even when remux_periods is
+                    // not set explicitly.
+                    transcode_periods: Some(true),
+                    ..TaskOptions::default()
+                },
+            )
+            .unwrap();
+        let request = DownloadRequest {
+            task_id: TaskId::nil(),
+            resource,
+            destination: destination.path().to_path_buf(),
+            options,
+            resume: None,
+            cancel: CancellationToken::new(),
+            events: EventSink::default(),
+            checkpoint: Arc::new(NoopCheckpoint),
+        };
+
+        let outcome = backend.download(request).await.unwrap();
+        let DownloadOutcome::Completed(files) = outcome else {
+            panic!("expected a completed download");
+        };
+        assert_eq!(std::fs::read(&files[0].path).unwrap(), b"P1IA1A2P2IB1B2");
+        assert_eq!(concat_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(transcode_calls.load(Ordering::Relaxed), 1);
+        server.abort();
     }
 
     async fn download_subtitles(

@@ -256,7 +256,9 @@ DASH 链接用 `--include`/`--exclude` 选择变体或 Representation。
   同一 init 时按顺序拼接；公共 init 只写一次。Period 互不兼容时，可用
   `--period <id|1 起始索引>` 只下载其中一个 Period（视频和，在启用
   `--mux-audio` 时的同一 Period 音轨），或用 `--remux-periods` 分别下载
-  每个 Period，再通过外部 `ffmpeg` 流拷贝拼接。
+  每个 Period，再通过外部 `ffmpeg` 流拷贝拼接。流拷贝无法拼接的 codecs 可用
+  `--transcode-periods` 先重新编码为 H.264/AAC（MP4）或 VP9/Opus（WebM），
+  该选项隐含 `--remux-periods`。
 - 独立音频 AdaptationSet 可通过外部 `ffmpeg` 以 `--mux-audio` 混流；
   `--audio-include`/`--audio-exclude` 用于选择音轨。
 - `--subtitles` 把静态文本 AdaptationSet 下载为
@@ -278,8 +280,7 @@ DASH 链接用 `--include`/`--exclude` 选择变体或 Representation。
   本机时钟）计算可用窗口；`availabilityTimeOffset` 会提前分片可用时间，
   `--live-from-start` 改为从 DVR 窗口起点录制。新分片按 `--connections`
   并发下载。动态录制不支持续传。
-- 暂不支持 DRM（`ContentProtection`）、无法用 ffmpeg 流拷贝拼接而必须转码的
-  Period codecs 与低延迟分块传输。
+- 暂不支持 DRM（`ContentProtection`）与低延迟分块传输。
 
 ### ED2K
 

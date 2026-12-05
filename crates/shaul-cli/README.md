@@ -138,8 +138,10 @@ captures use the same `--live-duration` / `--live-segments` limits, poll at
 `minimumUpdatePeriod`, and stop when the manifest becomes static or the Period
 ends. Dynamic multi-Period manifests are followed across polls.
 `availabilityTimeOffset` is honored, and `--live-from-start` records
-constant-duration captures from the start of the DVR window. SAMPLE-AES and DRM
-are not supported.
+constant-duration captures from the start of the DVR window. Static Periods
+with incompatible init/MIME/codecs can be joined with `--remux-periods` (stream
+copy) or `--transcode-periods` (H.264/AAC for MP4, VP9/Opus for WebM; implies
+`--remux-periods`). SAMPLE-AES and DRM are not supported.
 
 `--method`, `--data` and `--data-file` apply to direct HTTP(S) links only.
 `--data` implies `POST` when `--method` is not given. These requests are
