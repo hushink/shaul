@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 use crate::backend::{
     DownloadBackend, DownloadOutcome, DownloadRequest, FileOutcome, ResumeCheckpoint,
 };
+use crate::cache::ContentCache;
 use crate::config::{CoreConfig, ResolvedOptions};
 use crate::config_cell::ConfigCell;
 use crate::disk::ensure_free_space;
@@ -24,7 +25,7 @@ use crate::resource::Resource;
 use crate::router::{RoutedResource, Router};
 use crate::store::TaskStore;
 use crate::task::{
-    FileItem, FileState, Task, TaskId, TaskOptions, TaskResume, TaskState, part_path,
+    FileItem, FileState, Task, TaskId, TaskOptions, TaskResume, TaskState, VerifyMode, part_path,
 };
 use crate::telemetry::{NoopTelemetry, Telemetry, metrics};
 
@@ -468,6 +469,7 @@ impl DownloadEngine {
                         .await
                     {
                         Ok(()) => {
+                            self.cache_outputs(options, &files).await;
                             let total_bytes: u64 = files.iter().map(|file| file.size).sum();
                             let file_count = files.len();
                             let items = file_items(&files);
@@ -529,6 +531,40 @@ impl DownloadEngine {
                     self.fail(request.task_id, &error).await?;
                     return Err(error);
                 }
+            }
+        }
+    }
+
+    /// Inserts final outputs the backend verified itself into the
+    /// content-addressed cache.
+    ///
+    /// The verify finalizer already caches outputs it verifies; this covers
+    /// backends that report `checksum_verified` without the engine re-hashing
+    /// (for example a cache hit materialized by the backend). Entries are
+    /// reused by size, so a hit is not hashed twice.
+    async fn cache_outputs(&self, options: &ResolvedOptions, files: &[FileOutcome]) {
+        if !options.content_cache || options.verify == VerifyMode::Disabled {
+            return;
+        }
+        let Ok(cache) = ContentCache::new(&options.content_cache_dir) else {
+            return;
+        };
+        for file in files {
+            if !file.checksum_verified {
+                continue;
+            }
+            let (Some(checksum), size) = (file.checksum.as_ref(), file.size) else {
+                continue;
+            };
+            if size == 0 {
+                continue;
+            }
+            if let Err(error) = cache.insert(checksum, &file.path, size).await {
+                tracing::debug!(
+                    path = %file.path.display(),
+                    %error,
+                    "could not cache the final output"
+                );
             }
         }
     }
@@ -2048,5 +2084,82 @@ mod tests {
             matches!(error, Error::Verification { .. }),
             "unexpected error: {error}"
         );
+    }
+
+    struct VerifiedBackend {
+        body: Vec<u8>,
+        checksum: crate::checksum::Checksum,
+    }
+
+    #[async_trait]
+    impl DownloadBackend for VerifiedBackend {
+        fn name(&self) -> &'static str {
+            "verified"
+        }
+
+        fn capabilities(&self) -> crate::backend::BackendCapabilities {
+            crate::backend::BackendCapabilities::default()
+        }
+
+        fn supports(&self, _resource: &Resource) -> bool {
+            true
+        }
+
+        async fn download(&self, request: DownloadRequest) -> Result<DownloadOutcome> {
+            let path = request.destination.join("file.bin");
+            tokio::fs::write(&path, &self.body).await?;
+            Ok(DownloadOutcome::Completed(vec![FileOutcome::new(
+                path,
+                "file.bin".to_string(),
+                self.body.len() as u64,
+                Some(self.checksum.clone()),
+                true,
+            )]))
+        }
+    }
+
+    #[tokio::test]
+    async fn backend_verified_outputs_are_inserted_into_the_content_cache() {
+        use sha2::Digest as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("cache");
+        let body = b"verified output".to_vec();
+        let checksum = crate::checksum::Checksum::parse(&format!(
+            "sha256:{}",
+            hex::encode(sha2::Sha256::digest(&body))
+        ))
+        .unwrap();
+
+        let store = Arc::new(SidecarStore::new(dir.path()).unwrap());
+        let router = Router::new(
+            ParserRegistry::new().with(parser_arc(SingleFileParser)),
+            vec![backend_arc(VerifiedBackend {
+                body: body.clone(),
+                checksum: checksum.clone(),
+            })],
+        );
+        let mut config = CoreConfig::default();
+        config.download.content_cache = true;
+        config.download.content_cache_dir = Some(cache_dir.clone());
+        let engine = DownloadEngine::new(Arc::new(router), store, config);
+        let task = engine
+            .add(
+                Link::new("https://example.com/file.bin").unwrap(),
+                dir.path().to_path_buf(),
+                TaskOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        engine.run_task(task.id).await.unwrap();
+
+        let cache = ContentCache::new(&cache_dir).unwrap();
+        let cached = cache
+            .lookup_verified(&checksum, body.len() as u64)
+            .await
+            .unwrap()
+            .expect("the backend-verified output must be cached");
+        assert_eq!(tokio::fs::read(cached).await.unwrap(), body);
     }
 }
