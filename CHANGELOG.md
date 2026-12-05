@@ -7,6 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.0.0](https://github.com/hushink/shaul/compare/shaul-v3.4.0...shaul-v4.0.0) - 2026-12-05
+
+### Added
+
+- *(hls)* record low-latency parts
+- *(dash)* transcode incompatible Periods
+- *(dash)* honor availabilityTimeOffset and add live-from-start
+- *(core)* add task handles with live controls
+- *(cache)* reuse assembled DASH and HLS outputs
+- *(rate)* add hierarchical GCRA rate limiting
+- *(core)* cache backend-verified final outputs
+- *(core)* preallocate part files where the filesystem supports it
+- *(http)* report single-stream outcomes to the host budget
+- *(http)* support digest authentication
+- *(hls)* send reload hints for alternate audio
+- *(hls)* request delta playlist updates
+- *(hls)* use blocking playlist reload for parts
+- *(hls)* record low-latency parts for alternate audio
+- *(cli)* add MCP stdio server
+
+### Fixed
+
+- *(core)* construct range gaps and chunks infallibly
+- *(ci)* annotate the vector types in the kani harnesses
+- *(ci)* keep sorting out of the kani range proofs
+- *(ci)* bound the kani range proofs so they finish
+- *(ci)* call the kani assume function in range proofs
+
+### Other
+
+- close the remaining DASH follow-ups
+- *(testserver)* add FTP, HLS and DASH fixtures
+- *(core)* add bounded Kani proofs for range algebra
+- *(core)* record proptest regression seeds
+- *(core)* property-test missing range partitioning
+- *(ftp)* reuse control connections across chunks
+- record the low-latency segment trade-off
+- mark DRM as out of scope
+- *(cli)* remove the MCP stdio server
+
 ## [3.4.0](https://github.com/hushink/shaul/compare/shaul-v3.3.0...shaul-v3.4.0) - 2026-12-05
 
 ### Added
