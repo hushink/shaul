@@ -18,7 +18,8 @@ multi-protocol download engine.
 - Fresh downloads fold the probe into the first 64 KiB data slice instead of
   sending a separate 1-byte request
 - Resumable transfers with `ETag`, `Last-Modified` and size validators
-- Positioned writes into one preallocated `.part` file
+- Positioned writes into one preallocated `.part` file, using
+  `fallocate`/allocation information when available and a `set_len` fallback
 - `If-Range`, `416` and `200 + Content-Range` handling
 - Single-stream fallback when a server ignores `Range`
 - Manual redirect handling that keeps only safe headers across origins

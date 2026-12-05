@@ -74,7 +74,7 @@ pub use config::{
     shaul_home, verify_mode_str,
 };
 pub use config_cell::{ConfigCell, ConfigSnapshot};
-pub use disk::ensure_free_space;
+pub use disk::{ensure_free_space, preallocate};
 pub use engine::DownloadEngine;
 pub use error::{Error, Result};
 pub use event::{DownloadEvent, EventKind, EventSink};

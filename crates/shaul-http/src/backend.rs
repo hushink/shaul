@@ -1064,7 +1064,7 @@ impl HttpBackend {
             if !resume_valid {
                 file.set_len(0).await?;
             }
-            file.set_len(total).await?;
+            shaul_core::preallocate(&file, total).await?;
             file.sync_all().await?;
         } else if !resume_valid {
             tokio::fs::OpenOptions::new()

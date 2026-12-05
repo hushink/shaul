@@ -190,7 +190,7 @@ impl FtpBackend {
             tokio::fs::write(part, []).await?;
         }
         let handle = tokio::fs::OpenOptions::new().write(true).open(part).await?;
-        handle.set_len(total).await?;
+        shaul_core::preallocate(&handle, total).await?;
         handle.sync_all().await?;
         drop(handle);
 
@@ -971,6 +971,9 @@ impl DownloadBackend for FtpBackend {
             .write(true)
             .open(&part)
             .await?;
+        if let Some(total) = total {
+            shaul_core::preallocate(&part_file, total).await?;
+        }
         part_file.seek(SeekFrom::Start(offset)).await?;
 
         let mut file_resume = FileResume {
@@ -1037,6 +1040,9 @@ impl DownloadBackend for FtpBackend {
                     resume_rejected = true;
                     offset = 0;
                     part_file.set_len(0).await?;
+                    if let Some(total) = total {
+                        shaul_core::preallocate(&part_file, total).await?;
+                    }
                     part_file.seek(SeekFrom::Start(0)).await?;
                     progress.store(0, Ordering::Relaxed);
                     file_resume.completed.clear();

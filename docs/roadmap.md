@@ -201,6 +201,9 @@ pub struct ExtractorFinalizer { /* registry */ }
 - [x] HTTP Digest 认证：`401` 挑战后支持 `MD5`/`MD5-sess`/`SHA-256`/
   `SHA-256-sess` 与 `qop=auth`；NTLM 暂不实现。设计见
   [ADR 0026](adr/0026-http-digest-auth.md)。
+- [x] 磁盘预分配：`fallocate`/文件分配信息预留块，不支持时回退 `set_len`；
+  HTTP 与 FTP 的 `.part` 文件均已接入。设计见
+  [ADR 0027](adr/0027-disk-preallocation.md)。
 - [x] `shaul clean --orphans` 清理已完成/取消任务遗留的 `.part`。
 - [x] 内置解压的条目数/展开大小上限（100,000 条目、100 GiB）。
 
