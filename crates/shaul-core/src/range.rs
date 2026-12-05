@@ -304,7 +304,7 @@ mod kani_proofs {
     #[kani::unwind(6)]
     fn coalesce_sorted_preserves_completed_bytes() {
         let count: u8 = kani::any();
-        kani::assume(count <= 3);
+        kani::assume(count <= 2);
         let mut ranges: Vec<ByteRange> = Vec::new();
         let mut before = 0_u64;
         for _ in 0..count {

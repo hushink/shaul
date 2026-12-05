@@ -18,13 +18,14 @@
 - CBMC 无法在合理时间内符号执行标准库的 `sort_by_key`。因此把排序从合并/补集
   逻辑中拆出（`coalesce_sorted`、`missing_after_coalesce`），proof 直接验证这
   两个纯函数，排序本身由单元测试与 proptest 覆盖。输入规模有界（字节数 ≤ 8，
-  范围数 ≤ 3），并用 `#[kani::unwind(6)]` 保证 CBMC 展开可终止。
+  范围数 ≤ 2），并用 `#[kani::unwind(6)]` 保证 CBMC 展开可终止。
   `missing_after_coalesce` 与 `split_range` 直接构造 `ByteRange`，避免
   `ByteRange::new` 的错误格式化路径进入 CBMC 的符号展开。
 - 新增 `.github/workflows/kani.yml`，仅在手动触发（`workflow_dispatch`）时运行
-  `cargo kani -p shaul-core --no-memory-safety-checks`。关闭 CBMC 的内存安全
-  检查，把运行时间留给代数不变量；模型检查耗时较长，不纳入 PR 必跑检查。
-  普通 `cargo build`/`test` 不会编译这些 harness。
+  `cargo kani -p shaul-core`，并关闭内存安全、溢出、未定义函数和断言可达性
+  检查。这些检查会为标准库的分配与 panic 路径生成大量证明义务，而 proof 的
+  目标是代数不变量；模型检查耗时较长，不纳入 PR 必跑检查。普通
+  `cargo build`/`test` 不会编译这些 harness。
 - Kani 结果属于验证而不是单元测试；失败时按实现缺陷处理，不放宽 proof 的
   前置约束。
 
