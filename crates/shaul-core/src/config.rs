@@ -219,10 +219,14 @@ pub struct ResolvedOptions {
     pub live_duration_secs: Option<u64>,
     /// Stop a live stream capture after this many segments.
     pub live_segments: Option<usize>,
+    /// Start a dynamic DASH capture at the beginning of the DVR window.
+    pub live_from_start: bool,
     /// DASH Period id or 1-based index selecting a single Period.
     pub period: Option<String>,
     /// Whether incompatible static DASH Periods may be remuxed with ffmpeg.
     pub remux_periods: bool,
+    /// Whether DASH Periods are re-encoded to a common codec pair.
+    pub transcode_periods: bool,
     /// Whether DASH text tracks are downloaded as sidecar files.
     pub subtitles: bool,
     /// Whether DASH image tracks are downloaded as sidecar files.
@@ -394,8 +398,10 @@ impl CoreConfig {
             resume: options.resume.unwrap_or(self.download.resume),
             live_duration_secs: options.live_duration_secs,
             live_segments: options.live_segments,
+            live_from_start: options.live_from_start.unwrap_or(false),
             period: options.period.clone(),
             remux_periods: options.remux_periods.unwrap_or(false),
+            transcode_periods: options.transcode_periods.unwrap_or(false),
             subtitles: options.subtitles.unwrap_or(false),
             thumbnails: options.thumbnails.unwrap_or(false),
             mux_audio: options.mux_audio.unwrap_or(false),
@@ -838,6 +844,26 @@ mod tests {
     }
 
     #[test]
+    fn resolves_live_from_start() {
+        let config = CoreConfig::default();
+        let resolved = config
+            .resolve(
+                Path::new("."),
+                &TaskOptions {
+                    live_from_start: Some(true),
+                    ..TaskOptions::default()
+                },
+            )
+            .unwrap();
+        assert!(resolved.live_from_start);
+
+        let default = config
+            .resolve(Path::new("."), &TaskOptions::default())
+            .unwrap();
+        assert!(!default.live_from_start);
+    }
+
+    #[test]
     fn resolves_audio_rendition_filters() {
         let config = CoreConfig::default();
         let options = TaskOptions {
@@ -907,6 +933,23 @@ mod tests {
         };
         let resolved = config.resolve(Path::new("."), &options).unwrap();
         assert!(resolved.remux_periods);
+    }
+
+    #[test]
+    fn resolves_period_transcoding_opt_in() {
+        let config = CoreConfig::default();
+        let resolved = config
+            .resolve(Path::new("."), &TaskOptions::default())
+            .unwrap();
+        assert!(!resolved.transcode_periods);
+
+        let options = TaskOptions {
+            transcode_periods: Some(true),
+            ..TaskOptions::default()
+        };
+        let resolved = config.resolve(Path::new("."), &options).unwrap();
+        assert!(resolved.transcode_periods);
+        assert!(!resolved.remux_periods);
     }
 
     #[test]

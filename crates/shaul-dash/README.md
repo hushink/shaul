@@ -38,7 +38,14 @@ Record a dynamic live stream with a duration or segment limit:
 ```console
 $ shaul download https://example.com/live/manifest.mpd --live-duration 10m
 $ shaul download https://example.com/live/manifest.mpd --live-segments 300
+$ shaul download https://example.com/live/manifest.mpd --live-segments 300 --live-from-start
 ```
+
+Constant-duration captures start at the live edge by default. `--live-from-start`
+records from the oldest segment still inside the DVR window instead.
+`availabilityTimeOffset` is honored (inherited from MPD, Period, AdaptationSet,
+Representation or SegmentTemplate, including `INF`), so segments become
+available before their nominal end time.
 
 Download a single Period of a static multi-Period manifest by `Period@id` or by
 its 1-based position. This is the fallback when a full concatenation needs
@@ -55,6 +62,15 @@ external `ffmpeg` stream copy:
 
 ```console
 $ shaul download https://example.com/video/manifest.mpd --remux-periods
+```
+
+When the codecs cannot be joined with a stream copy, `--transcode-periods`
+re-encodes every Period to H.264/AAC for MP4 or VP9/Opus for WebM before
+joining. It implies `--remux-periods` and requires an `ffmpeg` build with those
+encoders:
+
+```console
+$ shaul download https://example.com/video/manifest.mpd --transcode-periods
 ```
 
 Download static text tracks as sidecar files next to the output:
@@ -94,7 +110,8 @@ backend is protocol-isolated: `shaul-core` does not depend on DASH.
   polls at `minimumUpdatePeriod`, deduplicates by presentation time, and stops
   at a duration/segment limit, when the MPD becomes static, or when the Period
   ends. Constant-duration captures start at the live edge (adjusted by
-  `suggestedPresentationDelay`)
+  `suggestedPresentationDelay` and `availabilityTimeOffset`); `--live-from-start`
+  records from the start of the DVR window instead
 - Dynamic multi-Period manifests: each new Period is selected with the previous
   representation id when available, must use compatible MIME/codecs and the
   same initialization segment, and its segments are recorded in Period order.
@@ -112,6 +129,12 @@ backend is protocol-isolated: `shaul-core` does not depend on DASH.
   authentication, timeouts, retries, rate limits and connection budgets apply
 - Segment-level VOD resume: completed segment files are reused after a pause or
   failure (dynamic captures are not resumable)
+- Source-keyed output cache for VOD when `download.content_cache` is enabled:
+  the assembled output is stored against the manifest fingerprint, selected
+  representation, segment counts, remux/transcode mode and shaul version. A
+  later download of the same manifest reuses the verified output without
+  fetching segments. `--no-verify` disables it, and tasks requesting
+  `--subtitles` or `--thumbnails` bypass it
 - Optional alternate-audio muxing for VOD and bounded live captures with
   `--mux-audio` (or `TaskOptions::mux_audio`): the best audio AdaptationSet is
   downloaded into a second resumable temp directory and muxed with the video
@@ -144,16 +167,16 @@ backend is protocol-isolated: `shaul-core` does not depend on DASH.
 
 ## TODO / future work
 
-These items are not implemented and do not change the currently supported
-behavior. DASH-specific follow-ups are tracked here instead of the project
-roadmap:
+No open DASH-specific implementation items.
 
-- Transcoding Periods whose codecs cannot be joined with an ffmpeg stream copy
-  (`--remux-periods` only copies streams; it does not re-encode)
-- `availabilityTimeOffset`, low-latency chunked delivery and DVR-window start
-  selection
-- DRM (`ContentProtection`, CENC)
-- Content-addressed cache for the final output
+Not planned:
+
+- DRM (`ContentProtection`, CENC). Protected manifests are rejected with an
+  explicit error; see [ADR 0036](../../docs/adr/0036-drm-out-of-scope.md)
+- Per-chunk playback scheduling. Chunked HTTP bodies are written to disk as
+  they arrive and `availabilityTimeOffset` controls when a segment is
+  requested; shaul is a file downloader, not a player. See
+  [ADR 0037](../../docs/adr/0037-low-latency-segments.md)
 
 The output extension is `.webm` for WebM representations, otherwise `.mp4`.
 `--output` overrides it.

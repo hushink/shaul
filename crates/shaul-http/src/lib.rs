@@ -8,6 +8,7 @@ pub mod backend;
 mod budget;
 /// Shared HTTP client helpers for protocol metadata clients.
 pub mod client;
+mod digest;
 mod filename;
 /// Parser for direct HTTP/HTTPS links.
 pub mod parser;

@@ -39,12 +39,15 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 HLS 支持 TS、单 init map 的 fMP4、AES-128 加密、`#EXT-X-BYTERANGE`、
 点播分片级续传、分片并发下载，以及通过 `TaskOptions` 的
-`live_duration_secs`/`live_segments` 进行有界直播录制（不可续传）；暂不支持
-SAMPLE-AES。DASH 支持静态与动态单 Period 清单、SegmentTemplate/SegmentList/
-SegmentBase 寻址、点播分片级续传和兼容的静态多 Period 拼接；动态清单支持
-SegmentTemplate + SegmentTimeline 或 constant-duration 模板的有界直播录制。
-暂不支持 DRM、动态多 Period、init 不兼容的多 Period 和低延迟
-`availabilityTimeOffset`。
+`live_duration_secs`/`live_segments` 进行有界直播录制（不可续传），并支持
+低延迟 `#EXT-X-PART` 录制（part 不完整时回退完整分片）；暂不支持 SAMPLE-AES。
+DASH 支持静态与动态单 Period 清单、SegmentTemplate/SegmentList/
+SegmentBase 寻址、点播分片级续传和兼容的静态多 Period 拼接（不兼容 Period
+可用 `remux_periods`/`transcode_periods`）；动态清单支持
+SegmentTemplate + SegmentTimeline 或 constant-duration 模板的有界直播录制、
+`availabilityTimeOffset`、动态多 Period 与 `--live-from-start` DVR 窗口录制。
+暂不支持 DRM。DASH 的 chunked 响应会流式写盘，`availabilityTimeOffset`
+控制请求时机。
 
 ## 快速开始
 
@@ -351,6 +354,23 @@ async fn main() -> shaul::Result<()> {
 取消分片传输会把任务转为 `Paused`，保留已写入检查点的 `.part` 文件；之后
 再次运行即可续传。若任务正被另一个存活的 worker 持有，会返回
 `invalid task state: already running`。
+
+## 任务句柄与运行中控制
+
+`engine.handle(id)` 返回可克隆的 `TaskHandle`，提供最新状态、新的事件接收器，
+以及与引擎一致的暂停/取消/恢复操作，并支持运行中调整：
+
+```rust
+let handle = engine.handle(task.id).await?;
+handle.set_rate_limit(2 * 1024 * 1024); // 立即作用于在途 HTTP/FTP 传输
+handle.set_connections(4);              // worker 在下一次领取前生效
+let status = handle.status().await?;
+handle.pause().await?;
+// handle.subscribe() 可再开一个事件接收器。
+```
+
+降低连接数会在两次领取之间生效；提高连接数在任务启动时创建的 worker 池范围内
+生效，更大的值需要下次运行。
 
 ## 运行时重载配置
 
@@ -691,7 +711,8 @@ fn attach(mut engine: shaul::DownloadEngine) -> shaul::DownloadEngine {
   显式 `ftps://` 对控制与数据连接执行 `AUTH TLS`
 - 多文件并发下载
 - 可选的、面向已校验文件的内容寻址缓存
-- 持久队列，支持优先级、暂停/恢复/取消与重试事件
+- 持久队列，支持优先级、暂停/恢复/取消与重试事件；`TaskHandle` 提供运行中
+  状态、事件以及连接数/限速调整
 - 类型化事件、NDJSON 输出与低基数 telemetry 指标
 
 ## 示例

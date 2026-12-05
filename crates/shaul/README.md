@@ -38,15 +38,17 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 | `xet` | Hugging Face Xet downloads with HTTP fallback |
 
 HLS supports TS and single-init-map fMP4 playlists, AES-128 encryption,
-`#EXT-X-BYTERANGE`, segment-level VOD resume, concurrent segment downloads and
+`#EXT-X-BYTERANGE`, segment-level VOD resume, concurrent segment downloads,
 bounded live capture through `live_duration_secs`/`live_segments` in
-`TaskOptions` (not resumable). SAMPLE-AES is not supported yet. DASH supports static and dynamic
+`TaskOptions` (not resumable), and low-latency `#EXT-X-PART` recording with
+completed-segment fallback. SAMPLE-AES is not supported yet. DASH supports static and dynamic
 single-period manifests with SegmentTemplate, SegmentList or SegmentBase
 addressing, segment-level VOD resume, compatible static multi-period
-concatenation, and bounded dynamic captures with SegmentTemplate +
-SegmentTimeline or a constant-duration template. DRM, dynamic multi-period
-manifests, incompatible multi-period init segments and low-latency
-`availabilityTimeOffset` are not supported yet.
+concatenation (with `remux_periods`/`transcode_periods` for incompatible
+Periods), bounded dynamic captures with SegmentTemplate + SegmentTimeline
+or a constant-duration template (including `availabilityTimeOffset`), dynamic
+multi-period manifests, and `--live-from-start` DVR-window recording. DRM is
+not supported.
 
 ## Quick start
 
@@ -353,6 +355,24 @@ async fn main() -> shaul::Result<()> {
 Cancelling a segmented transfer pauses it (state `Paused`) and keeps the
 checkpointed `.part` file; run it again to resume. A task locked by a live
 runner returns `invalid task state: already running`.
+
+## Task handles and live controls
+
+`engine.handle(id)` returns a cloneable `TaskHandle` for one task. It exposes
+the latest status, a new event receiver and the same pause/cancel/resume
+operations as the engine, plus live per-task controls:
+
+```rust
+let handle = engine.handle(task.id).await?;
+handle.set_rate_limit(2 * 1024 * 1024); // applies to in-flight HTTP/FTP transfers
+handle.set_connections(4);              // applied by workers between claims
+let status = handle.status().await?;
+handle.pause().await?;
+// handle.subscribe() opens another event receiver.
+```
+
+Connection decreases take effect between claims. Increases work up to the
+worker pool created when the task started; larger values apply on the next run.
 
 ## Reloading configuration at run time
 
@@ -704,6 +724,7 @@ fn attach(mut engine: shaul::DownloadEngine) -> shaul::DownloadEngine {
 - Concurrent multi-file downloads
 - Opt-in content-addressed cache for verified files
 - Persistent queue with priorities, pause/resume/cancel and retry events
+- `TaskHandle` for live per-task status, events and connection/rate controls
 - Typed events, NDJSON output and low-cardinality telemetry metrics
 
 ## Examples

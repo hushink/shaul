@@ -15,7 +15,8 @@
 - 学习型每主机连接上限：可重试失败后减半，指数冷却后逐步恢复
 - 新下载的探测请求直接携带首个 64 KiB 数据切片，不再单独发送 1 字节请求
 - 通过 `ETag`、`Last-Modified` 与大小 validator 续传
-- 定位写入单个预分配的 `.part` 文件
+- 定位写入单个预分配的 `.part` 文件；可用时使用 `fallocate`/文件分配信息，
+  否则回退 `set_len`
 - `If-Range`、`416` 与 `200 + Content-Range` 处理
 - 服务器忽略 `Range` 时回退单流
 - 手动重定向处理，跨源时只保留安全请求头
@@ -23,7 +24,9 @@
   不续传、不使用镜像
 - 通过 `HttpBackend::download_range` 下载精确字节区间；服务器忽略 `Range`
   时回退到完整对象
-- 自定义请求头，以及 bearer、basic 或 header 认证
+- 自定义请求头，以及 bearer、basic 或 header 认证；收到 `401` 挑战后支持
+  HTTP Digest（`MD5`、`MD5-sess`、`SHA-256`、`SHA-256-sess`、`qop=auth`），
+  不支持 NTLM
 - HTTP/HTTPS/SOCKS5 代理、全局/单主机/单任务限速与活动请求预算
 - SHA-256/SHA-512/SHA-1/MD5 校验，以及 `Digest` 与 `Content-MD5`
 - 已知校验值和大小的情况下，可选命中内容寻址缓存

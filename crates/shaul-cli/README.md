@@ -103,7 +103,7 @@ Common flags: `--dir`, `--output`, `--checksum`, `--verify/--no-verify`,
 `--data-file`, `--revision`, `--include`,
 `--exclude`, `--cache/--no-cache`, `--content-cache/--no-content-cache`,
 `--file-jobs`, `--mirror`, `--priority`, `--live-duration`, `--live-segments`,
-`--global-connections`, `--per-host-active`, `--per-host-limit`, `--retries`,
+`--live-from-start`, `--global-connections`, `--per-host-active`, `--per-host-limit`, `--retries`,
 `--timeout`, `--connect-timeout`, `--user-agent`, `--cacert`, `--json`,
 `--force`, `--overwrite` and `--rename`.
 
@@ -118,8 +118,10 @@ tasks for resume; `--status` overrides the default.
 single-init-map fMP4 playlists, AES-128 encrypted segments,
 `#EXT-X-BYTERANGE` and segment-level resume. Live HLS playlists can be recorded
 with `--live-duration` and/or `--live-segments`; recording polls at the
-playlist's target duration and stops at the limit or `#EXT-X-ENDLIST`. Live
-captures are not resumable. DASH supports static manifests with one or more
+playlist's target duration and stops at the limit or `#EXT-X-ENDLIST`.
+Low-latency playlists record `#EXT-X-PART` parts and poll at `PART-TARGET`;
+incomplete parts fall back to the completed segment. Live captures are not
+resumable. DASH supports static manifests with one or more
 Periods using SegmentTemplate, SegmentList or SegmentBase addressing and
 segment-level resume; static multi-Period lists concatenate only when
 MIME/codecs match and every Period has no init or the same init. Dynamic
@@ -127,8 +129,12 @@ single-Period manifests use SegmentTemplate + SegmentTimeline or a
 constant-duration SegmentTemplate with `availabilityStartTime`; dynamic
 captures use the same `--live-duration` / `--live-segments` limits, poll at
 `minimumUpdatePeriod`, and stop when the manifest becomes static or the Period
-ends. SAMPLE-AES, DRM, dynamic multi-Period DASH, incompatible multi-Period
-init segments and low-latency `availabilityTimeOffset` are not supported yet.
+ends. Dynamic multi-Period manifests are followed across polls.
+`availabilityTimeOffset` is honored, and `--live-from-start` records
+constant-duration captures from the start of the DVR window. Static Periods
+with incompatible init/MIME/codecs can be joined with `--remux-periods` (stream
+copy) or `--transcode-periods` (H.264/AAC for MP4, VP9/Opus for WebM; implies
+`--remux-periods`). SAMPLE-AES and DRM are not supported.
 
 `--method`, `--data` and `--data-file` apply to direct HTTP(S) links only.
 `--data` implies `POST` when `--method` is not given. These requests are

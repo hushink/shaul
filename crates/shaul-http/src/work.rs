@@ -106,6 +106,11 @@ impl SegmentTable {
         self.lock().remaining == 0
     }
 
+    /// Returns a future that resolves when the table changes.
+    pub(crate) fn wait_change(&self) -> tokio::sync::futures::Notified<'_> {
+        self.wake.notified()
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner
             .lock()

@@ -29,6 +29,7 @@ pub struct DashManifest {
     publish_time: Option<f64>,
     suggested_presentation_delay: Option<f64>,
     time_shift_buffer_depth: Option<f64>,
+    availability_time_offset: Option<f64>,
     periods: Vec<Period>,
 }
 
@@ -182,31 +183,49 @@ pub struct DynamicTemplate {
     pub(crate) period_duration_secs: Option<f64>,
     pub(crate) suggested_delay_secs: f64,
     pub(crate) time_shift_buffer_secs: Option<f64>,
+    pub(crate) availability_time_offset_secs: f64,
+}
+
+struct LiveWindow {
+    latest: u64,
+    earliest: u64,
+    edge: u64,
 }
 
 impl DynamicTemplate {
-    /// Return available segments starting at segment number `from` (or at the
-    /// current live edge when `None`), the next segment number, and whether
-    /// the period has ended.
-    pub(crate) fn segments_from(
-        &self,
-        from: Option<u64>,
-    ) -> Result<(Vec<SegmentRef>, Option<u64>, bool)> {
+    fn duration_secs(&self) -> Result<f64> {
         let duration_secs = self.duration_units as f64 / self.timescale as f64;
         if !duration_secs.is_finite() || duration_secs <= 0.0 {
             return Err(Error::Backend(
                 "dynamic DASH segment duration must be positive".to_string(),
             ));
         }
+        Ok(duration_secs)
+    }
+
+    /// Segment indices currently inside the available/DVR window, and whether
+    /// the Period has ended. `availabilityTimeOffset` moves availability and
+    /// the live edge earlier by that many seconds.
+    fn window(&self) -> Result<(Option<LiveWindow>, bool)> {
+        let duration_secs = self.duration_secs()?;
         let reference = self.publish_time.unwrap_or_else(now_epoch_secs);
         let period_elapsed = reference - self.availability_start - self.period_start_secs;
         let (elapsed, ended_by_period) = match self.period_duration_secs {
             Some(period_duration) if period_elapsed >= period_duration => (period_duration, true),
             _ => (period_elapsed, false),
         };
-        let latest = (elapsed / duration_secs).floor() as i64 - 1;
+        let available = if self.availability_time_offset_secs.is_finite() {
+            elapsed + self.availability_time_offset_secs
+        } else {
+            self.period_duration_secs.unwrap_or(elapsed)
+        };
+        let available = match self.period_duration_secs {
+            Some(period_duration) => available.min(period_duration),
+            None => available,
+        };
+        let latest = (available / duration_secs).floor() as i64 - 1;
         if latest < 0 {
-            return Ok((Vec::new(), from, ended_by_period));
+            return Ok((None, ended_by_period));
         }
         let latest = latest as u64;
         let lookback_secs = self
@@ -216,6 +235,47 @@ impl DynamicTemplate {
         let lookback = (lookback_secs / duration_secs).ceil() as u64;
         let lookback = lookback.max(1);
         let earliest = (latest + 1).saturating_sub(lookback);
+        let playhead =
+            (elapsed + self.availability_time_offset_secs - self.suggested_delay_secs).max(0.0);
+        let edge = ((playhead / duration_secs).floor() as i64 - 1).max(0) as u64;
+        let edge = edge.max(earliest).min(latest);
+        Ok((
+            Some(LiveWindow {
+                latest,
+                earliest,
+                edge,
+            }),
+            ended_by_period,
+        ))
+    }
+
+    /// Segment number at the start of the current DVR window.
+    pub(crate) fn window_start(&self) -> Result<Option<u64>> {
+        let (window, _) = self.window()?;
+        let Some(window) = window else {
+            return Ok(None);
+        };
+        Ok(Some(
+            window
+                .earliest
+                .checked_add(self.start_number)
+                .ok_or_else(|| Error::Backend("DASH segment number overflows u64".to_string()))?,
+        ))
+    }
+
+    /// Return available segments starting at segment number `from` (or at the
+    /// current live edge when `None`), the next segment number, and whether
+    /// the period has ended.
+    pub(crate) fn segments_from(
+        &self,
+        from: Option<u64>,
+    ) -> Result<(Vec<SegmentRef>, Option<u64>, bool)> {
+        let (window, ended_by_period) = self.window()?;
+        let Some(window) = window else {
+            return Ok((Vec::new(), from, ended_by_period));
+        };
+        let latest = window.latest;
+        let earliest = window.earliest;
         let start = match from {
             Some(number) => {
                 if number < self.start_number {
@@ -232,11 +292,7 @@ impl DynamicTemplate {
                 }
                 index
             }
-            None => {
-                let playhead = (elapsed - self.suggested_delay_secs).max(0.0);
-                let edge = ((playhead / duration_secs).floor() as i64 - 1).max(0) as u64;
-                edge.max(earliest).min(latest)
-            }
+            None => window.edge,
         };
         if start > latest {
             return Ok((Vec::new(), from, ended_by_period));
@@ -289,6 +345,7 @@ struct Period {
     id: Option<String>,
     start: Option<f64>,
     duration: Option<f64>,
+    availability_time_offset: Option<f64>,
     adaptation_sets: Vec<AdaptationSet>,
 }
 
@@ -310,6 +367,7 @@ struct AdaptationSet {
     lang: Option<String>,
     width: Option<u64>,
     height: Option<u64>,
+    availability_time_offset: Option<f64>,
     template: Option<Template>,
     list: Option<SegmentList>,
     representations: Vec<Representation>,
@@ -326,6 +384,7 @@ struct Representation {
     height: Option<u64>,
     base_url: Url,
     has_base: bool,
+    availability_time_offset: Option<f64>,
     template: Option<Template>,
     list: Option<SegmentList>,
     segment_base: Option<SegmentBase>,
@@ -419,6 +478,10 @@ impl DashManifest {
             .attr("timeShiftBufferDepth")
             .map(parse_iso_duration)
             .transpose()?;
+        let availability_time_offset = root
+            .attr("availabilityTimeOffset")
+            .map(parse_availability_time_offset)
+            .transpose()?;
         let base_url = resolve_base(url, root)?;
         let has_base = root.child("BaseURL").is_some();
 
@@ -443,6 +506,10 @@ impl DashManifest {
                 .attr("duration")
                 .map(parse_iso_duration)
                 .transpose()?;
+            let period_availability_time_offset = period_node
+                .attr("availabilityTimeOffset")
+                .map(parse_availability_time_offset)
+                .transpose()?;
             let period_base = resolve_base(&base_url, period_node)?;
             let period_has_base = has_base || period_node.child("BaseURL").is_some();
             let adaptation_sets = period_node
@@ -458,6 +525,7 @@ impl DashManifest {
                 id: period_node.attr("id").map(str::to_string),
                 start: period_start,
                 duration: period_duration,
+                availability_time_offset: period_availability_time_offset,
                 adaptation_sets,
             });
         }
@@ -470,6 +538,7 @@ impl DashManifest {
             publish_time,
             suggested_presentation_delay,
             time_shift_buffer_depth,
+            availability_time_offset,
             periods,
         })
     }
@@ -1154,6 +1223,16 @@ fn resolve_selected(
                     "dynamic constant-duration DASH requires availabilityStartTime".to_string(),
                 )
             })?;
+            let availability_time_offset = template
+                .attributes
+                .get("availabilityTimeOffset")
+                .map(|value| parse_availability_time_offset(value))
+                .transpose()?
+                .or(representation.availability_time_offset)
+                .or(set.availability_time_offset)
+                .or(period.availability_time_offset)
+                .or(manifest.availability_time_offset)
+                .unwrap_or(0.0);
             let media = template
                 .attributes
                 .get("media")
@@ -1190,6 +1269,7 @@ fn resolve_selected(
                 period_duration_secs,
                 suggested_delay_secs: manifest.suggested_presentation_delay.unwrap_or(0.0),
                 time_shift_buffer_secs: manifest.time_shift_buffer_depth,
+                availability_time_offset_secs: availability_time_offset,
             });
         }
     }
@@ -2004,6 +2084,20 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + day_of_era - 719_468
 }
 
+/// Parses `availabilityTimeOffset` (`xs:double` seconds or `INF`).
+fn parse_availability_time_offset(value: &str) -> Result<f64> {
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("INF") {
+        return Ok(f64::INFINITY);
+    }
+    match value.parse::<f64>() {
+        Ok(seconds) if seconds.is_finite() && seconds >= 0.0 => Ok(seconds),
+        _ => Err(Error::Backend(format!(
+            "invalid DASH availabilityTimeOffset: {value}"
+        ))),
+    }
+}
+
 fn parse_iso_duration(value: &str) -> Result<f64> {
     let value = value.trim();
     let Some(rest) = value.strip_prefix('P') else {
@@ -2115,6 +2209,10 @@ fn parse_adaptation_set(
             height: parse_u64_attr(rep_node, "height")?,
             base_url: rep_base,
             has_base: set_has_base || rep_node.child("BaseURL").is_some(),
+            availability_time_offset: rep_node
+                .attr("availabilityTimeOffset")
+                .map(parse_availability_time_offset)
+                .transpose()?,
             template: parse_template(rep_node)?,
             list: parse_segment_list(rep_node)?,
             segment_base: merge_segment_base(segment_base.as_ref(), rep_segment_base.as_ref()),
@@ -2128,6 +2226,10 @@ fn parse_adaptation_set(
         lang: set_node.attr("lang").map(str::to_string),
         width: parse_u64_attr(set_node, "width")?,
         height: parse_u64_attr(set_node, "height")?,
+        availability_time_offset: set_node
+            .attr("availabilityTimeOffset")
+            .map(parse_availability_time_offset)
+            .transpose()?,
         template,
         list,
         representations,
@@ -3543,6 +3645,126 @@ mod tests {
         let expired_selected = expired.select(&[], &[]).unwrap();
         let expired_template = expired_selected.dynamic.unwrap();
         assert!(expired_template.segments_from(Some(1)).is_err());
+    }
+
+    #[test]
+    fn availability_time_offset_moves_the_window_earlier() {
+        let text = r#"<MPD type="dynamic"
+            availabilityStartTime="2026-01-01T00:00:00Z"
+            publishTime="2026-01-01T00:00:22Z"
+            suggestedPresentationDelay="PT0S" timeShiftBufferDepth="PT30S"
+            availabilityTimeOffset="2">
+          <Period start="PT0S"><AdaptationSet mimeType="video/mp4">
+            <Representation id="v" bandwidth="1">
+              <SegmentTemplate media="s-$Number$.m4s" timescale="1000"
+                  duration="2000" startNumber="1"/>
+            </Representation>
+          </AdaptationSet></Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        let selected = manifest.select(&[], &[]).unwrap();
+        let template = selected.dynamic.unwrap();
+
+        let (segments, next, _) = template.segments_from(None).unwrap();
+        assert_eq!(segments.len(), 1);
+        assert_eq!(
+            segments[0].url.as_str(),
+            "https://example.com/media/s-12.m4s"
+        );
+        assert_eq!(next, Some(13));
+    }
+
+    #[test]
+    fn segment_template_availability_time_offset_overrides_the_manifest() {
+        let text = r#"<MPD type="dynamic"
+            availabilityStartTime="2026-01-01T00:00:00Z"
+            publishTime="2026-01-01T00:00:22Z"
+            suggestedPresentationDelay="PT0S" timeShiftBufferDepth="PT30S"
+            availabilityTimeOffset="2">
+          <Period start="PT0S"><AdaptationSet mimeType="video/mp4">
+            <Representation id="v" bandwidth="1">
+              <SegmentTemplate media="s-$Number$.m4s" timescale="1000"
+                  duration="2000" startNumber="1" availabilityTimeOffset="0"/>
+            </Representation>
+          </AdaptationSet></Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        let template = manifest.select(&[], &[]).unwrap().dynamic.unwrap();
+
+        let (segments, _, _) = template.segments_from(None).unwrap();
+        assert_eq!(
+            segments[0].url.as_str(),
+            "https://example.com/media/s-11.m4s"
+        );
+    }
+
+    #[test]
+    fn window_start_points_at_the_oldest_available_segment() {
+        let text = r#"<MPD type="dynamic"
+            availabilityStartTime="2026-01-01T00:00:00Z"
+            publishTime="2026-01-01T00:00:22Z"
+            suggestedPresentationDelay="PT0S" timeShiftBufferDepth="PT6S">
+          <Period start="PT0S"><AdaptationSet mimeType="video/mp4">
+            <Representation id="v" bandwidth="1">
+              <SegmentTemplate media="s-$Number$.m4s" timescale="1000"
+                  duration="2000" startNumber="1"/>
+            </Representation>
+          </AdaptationSet></Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        let template = manifest.select(&[], &[]).unwrap().dynamic.unwrap();
+
+        assert_eq!(template.window_start().unwrap(), Some(9));
+        let (segments, _, _) = template.segments_from(Some(9)).unwrap();
+        assert_eq!(segments.len(), 3);
+        assert_eq!(
+            segments[0].url.as_str(),
+            "https://example.com/media/s-9.m4s"
+        );
+        assert_eq!(
+            segments[2].url.as_str(),
+            "https://example.com/media/s-11.m4s"
+        );
+    }
+
+    #[test]
+    fn infinite_availability_time_offset_uses_the_period_duration() {
+        let text = r#"<MPD type="dynamic"
+            availabilityStartTime="2026-01-01T00:00:00Z"
+            publishTime="2026-01-01T00:00:22Z"
+            suggestedPresentationDelay="PT0S" availabilityTimeOffset="INF">
+          <Period start="PT0S" duration="PT6S"><AdaptationSet mimeType="video/mp4">
+            <Representation id="v" bandwidth="1">
+              <SegmentTemplate media="s-$Number$.m4s" timescale="1000"
+                  duration="2000" startNumber="1"/>
+            </Representation>
+          </AdaptationSet></Period></MPD>"#;
+        let manifest = DashManifest::parse(&base(), text).unwrap();
+        let template = manifest.select(&[], &[]).unwrap().dynamic.unwrap();
+
+        let (segments, _, ended) = template.segments_from(None).unwrap();
+        assert_eq!(segments.len(), 1);
+        assert_eq!(
+            segments[0].url.as_str(),
+            "https://example.com/media/s-3.m4s"
+        );
+        assert!(ended);
+        assert_eq!(template.window_start().unwrap(), Some(1));
+    }
+
+    #[test]
+    fn rejects_invalid_availability_time_offsets() {
+        for value in ["abc", "-1", "NaN"] {
+            let text = format!(
+                r#"<MPD type="dynamic" availabilityTimeOffset="{value}"
+                    availabilityStartTime="2026-01-01T00:00:00Z">
+                  <Period><AdaptationSet><Representation id="v">
+                    <SegmentTemplate media="s-$Number$.m4s" duration="2"
+                        timescale="1" startNumber="1"/>
+                  </Representation></AdaptationSet></Period></MPD>"#
+            );
+            assert!(
+                DashManifest::parse(&base(), &text).is_err(),
+                "availabilityTimeOffset={value} must be rejected"
+            );
+        }
     }
 
     #[test]

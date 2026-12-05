@@ -195,6 +195,10 @@ pub struct DownloadArgs {
     #[arg(long, value_name = "N")]
     pub live_segments: Option<usize>,
 
+    /// Start a live DASH capture at the beginning of the available DVR window
+    #[arg(long)]
+    pub live_from_start: bool,
+
     /// Download only one DASH Period (id or 1-based index)
     #[arg(long, value_name = "ID|INDEX")]
     pub period: Option<String>,
@@ -202,6 +206,10 @@ pub struct DownloadArgs {
     /// Remux static DASH Periods with different init/MIME/codecs via ffmpeg
     #[arg(long)]
     pub remux_periods: bool,
+
+    /// Re-encode static DASH Periods to a common codec pair via ffmpeg
+    #[arg(long)]
+    pub transcode_periods: bool,
 
     /// Download DASH text tracks as separate sidecar files
     #[arg(long)]
@@ -648,8 +656,10 @@ impl DownloadArgs {
             resume,
             live_duration_secs,
             live_segments,
+            live_from_start: self.live_from_start.then_some(true),
             period: self.period.clone(),
-            remux_periods: self.remux_periods.then_some(true),
+            remux_periods: (self.remux_periods || self.transcode_periods).then_some(true),
+            transcode_periods: self.transcode_periods.then_some(true),
             subtitles: self.subtitles.then_some(true),
             thumbnails: self.thumbnails.then_some(true),
             mux_audio: self.mux_audio.then_some(true),

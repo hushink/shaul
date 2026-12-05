@@ -4,16 +4,16 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use shaul_core::rate::RateLimiter;
+use shaul_core::rate::{RateLimiter, RateLimiters};
 use shaul_core::{
     BackendCapabilities, CancellationToken, ConfigCell, ConfigSnapshot, DownloadBackend,
     DownloadOutcome, DownloadRequest, Error, EventKind, FileOutcome, ResolvedOptions, Resource,
-    ResourceKind, Result, validate_relative_path,
+    ResourceKind, Result, TaskControl, TaskId, validate_relative_path,
 };
 use shaul_http::segment::{
     apply_conflict_policy, create_dir_all, ensure_parent, relative_path, remove_dir_all_if_exists,
@@ -100,6 +100,69 @@ pub struct Ed2kBackend {
     config: ConfigCell<Ed2kConfig>,
     user_hash: [u8; 16],
     peer_slots: Arc<Semaphore>,
+    rates: Arc<Ed2kRates>,
+}
+
+/// GCRA layers shared by every ED2K transfer this backend starts.
+///
+/// The global limiter aggregates across tasks; the task limiter is shared by
+/// every peer of one task and reads the live [`TaskControl`] rate.
+#[derive(Default)]
+struct Ed2kRates {
+    global: StdMutex<HashMap<u64, Arc<RateLimiter>>>,
+    tasks: StdMutex<HashMap<TaskId, (u64, Arc<RateLimiter>)>>,
+}
+
+impl Ed2kRates {
+    fn limiters(
+        &self,
+        global_rate: Option<u64>,
+        task_id: TaskId,
+        control: Option<&TaskControl>,
+        task_rate: Option<u64>,
+    ) -> RateLimiters {
+        let global = global_rate.filter(|rate| *rate > 0).map(|rate| {
+            let mut global = self
+                .global
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            global
+                .entry(rate)
+                .or_insert_with(|| Arc::new(RateLimiter::new(rate)))
+                .clone()
+        });
+        let task = match control {
+            Some(control) => {
+                let mut tasks = self
+                    .tasks
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                Some(match tasks.get(&task_id) {
+                    Some((0, limiter)) => limiter.clone(),
+                    _ => {
+                        let limiter = Arc::new(RateLimiter::shared(control.rate_limit_shared()));
+                        tasks.insert(task_id, (0, limiter.clone()));
+                        limiter
+                    }
+                })
+            }
+            None => task_rate.filter(|rate| *rate > 0).map(|rate| {
+                let mut tasks = self
+                    .tasks
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some((existing, limiter)) = tasks.get(&task_id)
+                    && *existing == rate
+                {
+                    return limiter.clone();
+                }
+                let limiter = Arc::new(RateLimiter::new(rate));
+                tasks.insert(task_id, (rate, limiter.clone()));
+                limiter
+            }),
+        };
+        RateLimiters::new(global, None, task)
+    }
 }
 
 impl Ed2kBackend {
@@ -115,6 +178,7 @@ impl Ed2kBackend {
             config,
             user_hash: random_user_hash(),
             peer_slots: Arc::new(Semaphore::new(peer_limit)),
+            rates: Arc::new(Ed2kRates::default()),
         }
     }
 
@@ -500,7 +564,7 @@ impl Ed2kBackend {
         reuse_existing: bool,
         part_indices: Option<&[usize]>,
         shared_progress: Option<&AtomicU64>,
-        limiter: Option<&Arc<RateLimiter>>,
+        limiter: &RateLimiters,
         source_sink: &SourceSink,
     ) -> Result<()> {
         let _permit = self
@@ -560,7 +624,7 @@ impl Ed2kBackend {
         reuse_existing: bool,
         part_indices: Option<&[usize]>,
         shared_progress: Option<&AtomicU64>,
-        limiter: Option<&Arc<RateLimiter>>,
+        limiter: &RateLimiters,
     ) -> Result<()> {
         let expected_aich_parts = if metadata.size <= PART_SIZE {
             0
@@ -703,9 +767,7 @@ impl Ed2kBackend {
                     .download_range(*metadata.hash.as_bytes(), block_start, block_end)
                     .await
                     .map_err(|error| backend_error(format!("peer {source}: {error}")))?;
-                if let Some(limiter) = limiter {
-                    limiter.throttle(data.len() as u64, &request.cancel).await?;
-                }
+                limiter.throttle(data.len() as u64, &request.cancel).await?;
                 if data.len() as u64 != block_end - block_start {
                     return Err(backend_error(format!("peer {source}: short ED2K block")));
                 }
@@ -763,7 +825,7 @@ impl Ed2kBackend {
         temp_file: &Path,
         relative: &str,
         reuse_existing: bool,
-        limiter: Option<&Arc<RateLimiter>>,
+        limiter: &RateLimiters,
         source_sink: &SourceSink,
     ) -> Result<()> {
         let _permit = self
@@ -1013,10 +1075,13 @@ impl DownloadBackend for Ed2kBackend {
         let mut known_low: HashSet<LowIdSource> = low_sources.iter().copied().collect();
         let source_sink = SourceSink::default();
         let part_total = part_count(metadata.size) as usize;
-        let limiter = request
-            .options
-            .rate_limit_bps()
-            .map(|rate| Arc::new(RateLimiter::new(rate)));
+        let control = request.events.control(request.task_id);
+        let limiter = self.rates.limiters(
+            request.options.rate_limit,
+            request.task_id,
+            control.as_deref(),
+            request.options.task_rate_limit,
+        );
         let worker_limit = sources.len().min(self.peer_limit()).min(part_total);
         if worker_limit > 1 {
             let parallel: Vec<DirectSource> = sources.drain(..worker_limit).collect();
@@ -1046,7 +1111,7 @@ impl DownloadBackend for Ed2kBackend {
                                 reuse_existing,
                                 Some(chunk.as_slice()),
                                 Some(progress.as_ref()),
-                                limiter.as_ref(),
+                                &limiter,
                                 source_sink,
                             )
                             .await
@@ -1104,7 +1169,7 @@ impl DownloadBackend for Ed2kBackend {
                     reuse_existing,
                     None,
                     None,
-                    limiter.as_ref(),
+                    &limiter,
                     &source_sink,
                 )
                 .await;
@@ -1174,7 +1239,7 @@ impl DownloadBackend for Ed2kBackend {
                     &temp_file,
                     &relative,
                     true,
-                    limiter.as_ref(),
+                    &limiter,
                     &source_sink,
                 )
                 .await;
@@ -1406,6 +1471,35 @@ mod tests {
         async fn save(&self, _resume: &TaskResume) -> shaul_core::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn rates_aggregate_the_global_layer_across_tasks() {
+        let rates = Ed2kRates::default();
+        let first = rates.limiters(Some(1_000), Uuid::new_v4(), None, None);
+        let second = rates.limiters(Some(1_000), Uuid::new_v4(), None, None);
+
+        assert_eq!(first.reserve(500), Duration::ZERO);
+        let wait = second.reserve(500);
+        assert!(
+            wait >= Duration::from_millis(450) && wait <= Duration::from_millis(550),
+            "the shared global layer must delay the second task: {wait:?}"
+        );
+    }
+
+    #[test]
+    fn rates_share_the_task_layer_across_peers() {
+        let rates = Ed2kRates::default();
+        let task_id = Uuid::new_v4();
+        let first = rates.limiters(None, task_id, None, Some(1_000));
+        let second = rates.limiters(None, task_id, None, Some(1_000));
+
+        assert_eq!(first.reserve(500), Duration::ZERO);
+        let wait = second.reserve(500);
+        assert!(
+            wait >= Duration::from_millis(450) && wait <= Duration::from_millis(550),
+            "every peer of one task must share the task limiter: {wait:?}"
+        );
     }
 
     fn id_change(client_id: u32) -> Packet {
@@ -2851,7 +2945,7 @@ mod tests {
                 false,
                 None,
                 None,
-                None,
+                &RateLimiters::default(),
                 &SourceSink::default(),
             )
             .await

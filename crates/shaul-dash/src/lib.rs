@@ -21,8 +21,11 @@
 //! `ffmpeg` when `TaskOptions::mux_audio` is enabled. Static text and image
 //! tracks are downloaded as sidecar files when `TaskOptions::subtitles` or
 //! `TaskOptions::thumbnails` is enabled. `--mirror` URLs are alternate
-//! manifest sources and are tried when the primary manifest fails. DRM,
-//! low-latency `availabilityTimeOffset` and explicit multi-track selection are
+//! manifest sources and are tried when the primary manifest fails.
+//! `availabilityTimeOffset` (MPD through SegmentTemplate inheritance) and
+//! `--live-from-start` DVR-window recording are supported. Incompatible static
+//! Periods can be joined with `--remux-periods` or re-encoded to a common codec
+//! pair with `--transcode-periods`. DRM and explicit multi-track selection are
 //! not supported.
 
 #![forbid(unsafe_code)]

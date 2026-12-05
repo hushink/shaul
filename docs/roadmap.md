@@ -6,8 +6,24 @@
 - 已完成线：1.5 流媒体加固（交替音轨/转封装）与 DASH 多 Period/直播均已
   交付；本地 Xet CAS fixture 已补齐。DASH 专属后续见
   [shaul-dash README](../crates/shaul-dash/README.zh-CN.md#todo--future-work)。
-- 下一开发线：HTTP Digest/NTLM、TaskHandle 运行中控制等；HTTP 侧已吸收
-  Prism 的工作窃取、自适应请求与学习型主机上限。
+- GCRA 层级限速已在 HTTP/FTP/ED2K 交付（见
+  [ADR 0029](adr/0029-hierarchical-gcra-rate-limiting.md)）；NTLM 经评估暂不
+  实现（见 [ADR 0031](adr/0031-ntlm-evaluation.md)）；MCP/本地 IPC 明确不做。
+- DASH 静态 Period 转码已交付（`--transcode-periods`，见
+  [ADR 0033](adr/0033-dash-period-transcoding.md)）；DASH/HLS 点播的源键控输出
+  缓存已交付（见 [ADR 0034](adr/0034-source-keyed-output-cache.md)）。
+- Kani 有界验证已加入 range 代数（见
+  [ADR 0035](adr/0035-kani-range-proofs.md)）。
+- DRM 明确不在支持范围（见
+  [ADR 0036](adr/0036-drm-out-of-scope.md)）；HLS SAMPLE-AES 同理，见
+  [ADR 0038](adr/0038-sample-aes-out-of-scope.md)。
+- HLS 低延迟 part 级录制已交付：`#EXT-X-PART`/`PART-TARGET`、URI 去重、
+  blocking reload（`_HLS_msn`/`_HLS_part`）、delta updates
+  （`_HLS_skip=YES`）、part 回滚与完整分片回退；DASH 由
+  `availabilityTimeOffset` + 流式响应覆盖，chunk 级调度仍是可选后续（见
+  [ADR 0037](adr/0037-low-latency-segments.md)）。
+- DASH chunked 响应已流式写盘，chunk 级播放调度不属于文件下载器目标
+  （ADR 0037）；HTTP 侧已吸收 Prism 的工作窃取、自适应请求与学习型主机上限。
 - 目标：在不破坏 1.0 兼容性的前提下，把 shaul 从“能下载”推进到“可长期运行、可嵌入、可扩展”的生产级下载引擎。
 
 ## 原则
@@ -198,6 +214,15 @@ pub struct ExtractorFinalizer { /* registry */ }
 - [x] FTP 多连接分段：服务器广告 `REST STREAM` 时按区间并行，逐块
   checkpoint；REST 被拒绝时回退单流。设计见
   [ADR 0025](adr/0025-ftp-multi-connection.md)。
+- [x] HTTP Digest 认证：`401` 挑战后支持 `MD5`/`MD5-sess`/`SHA-256`/
+  `SHA-256-sess` 与 `qop=auth`。设计见
+  [ADR 0026](adr/0026-http-digest-auth.md)；NTLM 经评估暂不实现，见
+  [ADR 0031](adr/0031-ntlm-evaluation.md)。
+- [x] 磁盘预分配：`fallocate`/文件分配信息预留块，不支持时回退 `set_len`；
+  HTTP 与 FTP 的 `.part` 文件均已接入。设计见
+  [ADR 0027](adr/0027-disk-preallocation.md)。
+- [x] `TaskHandle`：单任务状态/事件、pause/cancel/resume，以及运行中连接数
+  与限速调整。设计见 [ADR 0028](adr/0028-task-handles.md)。
 - [x] `shaul clean --orphans` 清理已完成/取消任务遗留的 `.part`。
 - [x] 内置解压的条目数/展开大小上限（100,000 条目、100 GiB）。
 

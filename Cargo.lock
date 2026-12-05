@@ -1206,6 +1206,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ef21c1191fc66f6f0b6d38ce4b22d589e42980abb4e27bb6c94e4ff4076d5a"
 dependencies = [
  "rustix",
+ "tokio",
  "windows-sys 0.101.0",
 ]
 
@@ -3844,6 +3845,7 @@ dependencies = [
  "shaul-hls",
  "shaul-http",
  "shaul-hub",
+ "shaul-testserver",
  "tar",
  "tempfile",
  "tokio",
@@ -4034,11 +4036,13 @@ dependencies = [
  "hex",
  "http",
  "httpdate",
+ "md-5",
  "percent-encoding",
  "rcgen",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "shaul-core",
  "shaul-testserver",
  "tempfile",

@@ -22,8 +22,9 @@
   drop 视为中性。等待全局配额时取消，必须归还已预占的 host 槽位。
 - 空闲 host 状态按数量上限与 TTL 清理，避免主机很多时 map 无限增长。
 
-失败信号来自探测、分段请求和 probe 数据流；单流路径目前只继承静态上限，
-不上报结果（后续可补）。
+失败信号来自探测、分段请求、probe 数据流以及单流
+`download_range`/`download_whole`；每次请求通过 `ConnectionPermit` 只记录一次
+成功或可重试失败。
 
 ## Consequences
 

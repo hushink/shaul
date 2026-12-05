@@ -51,9 +51,21 @@ $ shaul download https://example.com/live/index.m3u8 --live-segments 300
 - 通过共享 HTTP 后端并发下载分片，因此代理、认证、超时、重试、限速和连接预算
   都生效
 - 点播分片级续传：暂停或失败后复用已完成的分片文件
+- 启用 `download.content_cache` 时，点播输出按视频/音频 playlist 指纹写入源键控
+  输出缓存；再次下载同一 playlist 时直接复用校验过的 `.ts`/`.mp4`。
+  `--no-verify` 会禁用
 - 有界直播录制：`live_duration_secs`（`--live-duration`）或
   `live_segments`（`--live-segments`）；后端按 target duration 轮询，只录制
   新的 media sequence，达到上限或出现 `#EXT-X-ENDLIST` 时停止
+- 低延迟直播 playlist：`#EXT-X-PART` 分块（含 `BYTERANGE`、`INDEPENDENT`、
+  `GAP` 与 AES-128 key 继承）按 URI 去重并按顺序录制；轮询间隔优先使用
+  `#EXT-X-PART-INF:PART-TARGET`，并在
+  `#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES` 时使用
+  `_HLS_msn`/`_HLS_part` blocking 请求（失败回退普通请求），
+  `CAN-SKIP-UNTIL` 存在时使用 `_HLS_skip=YES` delta 清单。如果完整分片出现
+  时仍有 part 未录完，会回滚该分片的 part 并改为下载完整分片，避免缺口或
+  重复。`#EXT-X-PRELOAD-HINT` 会被忽略。见
+  [ADR 0037](../../docs/adr/0037-low-latency-segments.md)
 - 点播与有界直播的交替音轨（`#EXT-X-MEDIA`）配合 `--mux-audio`（或
   `TaskOptions::mux_audio`）：按 `DEFAULT`、`AUTOSELECT`、声明顺序选择音轨，
   并通过外部 `ffmpeg` 与视频混流（`SHAUL_FFMPEG` 可覆盖可执行文件路径）；
@@ -62,11 +74,11 @@ $ shaul download https://example.com/live/index.m3u8 --live-segments 300
 
 暂不支持：
 
-- SAMPLE-AES 加密
+- SAMPLE-AES 加密（见
+  [ADR 0038](../../docs/adr/0038-sample-aes-out-of-scope.md)）
 - 无限直播录制（必须提供时长或分片上限）
 - 直播续传（每次运行从当前窗口重新开始）
 - DASH（请使用独立的 `shaul-dash` crate）
-- 最终输出的内容寻址缓存
 - `--mirror`（HLS 任务会忽略）
 
 输出扩展名：有 init map 时为 `.mp4`，否则为 `.ts`；`--output` 优先。

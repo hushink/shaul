@@ -36,7 +36,13 @@ $ shaul download https://example.com/video/manifest.mpd --include '*1080*'
 ```console
 $ shaul download https://example.com/live/manifest.mpd --live-duration 10m
 $ shaul download https://example.com/live/manifest.mpd --live-segments 300
+$ shaul download https://example.com/live/manifest.mpd --live-segments 300 --live-from-start
 ```
+
+constant-duration 录制默认从 live edge 开始；`--live-from-start` 改为从 DVR
+窗口中最旧的分片开始。后端的 `availabilityTimeOffset` 支持从 MPD、Period、
+AdaptationSet、Representation 到 SegmentTemplate 的继承（包括 `INF`），因此
+分片会按声明的提前量变为可用。
 
 按 `Period@id` 或 1 起始的位置只下载静态多 Period 清单中的一个 Period。
 当整个拼接需要转封装时，这是可用的回退方案：
@@ -51,6 +57,14 @@ $ shaul download https://example.com/video/manifest.mpd --period 2
 
 ```console
 $ shaul download https://example.com/video/manifest.mpd --remux-periods
+```
+
+codecs 无法通过流拷贝拼接时，`--transcode-periods` 会先把每个 Period 重新
+编码为 MP4 的 H.264/AAC 或 WebM 的 VP9/Opus，再拼接输出。该选项隐含
+`--remux-periods`，并要求 ffmpeg 构建包含对应编码器：
+
+```console
+$ shaul download https://example.com/video/manifest.mpd --transcode-periods
 ```
 
 把静态文本轨下载为输出文件旁边的 sidecar 文件：
@@ -86,7 +100,8 @@ $ shaul download https://example.com/video/manifest.mpd --thumbnails
   duration 的 `SegmentTemplate` + `availabilityStartTime`。后端按
   `minimumUpdatePeriod` 轮询、按 presentation time 去重，并在达到时长/分片
   上限、清单变为静态或 Period 结束时停止。constant-duration 录制从 live
-  edge（按 `suggestedPresentationDelay` 调整）开始
+  edge（按 `suggestedPresentationDelay` 与 `availabilityTimeOffset` 调整）
+  开始；`--live-from-start` 改为从 DVR 窗口起点开始
 - 动态多 Period 清单：新 Period 优先沿用之前的 Representation id，要求
   MIME/codecs 兼容且 init 段相同，并按 Period 顺序记录分片。每个 Period 独立
   维护 SegmentTimeline 状态，时间戳可以在新 Period 中重新开始
@@ -99,6 +114,10 @@ $ shaul download https://example.com/video/manifest.mpd --thumbnails
 - 通过共享 HTTP 后端并发下载分片，代理、认证、超时、重试、限速和连接预算
   都生效
 - 点播分片级续传：暂停或失败后复用已完成分片文件（动态录制不可续传）
+- 启用 `download.content_cache` 时，点播输出按清单指纹、选中的 Representation、
+  分片数量、remux/转码模式与 shaul 版本写入源键控输出缓存；再次下载同一清单
+  时直接复用校验过的输出，不再抓取分片。`--no-verify` 会禁用；请求
+  `--subtitles` 或 `--thumbnails` 的任务不经过该缓存
 - 可选的点播与有界直播交替音轨混流：`--mux-audio`（或
   `TaskOptions::mux_audio`）会把最佳音频 AdaptationSet 下载到独立的可续传
   临时目录，并通过外部 `ffmpeg` 与视频混流（`SHAUL_FFMPEG` 可覆盖可执行文件
@@ -125,14 +144,15 @@ $ shaul download https://example.com/video/manifest.mpd --thumbnails
 
 ## TODO / future work
 
-以下项目尚未实现，不影响当前已支持的能力。DASH 专属的后续工作集中记录在
-此 crate README，而不是根 roadmap：
+没有未完成的 DASH 实现项。
 
-- 无法通过 ffmpeg 流拷贝拼接、必须重新编码的 Period codecs（
-  `--remux-periods` 只做流拷贝，不转码）
-- `availabilityTimeOffset`、低延迟分块和显式从 DVR 窗口起点录制
-- DRM（`ContentProtection`、CENC）
-- 最终输出的内容寻址缓存
+不再计划：
+
+- DRM（`ContentProtection`、CENC）。受保护清单会返回明确错误，见
+  [ADR 0036](../../docs/adr/0036-drm-out-of-scope.md)
+- chunk 级播放调度。chunked HTTP 响应会边到达边写入磁盘，
+  `availabilityTimeOffset` 控制分片请求时机；shaul 是文件下载器而非播放器，
+  见 [ADR 0037](../../docs/adr/0037-low-latency-segments.md)
 
 输出扩展名：WebM Representation 为 `.webm`，其余为 `.mp4`。`--output` 优先。
 

@@ -9,10 +9,12 @@
 //! Supported: VOD TS playlists and fMP4 playlists with a single
 //! `#EXT-X-MAP`, AES-128 encryption (including key rotation),
 //! `#EXT-X-BYTERANGE` segments and init maps, segment-level VOD resume,
-//! bounded live capture through `live_duration_secs` or `live_segments`, and
-//! alternate audio renditions (VOD and bounded live) muxed through an external
-//! `ffmpeg` when `TaskOptions::mux_audio` is enabled.
-//! SAMPLE-AES and DASH are not supported.
+//! bounded live capture through `live_duration_secs` or `live_segments`,
+//! low-latency `#EXT-X-PART` recording (PART-TARGET polling, blocking reload
+//! and delta-update hints, completed-segment fallback) for video and alternate
+//! audio, and alternate audio renditions (VOD and bounded
+//! live) muxed through an external `ffmpeg` when `TaskOptions::mux_audio` is
+//! enabled. SAMPLE-AES and DASH are not supported.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

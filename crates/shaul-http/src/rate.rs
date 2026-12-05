@@ -1,52 +1,15 @@
-use std::sync::Arc;
-use std::time::Duration;
+//! HTTP rate limiting: the shared GCRA hierarchy lives in `shaul-core`.
 
-pub(crate) use shaul_core::rate::RateLimiter;
-use shaul_core::{Error, Result};
-use tokio_util::sync::CancellationToken;
-
-/// Global, per-host and per-task limiters applied to one transfer.
-#[derive(Clone, Default)]
-pub(crate) struct RateLimiters {
-    global: Option<Arc<RateLimiter>>,
-    host: Option<Arc<RateLimiter>>,
-    task: Option<Arc<RateLimiter>>,
-}
-
-impl RateLimiters {
-    pub(crate) fn new(
-        global: Option<Arc<RateLimiter>>,
-        host: Option<Arc<RateLimiter>>,
-        task: Option<Arc<RateLimiter>>,
-    ) -> Self {
-        Self { global, host, task }
-    }
-
-    /// Reserves `bytes` on every configured limiter and returns the longest
-    /// wait. The effective rate is therefore the lower of the limits.
-    pub(crate) fn reserve(&self, bytes: u64) -> Duration {
-        let mut wait = Duration::ZERO;
-        for limiter in [&self.global, &self.host, &self.task].into_iter().flatten() {
-            wait = wait.max(limiter.reserve(bytes));
-        }
-        wait
-    }
-
-    pub(crate) async fn throttle(&self, bytes: u64, cancel: &CancellationToken) -> Result<()> {
-        let wait = self.reserve(bytes);
-        if wait.is_zero() {
-            return Ok(());
-        }
-        tokio::select! {
-            _ = cancel.cancelled() => Err(Error::Cancelled),
-            _ = tokio::time::sleep(wait) => Ok(()),
-        }
-    }
-}
+pub(crate) use shaul_core::rate::{RateLimiter, RateLimiters};
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
     use super::*;
+    use shaul_core::Error;
+    use tokio_util::sync::CancellationToken;
 
     #[test]
     fn reservations_share_one_virtual_schedule() {

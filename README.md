@@ -244,6 +244,11 @@ HTTPS URLs also accept `/tree/<rev>`, `/blob/<rev>/<path>` and
   new media sequence numbers, and stops at the limit or `#EXT-X-ENDLIST`.
   New segments are downloaded concurrently up to `--connections`. Live captures
   are not resumable.
+- Low-latency playlists record `#EXT-X-PART` parts in order, poll at
+  `#EXT-X-PART-INF:PART-TARGET` and use `_HLS_msn`/`_HLS_part` blocking
+  requests when the server advertises `CAN-BLOCK-RELOAD=YES`. Incomplete parts
+  are rolled back when the completed segment arrives so the output has no gaps
+  or duplicates. `#EXT-X-PRELOAD-HINT` is ignored.
 - TS output and fMP4 playlists with a single `#EXT-X-MAP`. SAMPLE-AES is not
   supported yet.
 
@@ -270,7 +275,9 @@ HTTPS URLs also accept `/tree/<rev>`, `/blob/<rev>/<path>` and
   Periods are incompatible, `--period <id|1-based index>` downloads one Period
   (video and, with `--mux-audio`, audio from that same Period), or
   `--remux-periods` downloads each Period separately and joins them with an
-  external `ffmpeg` stream copy.
+  external `ffmpeg` stream copy. `--transcode-periods` re-encodes each Period
+  to H.264/AAC (MP4) or VP9/Opus (WebM) first, for codecs a stream copy cannot
+  join; it implies `--remux-periods`.
 - Separate audio AdaptationSets can be muxed with `--mux-audio` through an
   external `ffmpeg`; `--audio-include`/`--audio-exclude` select the rendition.
 - `--subtitles` downloads static text AdaptationSets as sidecar files named
@@ -295,10 +302,10 @@ HTTPS URLs also accept `/tree/<rev>`, `/blob/<rev>/<path>` and
   at the limit, when the MPD becomes static, or when the Period ends. New
   segments are downloaded concurrently up to `--connections`.
   Constant-duration captures start at the live edge and use `publishTime` (or
-  the local clock) to compute availability. Dynamic captures are not resumable.
-- DRM (`ContentProtection`), transcoding Period codecs that cannot be joined
-  with an ffmpeg stream copy, `availabilityTimeOffset` and low-latency chunked
-  delivery are not supported yet.
+  the local clock) to compute availability; `availabilityTimeOffset` makes
+  segments available earlier, and `--live-from-start` records from the start
+  of the DVR window. Dynamic captures are not resumable.
+- DRM (`ContentProtection`) is not supported.
 
 ### ED2K
 

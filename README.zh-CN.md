@@ -232,6 +232,11 @@ DASH 链接用 `--include`/`--exclude` 选择变体或 Representation。
   按 `#EXT-X-TARGETDURATION` 轮询，只记录新的 media sequence，达到上限或出现
   `#EXT-X-ENDLIST` 时停止。新分片按 `--connections` 并发下载。直播录制不支持
   续传。
+- 低延迟 playlist 会按顺序录制 `#EXT-X-PART`，按
+  `#EXT-X-PART-INF:PART-TARGET` 轮询，并在服务器声明
+  `CAN-BLOCK-RELOAD=YES` 时使用 `_HLS_msn`/`_HLS_part` blocking 请求。完整
+  分片到达时若 part 未录完会回滚该分片的 part，保证输出无缺口、无重复。
+  `#EXT-X-PRELOAD-HINT` 会被忽略。
 - 支持 TS，以及带单个 `#EXT-X-MAP` 的 fMP4。暂不支持 SAMPLE-AES。
 
 ### DASH
@@ -253,7 +258,9 @@ DASH 链接用 `--include`/`--exclude` 选择变体或 Representation。
   同一 init 时按顺序拼接；公共 init 只写一次。Period 互不兼容时，可用
   `--period <id|1 起始索引>` 只下载其中一个 Period（视频和，在启用
   `--mux-audio` 时的同一 Period 音轨），或用 `--remux-periods` 分别下载
-  每个 Period，再通过外部 `ffmpeg` 流拷贝拼接。
+  每个 Period，再通过外部 `ffmpeg` 流拷贝拼接。流拷贝无法拼接的 codecs 可用
+  `--transcode-periods` 先重新编码为 H.264/AAC（MP4）或 VP9/Opus（WebM），
+  该选项隐含 `--remux-periods`。
 - 独立音频 AdaptationSet 可通过外部 `ffmpeg` 以 `--mux-audio` 混流；
   `--audio-include`/`--audio-exclude` 用于选择音轨。
 - `--subtitles` 把静态文本 AdaptationSet 下载为
@@ -272,10 +279,10 @@ DASH 链接用 `--include`/`--exclude` 选择变体或 Representation。
   `--live-duration` 或 `--live-segments` 录制。后端按 `minimumUpdatePeriod`
   轮询、按 presentation time 去重，达到上限、清单变为静态或 Period 结束时
   停止。constant-duration 录制从 live edge 开始，用 `publishTime`（缺失时用
-  本机时钟）计算可用窗口。新分片按 `--connections` 并发下载。动态录制不支持
-  续传。
-- 暂不支持 DRM（`ContentProtection`）、无法用 ffmpeg 流拷贝拼接而必须转码的
-  Period codecs、`availabilityTimeOffset` 与低延迟分块。
+  本机时钟）计算可用窗口；`availabilityTimeOffset` 会提前分片可用时间，
+  `--live-from-start` 改为从 DVR 窗口起点录制。新分片按 `--connections`
+  并发下载。动态录制不支持续传。
+- 暂不支持 DRM（`ContentProtection`）。
 
 ### ED2K
 
@@ -284,6 +291,9 @@ DASH 链接用 `--include`/`--exclude` 选择变体或 Representation。
 - 使用 eMule Red 变体 ED2K 哈希与 part 哈希校验数据。链接带 AICH 根时按 AICH
   树校验；损坏数据定位到 184,320 字节块，通过 `OP_AICHREQUEST` 块级修复。
 - 续传逐 part 复核 MD4/AICH 哈希；完整临时文件可完全不联网直接完成。
+- 接受 peer 发来的 zlib 压缩文件分片（`OP_COMPRESSEDPART` /
+  `OP_COMPRESSEDPART_I64`），解压后按 MD4/AICH 校验；本客户端从不发送压缩
+  数据或压缩控制包。
 - 严格仅下载：拒绝一切上传请求，不向服务器或 peer 发布文件，也从不发送源交换
   应答。
 - 服务器来自 `[ed2k]` 配置（`servers` / `server_list`），不内置任何服务器。
@@ -297,7 +307,7 @@ DASH 链接用 `--include`/`--exclude` 选择变体或 Representation。
 - 只读 Kad（Kademlia DHT）：加载 eMule `nodes.dat`（v1/v2/v3）和/或
   bootstrap 种子，沿文件哈希向 DHT 靠近，并向最近的节点查询源。发出的请求
   使用 Kad2 UDP 混淆，也接受 zlib 压缩的 Kad 响应。从不写入 Kad：不发布源、
-  关键词、注释，也不应答任何 Kad 请求。暂不支持文件数据传输压缩。
+  关键词、注释，也不应答任何 Kad 请求。
 
 ### 校验与后处理
 

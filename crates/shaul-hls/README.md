@@ -55,10 +55,23 @@ backend is protocol-isolated: `shaul-core` does not depend on HLS.
   authentication, timeouts, retries, rate limits and connection budgets apply
 - Segment-level resume for VOD: completed segment files are reused after a
   pause or failure
+- Source-keyed output cache for VOD when `download.content_cache` is enabled:
+  the assembled `.ts`/`.mp4` is stored against the media and audio playlist
+  fingerprints and reused by a later download of the same playlists.
+  `--no-verify` disables it
 - Bounded live capture with `live_duration_secs` (`--live-duration`) or
   `live_segments` (`--live-segments`); the backend polls at the target
   duration, records new media sequence numbers, and stops at the limit or
   `#EXT-X-ENDLIST`
+- Low-latency live playlists: `#EXT-X-PART` parts (including `BYTERANGE`,
+  `INDEPENDENT`, `GAP` and AES-128 inheritance) are deduplicated and recorded
+  in order. Polling uses `#EXT-X-PART-INF:PART-TARGET`, and
+  `#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES` enables `_HLS_msn`/`_HLS_part`
+  blocking requests (with a plain-request fallback), and `CAN-SKIP-UNTIL`
+  enables `_HLS_skip=YES` delta playlists. If the completed segment
+  arrives before every part was recorded, the partial parts are rolled back and
+  the whole segment is downloaded instead. `#EXT-X-PRELOAD-HINT` is ignored.
+  See [ADR 0037](../../docs/adr/0037-low-latency-segments.md)
 - Alternate audio renditions (`#EXT-X-MEDIA`) for VOD and bounded live captures
   with `--mux-audio` (or `TaskOptions::mux_audio`): the `DEFAULT`, then
   `AUTOSELECT`, then first rendition is downloaded and muxed with the video by
@@ -69,11 +82,11 @@ backend is protocol-isolated: `shaul-core` does not depend on HLS.
 
 Not supported yet:
 
-- SAMPLE-AES encryption
+- SAMPLE-AES encryption (see
+  [ADR 0038](../../docs/adr/0038-sample-aes-out-of-scope.md))
 - Unbounded live capture (a duration or segment limit is required)
 - Live resume (a new run starts from the current window)
 - DASH (use the separate `shaul-dash` crate)
-- Content-addressed cache for the final output
 - `--mirror` (ignored for HLS tasks)
 
 The output extension is `.mp4` when the playlist has an init map, otherwise

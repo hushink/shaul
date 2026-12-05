@@ -3,8 +3,10 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use shaul_testserver::{Fault, Route, TestServer, pattern, pattern_range};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use shaul_testserver::{
+    DashVod, Fault, FtpFile, FtpServer, HlsVod, Route, TestServer, pattern, pattern_range,
+};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 struct Response {
@@ -396,6 +398,41 @@ async fn serves_multiple_requests_over_one_connection() {
 }
 
 #[tokio::test]
+async fn challenges_digest_then_accepts_credentials() {
+    let server = TestServer::builder()
+        .route(Route::new("/f", 64).require_digest("shaul", "nonce-1"))
+        .start()
+        .await
+        .unwrap();
+    let challenged = send(&server, &get("/f")).await;
+    assert_eq!(challenged.status, 401);
+    assert!(challenged.headers["www-authenticate"].starts_with("Digest "));
+    assert!(challenged.headers["www-authenticate"].contains("realm=\"shaul\""));
+    let authorized = send(
+        &server,
+        &get_with(
+            "/f",
+            &[("Authorization", "Digest username=\"u\", response=\"x\"")],
+        ),
+    )
+    .await;
+    assert_eq!(authorized.status, 200);
+    assert_eq!(authorized.body, pattern(64, 0));
+
+    let stats = server.stats();
+    assert_eq!(stats.requests[0].status, 401);
+    assert_eq!(stats.requests[0].authorization, None);
+    assert!(
+        stats.requests[1]
+            .authorization
+            .as_deref()
+            .unwrap()
+            .starts_with("Digest ")
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn records_ranges_and_waits_for_requests() {
     let server = TestServer::builder()
         .file("/f", 8192)
@@ -419,5 +456,153 @@ async fn records_ranges_and_waits_for_requests() {
     assert_eq!(records[0].range.as_deref(), Some("bytes=0-0"));
     assert_eq!(records[2].range.as_deref(), Some("bytes=2-2"));
     task.await.unwrap();
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn serves_fixed_text_bodies_and_ranges() {
+    let server = TestServer::builder()
+        .route(
+            Route::text("/manifest.mpd", "<MPD>fixture</MPD>").content_type("application/dash+xml"),
+        )
+        .start()
+        .await
+        .unwrap();
+
+    let full = send(&server, &get("/manifest.mpd")).await;
+    assert_eq!(full.status, 200);
+    assert_eq!(full.body, b"<MPD>fixture</MPD>");
+    assert_eq!(
+        full.headers.get("content-type").map(String::as_str),
+        Some("application/dash+xml")
+    );
+
+    let partial = send(
+        &server,
+        &get_with("/manifest.mpd", &[("Range", "bytes=1-4")]),
+    )
+    .await;
+    assert_eq!(partial.status, 206);
+    assert_eq!(partial.body, b"MPD>");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn hls_vod_fixture_serves_a_playlist_and_segments() {
+    let fixture = HlsVod::new("/hls", 3, 100);
+    let mut builder = TestServer::builder();
+    for route in fixture.routes.iter().cloned() {
+        builder = builder.route(route);
+    }
+    let server = builder.start().await.unwrap();
+
+    let master = send(&server, &get(&fixture.path)).await;
+    assert_eq!(master.status, 200);
+    let master_text = String::from_utf8_lossy(&master.body);
+    assert!(master_text.contains("media.m3u8"), "{master_text}");
+
+    let media = send(&server, &get(&fixture.media_path())).await;
+    let media_text = String::from_utf8_lossy(&media.body);
+    assert!(media_text.contains("seg2.ts"), "{media_text}");
+    assert!(media_text.contains("#EXT-X-ENDLIST"), "{media_text}");
+
+    let segment = send(&server, &get(&fixture.segment_path(2))).await;
+    assert_eq!(segment.status, 200);
+    assert_eq!(segment.body, pattern_range(0, 100, 2));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn dash_vod_fixture_serves_a_manifest_and_segments() {
+    let fixture = DashVod::new("/dash", 4, 128);
+    let mut builder = TestServer::builder();
+    for route in fixture.routes.iter().cloned() {
+        builder = builder.route(route);
+    }
+    let server = builder.start().await.unwrap();
+
+    let manifest = send(&server, &get(&fixture.path)).await;
+    assert_eq!(manifest.status, 200);
+    let manifest_text = String::from_utf8_lossy(&manifest.body);
+    assert!(
+        manifest_text.contains("media=\"seg$Number$.m4s\""),
+        "{manifest_text}"
+    );
+
+    let init = send(&server, &get(&fixture.init_path())).await;
+    assert_eq!(init.status, 200);
+    assert_eq!(init.body.len() as u64, shaul_testserver::dash::INIT_LEN);
+
+    let segment = send(&server, &get(&fixture.segment_path(3))).await;
+    assert_eq!(segment.status, 200);
+    assert_eq!(segment.body, pattern_range(0, 128, 3));
+    server.shutdown().await;
+}
+
+async fn ftp_reply<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> String {
+    let mut reply = String::new();
+    reader.read_line(&mut reply).await.unwrap();
+    reply.trim_end().to_string()
+}
+
+async fn ftp_command<R, W>(reader: &mut R, write: &mut W, command: &str) -> String
+where
+    R: AsyncBufReadExt + Unpin,
+    W: AsyncWriteExt + Unpin,
+{
+    write
+        .write_all(format!("{command}\r\n").as_bytes())
+        .await
+        .unwrap();
+    ftp_reply(reader).await
+}
+
+#[tokio::test]
+async fn ftp_fixture_serves_rest_ranges() {
+    let server = FtpServer::start(vec![FtpFile::new("/file.bin", 1000).seed(7)])
+        .await
+        .unwrap();
+    let stream = TcpStream::connect(server.address()).await.unwrap();
+    let (read, mut write) = stream.into_split();
+    let mut reader = BufReader::new(read);
+
+    assert!(ftp_reply(&mut reader).await.starts_with("220"));
+    assert_eq!(
+        ftp_command(&mut reader, &mut write, "USER anonymous").await,
+        "331 password required"
+    );
+    assert_eq!(
+        ftp_command(&mut reader, &mut write, "PASS test@example.com").await,
+        "230 logged in"
+    );
+    assert_eq!(
+        ftp_command(&mut reader, &mut write, "SIZE /file.bin").await,
+        "213 1000"
+    );
+
+    let epsv = ftp_command(&mut reader, &mut write, "EPSV").await;
+    let port: u16 = epsv
+        .split("(|||")
+        .nth(1)
+        .and_then(|rest| rest.split('|').next())
+        .expect("EPSV reply is malformed")
+        .parse()
+        .expect("EPSV port");
+    assert_eq!(
+        ftp_command(&mut reader, &mut write, "REST 100").await,
+        "350 restart at 100"
+    );
+
+    write.write_all(b"RETR /file.bin\r\n").await.unwrap();
+    assert_eq!(ftp_reply(&mut reader).await, "150 opening data connection");
+    let mut data = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut body = Vec::new();
+    data.read_to_end(&mut body).await.unwrap();
+    assert_eq!(body, pattern_range(100, 900, 7));
+    assert_eq!(ftp_reply(&mut reader).await, "226 transfer complete");
+    assert_eq!(
+        ftp_command(&mut reader, &mut write, "QUIT").await,
+        "221 goodbye"
+    );
     server.shutdown().await;
 }

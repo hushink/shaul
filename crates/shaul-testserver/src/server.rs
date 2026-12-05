@@ -56,6 +56,8 @@ pub struct RequestRecord {
     pub range: Option<String>,
     /// Raw `If-Range` header, when present.
     pub if_range: Option<String>,
+    /// Raw `Authorization` header, when present.
+    pub authorization: Option<String>,
     /// Response status; 0 when the connection was reset without a response.
     pub status: u16,
     /// Body bytes actually written.
@@ -436,6 +438,7 @@ async fn handle_request(
         path: request.path.clone(),
         range: request.headers.get("range").cloned(),
         if_range: request.headers.get("if-range").cloned(),
+        authorization: request.headers.get("authorization").cloned(),
         status: 0,
         bytes_sent: 0,
         started_at,
@@ -500,6 +503,23 @@ async fn serve(
         return (record, true);
     }
 
+    if let Some(digest) = &route.route.digest {
+        let authorized = request
+            .headers
+            .get("authorization")
+            .is_some_and(|value| value.to_ascii_lowercase().starts_with("digest "));
+        if !authorized {
+            record.status = 401;
+            let head = format!(
+                "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"{}\", nonce=\"{}\", qop=\"auth\", algorithm=MD5, opaque=\"shaul-test\"\r\nContent-Length: 0\r\n\r\n",
+                digest.realm, digest.nonce
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            record.duration = started.elapsed();
+            return (record, true);
+        }
+    }
+
     let total = route.route.len;
     let mut status = 200_u16;
     let mut content_start = 0_u64;
@@ -537,8 +557,13 @@ async fn serve(
 
     let body_len = content_end - content_start;
     let truncated = plan.truncate.is_some_and(|after| after < body_len);
+    let content_type = route
+        .route
+        .content_type
+        .as_deref()
+        .unwrap_or("application/octet-stream");
     let mut head = format!(
-        "HTTP/1.1 {status} {}\r\nContent-Length: {body_len}\r\nAccept-Ranges: bytes\r\nContent-Type: application/octet-stream\r\n",
+        "HTTP/1.1 {status} {}\r\nContent-Length: {body_len}\r\nAccept-Ranges: bytes\r\nContent-Type: {content_type}\r\n",
         reason(status)
     );
     if let Some(tag) = route.route.strong_tag() {
@@ -574,6 +599,7 @@ async fn serve(
         content_start,
         body_len,
         route.route.seed,
+        route.route.body.as_deref(),
         plan.throttle,
         limit,
     )
@@ -588,6 +614,7 @@ async fn write_body(
     start: u64,
     len: u64,
     seed: u8,
+    body: Option<&[u8]>,
     throttle: Option<u64>,
     limit: u64,
 ) -> u64 {
@@ -601,8 +628,18 @@ async fn write_body(
             deadline += Duration::from_secs_f64(size as f64 / rate as f64);
             tokio::time::sleep_until(deadline.into()).await;
         }
-        let bytes = pattern_range(start + offset, size, seed);
-        if stream.write_all(&bytes).await.is_err() {
+        let written = match body {
+            Some(body) => {
+                let begin = usize::try_from(start + offset).unwrap_or(body.len());
+                let end = begin.saturating_add(usize::try_from(size).unwrap_or(0));
+                stream.write_all(&body[begin..end.min(body.len())]).await
+            }
+            None => {
+                let bytes = pattern_range(start + offset, size, seed);
+                stream.write_all(&bytes).await
+            }
+        };
+        if written.is_err() {
             return offset;
         }
         offset += size;

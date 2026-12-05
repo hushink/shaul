@@ -41,6 +41,15 @@ impl ByteRange {
 pub fn merge_ranges(mut ranges: Vec<ByteRange>) -> Vec<ByteRange> {
     ranges.retain(|range| !range.is_empty());
     ranges.sort_by_key(|range| range.start);
+    coalesce_sorted(ranges)
+}
+
+/// Coalesce non-empty ranges that are already sorted by `start`.
+///
+/// The sort stays out of this helper so the Kani proofs can verify the
+/// coalescing algebra without symbolically executing the standard library's
+/// sort, which CBMC cannot handle in reasonable time.
+fn coalesce_sorted(ranges: Vec<ByteRange>) -> Vec<ByteRange> {
     let mut merged: Vec<ByteRange> = Vec::with_capacity(ranges.len());
     for range in ranges {
         match merged.last_mut() {
@@ -57,24 +66,34 @@ pub fn merge_ranges(mut ranges: Vec<ByteRange>) -> Vec<ByteRange> {
 
 /// Complement of `completed` inside `0..total`.
 pub fn missing_ranges(total: u64, completed: &[ByteRange]) -> Vec<ByteRange> {
-    let completed = merge_ranges(completed.to_vec());
+    let mut sorted = completed.to_vec();
+    sorted.retain(|range| !range.is_empty());
+    sorted.sort_by_key(|range| range.start);
+    missing_after_coalesce(total, coalesce_sorted(sorted))
+}
+
+/// Complement of an already-coalesced range set inside `0..total`.
+fn missing_after_coalesce(total: u64, completed: Vec<ByteRange>) -> Vec<ByteRange> {
     let mut missing = Vec::new();
     let mut cursor = 0u64;
     for range in completed {
-        if range.start > cursor
-            && let Ok(gap) = ByteRange::new(cursor, range.start.min(total))
-        {
-            missing.push(gap);
+        let gap_end = range.start.min(total);
+        if range.start > cursor && cursor < gap_end {
+            missing.push(ByteRange {
+                start: cursor,
+                end: gap_end,
+            });
         }
         cursor = cursor.max(range.end);
         if cursor >= total {
             break;
         }
     }
-    if cursor < total
-        && let Ok(gap) = ByteRange::new(cursor, total)
-    {
-        missing.push(gap);
+    if cursor < total {
+        missing.push(ByteRange {
+            start: cursor,
+            end: total,
+        });
     }
     missing
 }
@@ -108,8 +127,8 @@ pub fn split_range(range: ByteRange, chunk_size: u64) -> Vec<ByteRange> {
     let mut start = range.start;
     while start < range.end {
         let end = start.saturating_add(chunk_size).min(range.end);
-        if let Ok(chunk) = ByteRange::new(start, end) {
-            chunks.push(chunk);
+        if start < end {
+            chunks.push(ByteRange { start, end });
         }
         start = end;
     }
@@ -196,5 +215,163 @@ mod tests {
             let total: u64 = chunks.iter().map(|chunk| chunk.end - chunk.start).sum();
             prop_assert_eq!(total, end - start);
         }
+
+        #[test]
+        fn missing_ranges_partition_the_file(
+            total in 1u64..1_000_000,
+            pairs in prop::collection::vec((0u64..1_000_000, 1u64..1_000_000), 0..20),
+        ) {
+            let completed: Vec<ByteRange> = pairs
+                .into_iter()
+                .filter_map(|(start, len)| {
+                    let start = start.min(total - 1);
+                    let end = start.saturating_add(len).min(total);
+                    ByteRange::new(start, end).ok()
+                })
+                .collect();
+            let merged = merge_ranges(completed);
+            let missing = missing_ranges(total, &merged);
+            let mut cursor = 0u64;
+            for range in &missing {
+                prop_assert!(range.start >= cursor);
+                prop_assert!(range.start < range.end);
+                prop_assert!(range.end <= total);
+                cursor = range.end;
+            }
+            let missing_bytes: u64 = missing
+                .iter()
+                .map(|range| range.end - range.start)
+                .sum();
+            prop_assert_eq!(completed_bytes(&merged) + missing_bytes, total);
+        }
+    }
+}
+
+/// Bounded Kani proofs for the range algebra used by segmented downloads.
+///
+/// The symbolic domains are deliberately small: CBMC's state space grows
+/// quickly with wide integers and heap-backed vectors, while these proofs
+/// only need to cover the algebra's boundary behaviour.
+///
+/// Run with `cargo kani -p shaul-core`; see `.github/workflows/kani.yml`.
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// A symbolic `u64` bounded by `max`, kept narrow so CBMC stays fast.
+    fn small(max: u8) -> u64 {
+        let value: u8 = kani::any();
+        kani::assume(value <= max);
+        u64::from(value)
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn split_range_covers_the_input() {
+        let start = small(4);
+        let len = small(4);
+        kani::assume(len > 0);
+        let chunk = small(4);
+        kani::assume(chunk > 0);
+
+        let range = ByteRange {
+            start,
+            end: start + len,
+        };
+        let chunks = split_range(range, chunk);
+        kani::assert(!chunks.is_empty(), "split_range yields at least one chunk");
+        kani::assert(
+            chunks[0].start == start,
+            "split chunks start at the input start",
+        );
+        kani::assert(
+            chunks[chunks.len() - 1].end == start + len,
+            "split chunks end at the input end",
+        );
+
+        let mut cursor = start;
+        let mut total = 0_u64;
+        for chunk in &chunks {
+            kani::assert(chunk.start == cursor, "split chunks are contiguous");
+            kani::assert(chunk.end > chunk.start, "split chunks are non-empty");
+            total += chunk.len();
+            cursor = chunk.end;
+        }
+        kani::assert(total == len, "split chunks cover the input");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn coalesce_sorted_preserves_completed_bytes() {
+        let count: u8 = kani::any();
+        kani::assume(count <= 3);
+        let mut ranges: Vec<ByteRange> = Vec::new();
+        let mut before = 0_u64;
+        for _ in 0..count {
+            let start = small(8);
+            let len = small(4);
+            kani::assume(len > 0);
+            // Keep the input sorted and non-overlapping so summing the
+            // lengths equals the covered byte count before coalescing.
+            if let Some(last) = ranges.last() {
+                kani::assume(start >= last.end);
+            }
+            before += len;
+            ranges.push(ByteRange {
+                start,
+                end: start + len,
+            });
+        }
+
+        let merged = coalesce_sorted(ranges);
+        let after: u64 = merged.iter().map(ByteRange::len).sum();
+        kani::assert(after == before, "coalescing preserves completed bytes");
+        for pair in merged.windows(2) {
+            kani::assert(
+                pair[0].end < pair[1].start,
+                "coalesced ranges are sorted and disjoint",
+            );
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn missing_ranges_partition_the_file() {
+        let total = small(8) + 1;
+        let count: u8 = kani::any();
+        kani::assume(count <= 2);
+        let mut completed: Vec<ByteRange> = Vec::new();
+        let mut covered = 0_u64;
+        for _ in 0..count {
+            let start = small(8);
+            let len = small(4);
+            kani::assume(len > 0);
+            kani::assume(start < total);
+            kani::assume(start + len <= total);
+            // `missing_after_coalesce` expects sorted, non-overlapping input;
+            // constructing it that way keeps sorting out of the proof.
+            if let Some(last) = completed.last() {
+                kani::assume(start >= last.end);
+            }
+            covered += len;
+            completed.push(ByteRange {
+                start,
+                end: start + len,
+            });
+        }
+
+        let missing = missing_after_coalesce(total, completed);
+        let mut cursor = 0_u64;
+        for range in &missing {
+            kani::assert(range.start >= cursor, "missing ranges are ordered");
+            kani::assert(range.start < range.end, "missing ranges are non-empty");
+            kani::assert(range.end <= total, "missing ranges stay inside the file");
+            cursor = range.end;
+        }
+        let missing_bytes: u64 = missing.iter().map(ByteRange::len).sum();
+        kani::assert(
+            covered + missing_bytes == total,
+            "completed and missing bytes partition the file",
+        );
     }
 }

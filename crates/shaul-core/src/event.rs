@@ -1,9 +1,11 @@
+use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::broadcast;
+use tokio::sync::{Notify, broadcast};
 
 use crate::checksum::Checksum;
 use crate::task::{TaskId, TaskState};
@@ -190,6 +192,62 @@ pub enum EventKind {
     },
 }
 
+/// Live per-task controls shared by the engine, its handles and backends.
+///
+/// The engine registers one control per running task. A
+/// [`TaskHandle`](crate::TaskHandle) updates it while the task runs; backends
+/// read it when scheduling requests or throttling bytes.
+pub struct TaskControl {
+    connections: AtomicUsize,
+    rate_limit: Arc<AtomicU64>,
+    changed: Notify,
+}
+
+impl TaskControl {
+    /// Creates a control with the resolved task values.
+    pub fn new(connections: usize, rate_limit: u64) -> Self {
+        Self {
+            connections: AtomicUsize::new(connections.max(1)),
+            rate_limit: Arc::new(AtomicU64::new(rate_limit)),
+            changed: Notify::new(),
+        }
+    }
+
+    /// Current connection limit (at least one).
+    pub fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst).max(1)
+    }
+
+    /// Updates the connection limit. HTTP workers apply it between claims;
+    /// raising it above the worker pool size created at start takes effect on
+    /// the next run.
+    pub fn set_connections(&self, connections: usize) {
+        self.connections.store(connections.max(1), Ordering::SeqCst);
+        self.changed.notify_waiters();
+    }
+
+    /// Current per-task rate limit in bytes per second; `0` means unlimited.
+    pub fn rate_limit(&self) -> u64 {
+        self.rate_limit.load(Ordering::SeqCst)
+    }
+
+    /// Updates the per-task rate limit; `0` removes it.
+    pub fn set_rate_limit(&self, bytes_per_second: u64) {
+        self.rate_limit.store(bytes_per_second, Ordering::SeqCst);
+        self.changed.notify_waiters();
+    }
+
+    /// Shared atomic for a dynamic [`RateLimiter`](crate::rate::RateLimiter).
+    pub fn rate_limit_shared(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.rate_limit)
+    }
+
+    /// Waits until a connection or rate-limit change is published.
+    pub async fn wait_for_change(&self) {
+        self.changed.notified().await;
+    }
+}
+
 /// Cloneable handle used to broadcast [`DownloadEvent`]s to subscribers.
 ///
 /// Clones share the same broadcast channel. Delivery is best effort: emitting
@@ -202,6 +260,7 @@ pub struct EventSink {
     // asserting that here keeps `EventSink` and `FinalizeContext` unwind-safe
     // for existing callers without narrowing `Telemetry`.
     telemetry: AssertUnwindSafe<Arc<dyn Telemetry>>,
+    controls: Arc<Mutex<HashMap<TaskId, Arc<TaskControl>>>>,
 }
 
 impl Clone for EventSink {
@@ -209,6 +268,7 @@ impl Clone for EventSink {
         Self {
             sender: self.sender.clone(),
             telemetry: AssertUnwindSafe(Arc::clone(&self.telemetry.0)),
+            controls: Arc::clone(&self.controls),
         }
     }
 }
@@ -222,9 +282,35 @@ impl EventSink {
             Self {
                 sender,
                 telemetry: AssertUnwindSafe(Arc::new(NoopTelemetry)),
+                controls: Arc::new(Mutex::new(HashMap::new())),
             },
             receiver,
         )
+    }
+
+    /// Registers the live control for a task. Registering again replaces it.
+    pub fn register_control(&self, task_id: TaskId, control: Arc<TaskControl>) {
+        self.controls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(task_id, control);
+    }
+
+    /// Removes the live control for a task, if any.
+    pub fn unregister_control(&self, task_id: TaskId) {
+        self.controls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&task_id);
+    }
+
+    /// Returns the live control registered for a task.
+    pub fn control(&self, task_id: TaskId) -> Option<Arc<TaskControl>> {
+        self.controls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&task_id)
+            .cloned()
     }
 
     /// Attach a telemetry sink used for events that also carry a count, such
@@ -287,6 +373,31 @@ mod tests {
         fn assert_unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
         assert_unwind_safe::<EventSink>();
         assert_unwind_safe::<crate::finalizer::FinalizeContext<'static>>();
+    }
+
+    #[test]
+    fn task_control_updates_values() {
+        let control = TaskControl::new(2, 0);
+        assert_eq!(control.connections(), 2);
+        control.set_connections(5);
+        assert_eq!(control.connections(), 5);
+        control.set_connections(0);
+        assert_eq!(control.connections(), 1);
+        assert_eq!(control.rate_limit(), 0);
+        control.set_rate_limit(1024);
+        assert_eq!(control.rate_limit(), 1024);
+    }
+
+    #[test]
+    fn event_sink_registers_controls_per_task() {
+        let (sink, _receiver) = EventSink::channel(16);
+        let id = TaskId::nil();
+        let control = Arc::new(TaskControl::new(3, 0));
+        assert!(sink.control(id).is_none());
+        sink.register_control(id, control.clone());
+        assert!(Arc::ptr_eq(&sink.control(id).unwrap(), &control));
+        sink.unregister_control(id);
+        assert!(sink.control(id).is_none());
     }
 
     #[test]

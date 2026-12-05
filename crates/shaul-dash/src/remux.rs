@@ -13,6 +13,12 @@ pub(crate) trait Remuxer: Send + Sync {
     /// Concatenates separately materialized Period files into `output` using
     /// the container selected by `format` (`mp4` or `webm`).
     fn concat_periods(&self, inputs: &[PathBuf], output: &Path, format: &str) -> Result<()>;
+
+    /// Concatenates Period files while re-encoding them to one common codec
+    /// pair. The default keeps the stream-copy behavior.
+    fn transcode_periods(&self, inputs: &[PathBuf], output: &Path, format: &str) -> Result<()> {
+        self.concat_periods(inputs, output, format)
+    }
 }
 
 /// Remuxer backed by an external `ffmpeg` executable.
@@ -58,6 +64,22 @@ impl Remuxer for FfmpegRemuxer {
     }
 
     fn concat_periods(&self, inputs: &[PathBuf], output: &Path, format: &str) -> Result<()> {
+        self.run_concat(inputs, output, format, &["-c", "copy"])
+    }
+
+    fn transcode_periods(&self, inputs: &[PathBuf], output: &Path, format: &str) -> Result<()> {
+        self.run_concat(inputs, output, format, transcode_codec_args(format))
+    }
+}
+
+impl FfmpegRemuxer {
+    fn run_concat(
+        &self,
+        inputs: &[PathBuf],
+        output: &Path,
+        format: &str,
+        codec_args: &[&str],
+    ) -> Result<()> {
         let list = output.with_extension("concat.txt");
         let mut entries = String::new();
         for input in inputs {
@@ -78,7 +100,8 @@ impl Remuxer for FfmpegRemuxer {
                 "-i",
             ])
             .arg(&list)
-            .args(["-c", "copy", "-f", format])
+            .args(codec_args)
+            .args(["-f", format])
             .arg(output)
             .status();
         let _ = std::fs::remove_file(&list);
@@ -94,5 +117,43 @@ impl Remuxer for FfmpegRemuxer {
             )));
         }
         Ok(())
+    }
+}
+
+/// Encoder arguments for a common re-encoded output per container.
+fn transcode_codec_args(format: &str) -> &'static [&'static str] {
+    if format == "webm" {
+        &[
+            "-c:v",
+            "libvpx-vp9",
+            "-crf",
+            "30",
+            "-b:v",
+            "0",
+            "-c:a",
+            "libopus",
+            "-b:a",
+            "160k",
+        ]
+    } else {
+        &[
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-c:a", "aac", "-b:a", "192k",
+        ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transcoding_picks_common_codecs_per_container() {
+        let mp4 = transcode_codec_args("mp4");
+        assert!(mp4.windows(2).any(|pair| pair == ["-c:v", "libx264"]));
+        assert!(mp4.windows(2).any(|pair| pair == ["-c:a", "aac"]));
+
+        let webm = transcode_codec_args("webm");
+        assert!(webm.windows(2).any(|pair| pair == ["-c:v", "libvpx-vp9"]));
+        assert!(webm.windows(2).any(|pair| pair == ["-c:a", "libopus"]));
     }
 }

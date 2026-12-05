@@ -2,6 +2,13 @@
 
 use crate::fault::Fault;
 
+/// Digest challenge published by a route.
+#[derive(Clone, Debug)]
+pub(crate) struct DigestConfig {
+    pub(crate) realm: String,
+    pub(crate) nonce: String,
+}
+
 /// Description of one path served by [`TestServer`](crate::TestServer).
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -9,11 +16,14 @@ pub struct Route {
     pub(crate) path: String,
     pub(crate) len: u64,
     pub(crate) seed: u8,
+    pub(crate) body: Option<Vec<u8>>,
+    pub(crate) content_type: Option<String>,
     pub(crate) etag: Option<String>,
     pub(crate) weak_etag: Option<String>,
     pub(crate) last_modified: Option<String>,
     pub(crate) range_support: bool,
     pub(crate) faults: Vec<Fault>,
+    pub(crate) digest: Option<DigestConfig>,
 }
 
 impl Route {
@@ -23,12 +33,50 @@ impl Route {
             path: path.into(),
             len,
             seed: 0,
+            body: None,
+            content_type: None,
             etag: None,
             weak_etag: None,
             last_modified: None,
             range_support: true,
             faults: Vec::new(),
+            digest: None,
         }
+    }
+
+    /// Serves a fixed text body at `path` with `text/plain` content type.
+    pub fn text(path: impl Into<String>, text: impl Into<String>) -> Self {
+        let body = text.into().into_bytes();
+        let mut route = Self::new(path, body.len() as u64);
+        route.body = Some(body);
+        route.content_type = Some("text/plain; charset=utf-8".to_string());
+        route
+    }
+
+    /// Serves a fixed byte body at `path`.
+    pub fn bytes(path: impl Into<String>, body: impl Into<Vec<u8>>) -> Self {
+        let body = body.into();
+        let mut route = Self::new(path, body.len() as u64);
+        route.body = Some(body);
+        route
+    }
+
+    /// Overrides the `Content-Type` response header.
+    #[must_use]
+    pub fn content_type(mut self, content_type: impl Into<String>) -> Self {
+        self.content_type = Some(content_type.into());
+        self
+    }
+
+    /// Challenges requests with a Digest `WWW-Authenticate` header unless they
+    /// already carry an `Authorization: Digest ...` credential.
+    #[must_use]
+    pub fn require_digest(mut self, realm: impl Into<String>, nonce: impl Into<String>) -> Self {
+        self.digest = Some(DigestConfig {
+            realm: realm.into(),
+            nonce: nonce.into(),
+        });
+        self
     }
 
     /// Selects the content seed.

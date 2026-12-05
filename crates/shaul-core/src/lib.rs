@@ -66,7 +66,7 @@ pub use backend::{
     ResumeCheckpoint,
 };
 pub use blocking::BlockingEngine;
-pub use cache::{CachePruneReport, CacheStats, ContentCache};
+pub use cache::{CachePruneReport, CacheStats, ContentCache, KeyedEntry};
 pub use checksum::{Checksum, ChecksumAlgorithm, compute_file_checksum};
 pub use config::{
     CoreConfig, CoreConfigBuilder, DownloadConfig, DownloadConfigBuilder, NetworkConfig,
@@ -74,10 +74,10 @@ pub use config::{
     shaul_home, verify_mode_str,
 };
 pub use config_cell::{ConfigCell, ConfigSnapshot};
-pub use disk::ensure_free_space;
-pub use engine::DownloadEngine;
+pub use disk::{ensure_free_space, preallocate};
+pub use engine::{DownloadEngine, TaskHandle};
 pub use error::{Error, Result};
-pub use event::{DownloadEvent, EventKind, EventSink};
+pub use event::{DownloadEvent, EventKind, EventSink, TaskControl};
 pub use finalizer::{
     ExtractFinalizer, ExtractorFinalizer, FinalizeContext, FinalizeResult, Finalizer,
     FinalizerPipeline, VerifyFinalizer,

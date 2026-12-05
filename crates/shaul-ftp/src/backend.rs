@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -8,12 +8,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use percent_encoding::percent_decode_str;
-use shaul_core::rate::RateLimiter;
+use shaul_core::rate::{RateLimiter, RateLimiters};
 use shaul_core::{
     Auth, BackendCapabilities, ByteRange, ConfigCell, ContentCache, CoreConfig, DownloadBackend,
     DownloadOutcome, DownloadRequest, Error, EventKind, EventSink, FileOutcome, FileResume,
-    Resource, ResourceFile, ResourceKind, Result, TaskResume, Validator, VerifyMode, merge_ranges,
-    metrics, missing_ranges, part_path, sanitize_file_name, split_range,
+    Resource, ResourceFile, ResourceKind, Result, TaskControl, TaskId, TaskResume, Validator,
+    VerifyMode, merge_ranges, metrics, missing_ranges, part_path, sanitize_file_name, split_range,
 };
 use suppaftp::tokio::{AsyncRustlsConnector, AsyncRustlsFtpStream};
 use suppaftp::types::FileType;
@@ -35,6 +35,88 @@ const MAX_DIRECTORY_FILES: usize = 10_000;
 /// Resumable FTP backend with optional multi-connection range transfers.
 pub struct FtpBackend {
     config: ConfigCell<CoreConfig>,
+    rates: Arc<FtpRates>,
+}
+
+/// GCRA layers shared by every transfer this backend starts.
+///
+/// Global and per-host limiters are keyed by rate and live for the backend
+/// instance, so concurrent tasks aggregate instead of each honoring the full
+/// limit. Task limiters are shared by every file of one task and read the live
+/// [`TaskControl`] rate.
+#[derive(Default)]
+struct FtpRates {
+    global: StdMutex<HashMap<u64, Arc<RateLimiter>>>,
+    hosts: StdMutex<HashMap<String, (u64, Arc<RateLimiter>)>>,
+    tasks: StdMutex<HashMap<TaskId, (u64, Arc<RateLimiter>)>>,
+}
+
+impl FtpRates {
+    fn limiters(
+        &self,
+        global_rate: Option<u64>,
+        host_rate: Option<u64>,
+        host: &str,
+        task_id: TaskId,
+        control: Option<&TaskControl>,
+        task_rate: Option<u64>,
+    ) -> RateLimiters {
+        let global = global_rate.filter(|rate| *rate > 0).map(|rate| {
+            let mut global = self
+                .global
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            global
+                .entry(rate)
+                .or_insert_with(|| Arc::new(RateLimiter::new(rate)))
+                .clone()
+        });
+        let host = host_rate.filter(|rate| *rate > 0).map(|rate| {
+            let mut hosts = self
+                .hosts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match hosts.get(host) {
+                Some((existing, limiter)) if *existing == rate => limiter.clone(),
+                _ => {
+                    let limiter = Arc::new(RateLimiter::new(rate));
+                    hosts.insert(host.to_string(), (rate, limiter.clone()));
+                    limiter
+                }
+            }
+        });
+        let task = match control {
+            Some(control) => {
+                let mut tasks = self
+                    .tasks
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                Some(match tasks.get(&task_id) {
+                    Some((0, limiter)) => limiter.clone(),
+                    _ => {
+                        let limiter = Arc::new(RateLimiter::shared(control.rate_limit_shared()));
+                        tasks.insert(task_id, (0, limiter.clone()));
+                        limiter
+                    }
+                })
+            }
+            None => task_rate.filter(|rate| *rate > 0).map(|rate| {
+                let mut tasks = self
+                    .tasks
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some((existing, limiter)) = tasks.get(&task_id)
+                    && *existing == rate
+                {
+                    return limiter.clone();
+                }
+                let limiter = Arc::new(RateLimiter::new(rate));
+                tasks.insert(task_id, (rate, limiter.clone()));
+                limiter
+            }),
+        };
+        RateLimiters::new(global, host, task)
+    }
 }
 
 enum SegmentedFtpOutcome {
@@ -57,13 +139,17 @@ impl FtpBackend {
     pub fn new() -> Self {
         Self {
             config: ConfigCell::new(CoreConfig::default()),
+            rates: Arc::new(FtpRates::default()),
         }
     }
 
     /// Build an FTP backend that follows `config` as it is updated at run
     /// time (currently the FTPS root certificate).
     pub fn with_config_cell(config: ConfigCell<CoreConfig>) -> Self {
-        Self { config }
+        Self {
+            config,
+            rates: Arc::new(FtpRates::default()),
+        }
     }
 
     /// Adds PEM root certificates used to verify explicit FTPS servers.
@@ -155,7 +241,7 @@ impl FtpBackend {
         total: u64,
         completed: Vec<ByteRange>,
         task_resume: &mut TaskResume,
-        rate_bps: Option<u64>,
+        rate: RateLimiters,
     ) -> Result<SegmentedFtpOutcome> {
         let chunk_size = effective_segment_size(
             total,
@@ -190,7 +276,7 @@ impl FtpBackend {
             tokio::fs::write(part, []).await?;
         }
         let handle = tokio::fs::OpenOptions::new().write(true).open(part).await?;
-        handle.set_len(total).await?;
+        shaul_core::preallocate(&handle, total).await?;
         handle.sync_all().await?;
         drop(handle);
 
@@ -221,7 +307,7 @@ impl FtpBackend {
         let checkpoint_lock = Arc::new(AsyncMutex::new(()));
         let rest_failed = Arc::new(AtomicBool::new(false));
         let child_cancel = request.cancel.child_token();
-        let rate = rate_bps.map(|bps| Arc::new(RateLimiter::new(bps)));
+        let control = request.events.control(request.task_id);
         let ca_certificate = self.ca_certificate();
         let workers = request
             .options
@@ -230,7 +316,7 @@ impl FtpBackend {
             .min(queue.lock().map(|queue| queue.len()).unwrap_or(1));
 
         let mut set = tokio::task::JoinSet::new();
-        for _ in 0..workers {
+        for index in 0..workers {
             set.spawn(segmented_ftp_worker(
                 request.clone(),
                 remote_path.to_string(),
@@ -248,6 +334,8 @@ impl FtpBackend {
                 rate.clone(),
                 rest_failed.clone(),
                 ca_certificate.clone(),
+                control.clone(),
+                index,
             ));
         }
 
@@ -355,18 +443,37 @@ async fn segmented_ftp_worker(
     checkpoint_lock: Arc<AsyncMutex<()>>,
     progress: Arc<AtomicU64>,
     cancel: CancellationToken,
-    rate: Option<Arc<RateLimiter>>,
+    rate: RateLimiters,
     rest_failed: Arc<AtomicBool>,
     ca_certificate: Option<PathBuf>,
+    control: Option<Arc<TaskControl>>,
+    index: usize,
 ) -> std::result::Result<(), SegmentError> {
     let mut part_file = tokio::fs::OpenOptions::new()
         .write(true)
         .open(&part)
         .await
         .map_err(|error| SegmentError::Fatal(Error::Io(error)))?;
+    let mut control_stream: Option<AsyncRustlsFtpStream> = None;
     loop {
         if cancel.is_cancelled() || rest_failed.load(Ordering::SeqCst) {
             break;
+        }
+        if let Some(control) = &control {
+            while index >= control.connections() {
+                if cancel.is_cancelled() {
+                    return Ok(());
+                }
+                let empty = queue.lock().map(|queue| queue.is_empty()).unwrap_or(true);
+                if empty {
+                    return Ok(());
+                }
+                tokio::select! {
+                    _ = control.wait_for_change() => {}
+                    _ = cancel.cancelled() => return Ok(()),
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                }
+            }
         }
         let chunk = {
             let mut queue = queue.lock().map_err(|_| {
@@ -380,19 +487,25 @@ async fn segmented_ftp_worker(
         let start = usize::try_from(chunk.start).map_err(|_| {
             SegmentError::Fatal(Error::Backend("FTP offset is too large".to_string()))
         })?;
-        let mut stream = connect_stream(
-            &request,
-            ca_certificate.as_deref(),
-            secure,
-            implicit,
-            &host,
-            port,
-        )
-        .await
-        .map_err(SegmentError::Fatal)?;
-        login_stream(&request, &mut stream)
+        if control_stream.is_none() {
+            let mut fresh = connect_stream(
+                &request,
+                ca_certificate.as_deref(),
+                secure,
+                implicit,
+                &host,
+                port,
+            )
             .await
             .map_err(SegmentError::Fatal)?;
+            login_stream(&request, &mut fresh)
+                .await
+                .map_err(SegmentError::Fatal)?;
+            control_stream = Some(fresh);
+        }
+        let stream = control_stream
+            .as_mut()
+            .expect("control connection was established");
         if start > 0 {
             stream
                 .resume_transfer(start)
@@ -447,11 +560,9 @@ async fn segmented_ftp_worker(
                     "FTP range ended before the requested offset was reached".to_string(),
                 )));
             }
-            if let Some(rate) = &rate {
-                rate.throttle(read as u64, &cancel)
-                    .await
-                    .map_err(SegmentError::Fatal)?;
-            }
+            rate.throttle(read as u64, &cancel)
+                .await
+                .map_err(SegmentError::Fatal)?;
             part_file
                 .write_all(&buffer[..read])
                 .await
@@ -459,11 +570,21 @@ async fn segmented_ftp_worker(
             progress.fetch_add(read as u64, Ordering::Relaxed);
             remaining -= read as u64;
         }
-        // The range is complete. Drop both connections instead of waiting for
-        // the transfer-complete reply: servers answer 226 when the range ended
-        // at EOF and 426 when the client intentionally stopped early.
-        drop(transfer);
-        drop(stream);
+        // The range is complete. Finish the transfer so the data connection is
+        // closed and the server's 226/426 reply is consumed before the next
+        // chunk reuses this control connection. A 426 is expected when the
+        // range stopped before EOF; both replies leave the connection usable.
+        let finished = tokio::time::timeout(request.options.timeout, transfer.finish()).await;
+        match finished {
+            Ok(Ok(())) => {}
+            Ok(Err(FtpError::UnexpectedResponse(response)))
+                if response.status == Status::TransferAborted => {}
+            _ => {
+                // A timed-out or broken `finish` may leave the reply unread;
+                // reconnect instead of desynchronising the next command.
+                control_stream = None;
+            }
+        }
         part_file
             .sync_all()
             .await
@@ -750,6 +871,16 @@ impl DownloadBackend for FtpBackend {
             return Err(Error::ChecksumMissing);
         }
 
+        let control = request.events.control(request.task_id);
+        let rates = self.rates.limiters(
+            request.options.rate_limit,
+            request.options.per_host_rate_limit,
+            &host,
+            request.task_id,
+            control.as_deref(),
+            request.options.task_rate_limit,
+        );
+
         let (base_final, relative) = resolve_final_path(&request, &file)?;
         let key = url.as_str().to_string();
         let mut task_resume = request.resume.clone().unwrap_or_default();
@@ -940,7 +1071,7 @@ impl DownloadBackend for FtpBackend {
                         total,
                         completed,
                         &mut task_resume,
-                        request.options.rate_limit_bps(),
+                        rates.clone(),
                     )
                     .await?
                 {
@@ -971,6 +1102,9 @@ impl DownloadBackend for FtpBackend {
             .write(true)
             .open(&part)
             .await?;
+        if let Some(total) = total {
+            shaul_core::preallocate(&part_file, total).await?;
+        }
         part_file.seek(SeekFrom::Start(offset)).await?;
 
         let mut file_resume = FileResume {
@@ -1037,6 +1171,9 @@ impl DownloadBackend for FtpBackend {
                     resume_rejected = true;
                     offset = 0;
                     part_file.set_len(0).await?;
+                    if let Some(total) = total {
+                        shaul_core::preallocate(&part_file, total).await?;
+                    }
                     part_file.seek(SeekFrom::Start(0)).await?;
                     progress.store(0, Ordering::Relaxed);
                     file_resume.completed.clear();
@@ -1076,7 +1213,7 @@ impl DownloadBackend for FtpBackend {
             }
         };
 
-        let limiter = request.options.rate_limit_bps().map(RateLimiter::new);
+        let limiter = rates;
         let mut buffer = vec![0u8; READ_BUFFER_SIZE];
         let mut since_checkpoint = 0u64;
         loop {
@@ -1108,9 +1245,7 @@ impl DownloadBackend for FtpBackend {
             part_file.write_all(&buffer[..read]).await?;
             offset += read as u64;
             progress.fetch_add(read as u64, Ordering::Relaxed);
-            if let Some(limiter) = &limiter
-                && let Err(error) = limiter.throttle(read as u64, &request.cancel).await
-            {
+            if let Err(error) = limiter.throttle(read as u64, &request.cancel).await {
                 checkpoint(&request, &mut task_resume, &mut file_resume, offset).await?;
                 part_file.sync_all().await?;
                 progress_stop.cancel();
@@ -1564,6 +1699,73 @@ mod tests {
             *self.resume.lock().unwrap() = resume.clone();
             Ok(())
         }
+    }
+
+    #[test]
+    fn rates_aggregate_the_global_layer_across_tasks() {
+        let rates = FtpRates::default();
+        let first = rates.limiters(Some(1_000), None, "host", TaskId::default(), None, None);
+        let second = rates.limiters(Some(1_000), None, "host", TaskId::default(), None, None);
+
+        assert_eq!(first.reserve(500), Duration::ZERO);
+        let wait = second.reserve(500);
+        assert!(
+            wait >= Duration::from_millis(450) && wait <= Duration::from_millis(550),
+            "the shared global layer must delay the second task: {wait:?}"
+        );
+    }
+
+    #[test]
+    fn rates_aggregate_the_host_layer_across_tasks() {
+        let rates = FtpRates::default();
+        let first = rates.limiters(
+            None,
+            Some(1_000),
+            "example.com",
+            TaskId::default(),
+            None,
+            None,
+        );
+        let second = rates.limiters(
+            None,
+            Some(1_000),
+            "example.com",
+            TaskId::default(),
+            None,
+            None,
+        );
+
+        assert_eq!(first.reserve(500), Duration::ZERO);
+        let wait = second.reserve(500);
+        assert!(
+            wait >= Duration::from_millis(450) && wait <= Duration::from_millis(550),
+            "the shared host layer must delay the second task: {wait:?}"
+        );
+
+        let other_host = rates.limiters(
+            None,
+            Some(1_000),
+            "other.example",
+            TaskId::default(),
+            None,
+            None,
+        );
+        assert_eq!(other_host.reserve(500), Duration::ZERO);
+    }
+
+    #[test]
+    fn rates_share_the_task_layer_across_files() {
+        let rates = FtpRates::default();
+        let task_id = TaskId::default();
+        let first = rates.limiters(None, None, "host", task_id, None, Some(1_000));
+        let second = rates.limiters(None, None, "host", task_id, None, Some(1_000));
+
+        assert_eq!(first.reserve(500), Duration::ZERO);
+        let wait = second.reserve(500);
+        assert!(
+            wait >= Duration::from_millis(450) && wait <= Duration::from_millis(550),
+            "every file of one task must share the task limiter: {wait:?}"
+        );
     }
 
     async fn read_command<R: AsyncBufReadExt + Unpin>(control: &mut R) -> String {
@@ -2112,6 +2314,7 @@ mod tests {
     struct RangeServerStats {
         active: std::sync::atomic::AtomicUsize,
         max_active: std::sync::atomic::AtomicUsize,
+        control_connections: std::sync::atomic::AtomicUsize,
         rest_offsets: std::sync::Mutex<Vec<u64>>,
     }
 
@@ -2120,6 +2323,7 @@ mod tests {
             Self {
                 active: std::sync::atomic::AtomicUsize::new(0),
                 max_active: std::sync::atomic::AtomicUsize::new(0),
+                control_connections: std::sync::atomic::AtomicUsize::new(0),
                 rest_offsets: std::sync::Mutex::new(Vec::new()),
             }
         }
@@ -2161,6 +2365,9 @@ mod tests {
         stats: Arc<RangeServerStats>,
         rest_mode: RestMode,
     ) {
+        stats
+            .control_connections
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let _ = socket.write_all(b"220 shaul-test ready\r\n").await;
         let mut control = BufReader::new(socket);
         let mut data_listener = None;
@@ -2358,6 +2565,23 @@ mod tests {
             offsets
                 .iter()
                 .all(|offset| *offset > 0 && *offset < body.len() as u64)
+        );
+    }
+
+    #[tokio::test]
+    async fn reuses_control_connections_across_chunks() {
+        use std::sync::atomic::Ordering;
+
+        let body = patterned_body(2 * 1024 * 1024);
+        let (contents, stats) =
+            run_range_download(body.clone(), RestMode::Supported, 4, 256 * 1024).await;
+        assert_eq!(contents, body);
+        let chunk_size = effective_segment_size(body.len() as u64, 256 * 1024, 4);
+        let chunks = split_range(ByteRange::new(0, body.len() as u64).unwrap(), chunk_size).len();
+        let controls = stats.control_connections.load(Ordering::SeqCst);
+        assert!(
+            controls <= 5,
+            "expected the probe plus four workers to reuse control connections, saw {controls} for {chunks} chunks"
         );
     }
 

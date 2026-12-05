@@ -8,9 +8,10 @@ use async_trait::async_trait;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use shaul_core::{
-    BackendCapabilities, ByteRange, Checksum, DownloadBackend, DownloadOutcome, DownloadRequest,
-    Error, EventKind, EventSink, FileOutcome, FileResume, ResolvedOptions, Resource, ResourceFile,
-    ResourceKind, Result, VerifyMode, ensure_free_space, part_path, sanitize_file_name,
+    BackendCapabilities, ByteRange, Checksum, ContentCache, DownloadBackend, DownloadOutcome,
+    DownloadRequest, Error, EventKind, EventSink, FileOutcome, FileResume, ResolvedOptions,
+    Resource, ResourceFile, ResourceKind, Result, VerifyMode, ensure_free_space, metrics,
+    part_path, sanitize_file_name,
 };
 use shaul_http::HttpBackend;
 use shaul_http::segment::{
@@ -523,10 +524,16 @@ impl DashBackend {
         let inputs = period_files;
         let output = output_part.clone();
         let format = selected.extension;
-        let result =
-            tokio::task::spawn_blocking(move || remuxer.concat_periods(&inputs, &output, format))
-                .await
-                .map_err(|error| Error::Backend(format!("ffmpeg task failed: {error}")))?;
+        let transcode = request.options.transcode_periods;
+        let result = tokio::task::spawn_blocking(move || {
+            if transcode {
+                remuxer.transcode_periods(&inputs, &output, format)
+            } else {
+                remuxer.concat_periods(&inputs, &output, format)
+            }
+        })
+        .await
+        .map_err(|error| Error::Backend(format!("ffmpeg task failed: {error}")))?;
         if let Err(error) = result {
             let _ = remove_if_exists(&output_part).await;
             return Err(error);
@@ -761,6 +768,12 @@ struct ResumeState {
     period_audio_segment_counts: Vec<usize>,
 }
 
+/// Source-addressed key for the assembled DASH output.
+fn keyed_cache_key(state: &ResumeState, transcode: bool) -> String {
+    let state = serde_json::to_string(state).unwrap_or_default();
+    format!("dash:v1:{}:{transcode}:{state}", env!("CARGO_PKG_VERSION"))
+}
+
 #[async_trait]
 impl DownloadBackend for DashBackend {
     fn name(&self) -> &'static str {
@@ -851,7 +864,7 @@ impl DownloadBackend for DashBackend {
             None => manifest.select_with_remux(
                 &request.options.include,
                 &request.options.exclude,
-                request.options.remux_periods,
+                request.options.remux_periods || request.options.transcode_periods,
             )?,
         };
         let audio_selection = if request.options.mux_audio {
@@ -869,7 +882,7 @@ impl DownloadBackend for DashBackend {
                 None => manifest.select_audio_with_remux(
                     &request.options.audio_include,
                     &request.options.audio_exclude,
-                    request.options.remux_periods,
+                    request.options.remux_periods || request.options.transcode_periods,
                 )?,
             }
         } else {
@@ -1052,6 +1065,66 @@ impl DownloadBackend for DashBackend {
             remove_dir_all_if_exists(&temp_dir).await?;
             if let Some(audio_temp_dir) = &audio_temp_dir {
                 remove_dir_all_if_exists(audio_temp_dir).await?;
+            }
+        }
+        let cache_key = (request.options.content_cache
+            && request.options.verify != VerifyMode::Disabled
+            && !request.options.subtitles
+            && !request.options.thumbnails)
+            .then(|| keyed_cache_key(&current_state, request.options.transcode_periods));
+        if !can_resume && let Some(key) = &cache_key {
+            match ContentCache::new(&request.options.content_cache_dir) {
+                Ok(cache) => match cache.lookup_keyed(key).await {
+                    Ok(Some(entry)) => {
+                        match cache
+                            .materialize(&entry.path, &final_path, entry.size)
+                            .await
+                        {
+                            Ok(()) => {
+                                request
+                                    .events
+                                    .telemetry()
+                                    .counter(metrics::CACHE_HITS, 1, &[]);
+                                request.events.telemetry().counter(
+                                    metrics::CACHE_BYTES,
+                                    entry.size,
+                                    &[],
+                                );
+                                request.events.emit(EventKind::FileStarted {
+                                    task_id: request.task_id,
+                                    file: relative.clone(),
+                                    total_bytes: Some(entry.size),
+                                });
+                                request.events.emit(EventKind::Progress {
+                                    task_id: request.task_id,
+                                    file: relative.clone(),
+                                    downloaded_bytes: entry.size,
+                                    total_bytes: Some(entry.size),
+                                });
+                                return Ok(DownloadOutcome::Completed(vec![FileOutcome::new(
+                                    final_path,
+                                    relative,
+                                    entry.size,
+                                    Some(entry.checksum),
+                                    true,
+                                )]));
+                            }
+                            Err(error) => tracing::debug!(
+                                path = %entry.path.display(),
+                                %error,
+                                "could not materialize a cached DASH output"
+                            ),
+                        }
+                    }
+                    Ok(None) => request
+                        .events
+                        .telemetry()
+                        .counter(metrics::CACHE_MISSES, 1, &[]),
+                    Err(error) => {
+                        tracing::debug!(%error, "could not read the DASH output cache")
+                    }
+                },
+                Err(error) => tracing::debug!(%error, "could not open the DASH output cache"),
             }
         }
         create_dir_all(&temp_dir).await?;
@@ -1335,6 +1408,22 @@ impl DownloadBackend for DashBackend {
             downloaded_bytes: written,
             total_bytes: Some(written),
         });
+        if let Some(key) = &cache_key {
+            match ContentCache::new(&request.options.content_cache_dir) {
+                Ok(cache) => match cache.insert_keyed(key, &final_path).await {
+                    Ok(_) => request
+                        .events
+                        .telemetry()
+                        .counter(metrics::CACHE_INSERTS, 1, &[]),
+                    Err(error) => tracing::debug!(
+                        path = %final_path.display(),
+                        %error,
+                        "could not cache the DASH output"
+                    ),
+                },
+                Err(error) => tracing::debug!(%error, "could not open the DASH output cache"),
+            }
+        }
         let mut outcomes = Vec::with_capacity(1 + subtitle_outcomes.len());
         outcomes.push(FileOutcome::new(
             final_path, relative, written, checksum, false,
@@ -1664,7 +1753,12 @@ impl DashBackend {
                 )));
             }
             let (new_segments, ended) = if let Some(template) = &selected.dynamic {
-                let (segments, next, ended) = template.segments_from(state.next_number)?;
+                let from = match state.next_number {
+                    Some(number) => Some(number),
+                    None if request.options.live_from_start => template.window_start()?,
+                    None => None,
+                };
+                let (segments, next, ended) = template.segments_from(from)?;
                 state.next_number = next;
                 (segments, ended)
             } else {
@@ -2774,6 +2868,256 @@ mod tests {
         server.abort();
     }
 
+    const CONSTANT_LIVE_MANIFEST: &str = r#"<MPD type="dynamic" minimumUpdatePeriod="PT1S"
+        availabilityStartTime="2026-01-01T00:00:00Z"
+        publishTime="2026-01-01T00:00:22Z"
+        suggestedPresentationDelay="PT0S" timeShiftBufferDepth="PT6S">
+      <Period start="PT0S"><AdaptationSet mimeType="video/mp4" contentType="video">
+        <SegmentTemplate timescale="1" duration="2" startNumber="1" media="s$Number$.m4s"/>
+        <Representation id="v" bandwidth="1000"/>
+      </AdaptationSet></Period></MPD>"#;
+
+    fn constant_live_response(path: &str) -> (&'static str, Vec<u8>, &'static str) {
+        if path == "/manifest.mpd" {
+            return (
+                "application/dash+xml",
+                CONSTANT_LIVE_MANIFEST.as_bytes().to_vec(),
+                "200 OK",
+            );
+        }
+        let number = path
+            .strip_prefix("/s")
+            .and_then(|rest| rest.strip_suffix(".m4s"))
+            .and_then(|digits| digits.parse::<u64>().ok());
+        match number {
+            Some(number) if (1..=12).contains(&number) => {
+                ("video/mp4", format!("S{number}").into_bytes(), "200 OK")
+            }
+            _ => ("text/plain", Vec::new(), "404 Not Found"),
+        }
+    }
+
+    async fn spawn_constant_live_server() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 4096];
+                    let read = stream.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..read]);
+                    let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let (content_type, body, status) = constant_live_response(&path);
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+        (origin, handle)
+    }
+
+    fn constant_live_request(
+        origin: &str,
+        destination: &std::path::Path,
+        task_options: TaskOptions,
+    ) -> DownloadRequest {
+        let core = CoreConfig::default();
+        let metadata = BTreeMap::from([(ORIGIN_KEY.to_string(), origin.to_string())]);
+        let file = ResourceFile {
+            path: "out".to_string(),
+            url: format!("{origin}/manifest.mpd").parse().unwrap(),
+            size: None,
+            checksum: None,
+            headers: Vec::new(),
+            metadata: metadata.clone(),
+            use_response_filename: false,
+        };
+        let resource = Resource {
+            kind: ResourceKind::Custom {
+                protocol: DASH_PROTOCOL.to_string(),
+            },
+            name: "out".to_string(),
+            files: vec![file],
+            request: Default::default(),
+            checksum: None,
+            revision: None,
+            metadata,
+        };
+        let options = core.resolve(destination, &task_options).unwrap();
+        DownloadRequest {
+            task_id: TaskId::nil(),
+            resource,
+            destination: destination.to_path_buf(),
+            options,
+            resume: None,
+            cancel: CancellationToken::new(),
+            events: EventSink::default(),
+            checkpoint: Arc::new(NoopCheckpoint),
+        }
+    }
+
+    async fn record_constant_live(task_options: TaskOptions) -> Vec<u8> {
+        let (origin, server) = spawn_constant_live_server().await;
+        let destination = tempfile::tempdir().unwrap();
+        let core = CoreConfig::default();
+        let backend = DashBackend::new(
+            Arc::new(DashClient::new(&core).unwrap()),
+            HttpBackend::new(&core).unwrap(),
+        );
+        let request = constant_live_request(&origin, destination.path(), task_options);
+        let outcome = backend.download(request).await.unwrap();
+        server.abort();
+        let DownloadOutcome::Completed(files) = outcome else {
+            panic!("expected a completed download");
+        };
+        std::fs::read(&files[0].path).unwrap()
+    }
+
+    #[tokio::test]
+    async fn live_dash_starts_at_the_dvr_window_when_requested() {
+        let bytes = record_constant_live(TaskOptions {
+            live_segments: Some(3),
+            live_from_start: Some(true),
+            ..TaskOptions::default()
+        })
+        .await;
+        assert_eq!(bytes, b"S9S10S11");
+    }
+
+    #[tokio::test]
+    async fn live_dash_defaults_to_the_live_edge() {
+        let bytes = record_constant_live(TaskOptions {
+            live_segments: Some(1),
+            ..TaskOptions::default()
+        })
+        .await;
+        assert_eq!(bytes, b"S11");
+    }
+
+    #[tokio::test]
+    async fn caches_and_reuses_the_assembled_dash_output() {
+        struct CountingTelemetry {
+            hits: AtomicU64,
+            inserts: AtomicU64,
+        }
+
+        impl shaul_core::Telemetry for CountingTelemetry {
+            fn counter(&self, name: &str, value: u64, _labels: &[(&str, &str)]) {
+                match name {
+                    metrics::CACHE_HITS => {
+                        self.hits.fetch_add(value, Ordering::Relaxed);
+                    }
+                    metrics::CACHE_INSERTS => {
+                        self.inserts.fetch_add(value, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        fn media_request(
+            origin: &str,
+            destination: &Path,
+            config: &CoreConfig,
+            task_options: TaskOptions,
+            events: EventSink,
+        ) -> DownloadRequest {
+            let metadata = BTreeMap::from([(ORIGIN_KEY.to_string(), origin.to_string())]);
+            let file = ResourceFile {
+                path: "out".to_string(),
+                url: format!("{origin}/manifest.mpd").parse().unwrap(),
+                size: None,
+                checksum: None,
+                headers: Vec::new(),
+                metadata: metadata.clone(),
+                use_response_filename: false,
+            };
+            let resource = Resource {
+                kind: ResourceKind::Custom {
+                    protocol: DASH_PROTOCOL.to_string(),
+                },
+                name: "out".to_string(),
+                files: vec![file],
+                request: Default::default(),
+                checksum: None,
+                revision: None,
+                metadata,
+            };
+            let options = config.resolve(destination, &task_options).unwrap();
+            DownloadRequest {
+                task_id: TaskId::nil(),
+                resource,
+                destination: destination.to_path_buf(),
+                options,
+                resume: None,
+                cancel: CancellationToken::new(),
+                events,
+                checkpoint: Arc::new(NoopCheckpoint),
+            }
+        }
+
+        let (origin, server) = spawn_media_server().await;
+        let state = tempfile::tempdir().unwrap();
+        let mut config = CoreConfig::default();
+        config.download.content_cache_dir = Some(state.path().join("cache"));
+        let backend = DashBackend::new(
+            Arc::new(DashClient::new(&config).unwrap()),
+            HttpBackend::new(&config).unwrap(),
+        );
+        let telemetry = Arc::new(CountingTelemetry {
+            hits: AtomicU64::new(0),
+            inserts: AtomicU64::new(0),
+        });
+        let events = EventSink::default().with_telemetry(telemetry.clone());
+        let task_options = TaskOptions {
+            content_cache: Some(true),
+            ..TaskOptions::default()
+        };
+
+        let first_destination = tempfile::tempdir().unwrap();
+        let first = backend
+            .download(media_request(
+                &origin,
+                first_destination.path(),
+                &config,
+                task_options.clone(),
+                events.clone(),
+            ))
+            .await
+            .unwrap();
+        let DownloadOutcome::Completed(first_files) = first else {
+            panic!("expected a completed download");
+        };
+        assert_eq!(std::fs::read(&first_files[0].path).unwrap(), b"VINITV0V1");
+        assert_eq!(telemetry.inserts.load(Ordering::Relaxed), 1);
+
+        let second_destination = tempfile::tempdir().unwrap();
+        let second = backend
+            .download(media_request(
+                &origin,
+                second_destination.path(),
+                &config,
+                task_options,
+                events,
+            ))
+            .await
+            .unwrap();
+        let DownloadOutcome::Completed(second_files) = second else {
+            panic!("expected a completed download");
+        };
+        assert_eq!(std::fs::read(&second_files[0].path).unwrap(), b"VINITV0V1");
+        assert_eq!(telemetry.hits.load(Ordering::Relaxed), 1);
+        server.abort();
+    }
+
     #[tokio::test]
     async fn downloads_and_remuxes_a_separate_audio_adaptation_set() {
         let (origin, server) = spawn_media_server().await;
@@ -2917,6 +3261,111 @@ mod tests {
         .await;
         assert_eq!(bytes, b"P1IA1A2AI1a1a2P2IB1B2BI1b1b2");
         assert_eq!(calls, 3);
+    }
+
+    #[derive(Default)]
+    struct TranscodeRecorder {
+        concat_calls: Arc<AtomicU64>,
+        transcode_calls: Arc<AtomicU64>,
+    }
+
+    impl Remuxer for TranscodeRecorder {
+        fn remux(&self, video: &Path, audio: &Path, output: &Path) -> Result<()> {
+            let mut bytes = std::fs::read(video).map_err(Error::Io)?;
+            bytes.extend(std::fs::read(audio).map_err(Error::Io)?);
+            std::fs::write(output, bytes).map_err(Error::Io)
+        }
+
+        fn concat_periods(&self, inputs: &[PathBuf], output: &Path, _format: &str) -> Result<()> {
+            self.concat_calls.fetch_add(1, Ordering::Relaxed);
+            write_joined(inputs, output)
+        }
+
+        fn transcode_periods(
+            &self,
+            inputs: &[PathBuf],
+            output: &Path,
+            _format: &str,
+        ) -> Result<()> {
+            self.transcode_calls.fetch_add(1, Ordering::Relaxed);
+            write_joined(inputs, output)
+        }
+    }
+
+    fn write_joined(inputs: &[PathBuf], output: &Path) -> Result<()> {
+        let mut bytes = Vec::new();
+        for input in inputs {
+            bytes.extend(std::fs::read(input).map_err(Error::Io)?);
+        }
+        std::fs::write(output, bytes).map_err(Error::Io)
+    }
+
+    #[tokio::test]
+    async fn transcode_periods_reencodes_incompatible_periods() {
+        let (origin, server) = spawn_period_remux_server().await;
+        let destination = tempfile::tempdir().unwrap();
+        let core = CoreConfig::default();
+        let client = Arc::new(DashClient::new(&core).unwrap());
+        let http = HttpBackend::new(&core).unwrap();
+        let concat_calls = Arc::new(AtomicU64::new(0));
+        let transcode_calls = Arc::new(AtomicU64::new(0));
+        let mut backend = DashBackend::new(client, http);
+        backend.remuxer = Arc::new(TranscodeRecorder {
+            concat_calls: concat_calls.clone(),
+            transcode_calls: transcode_calls.clone(),
+        });
+
+        let metadata = BTreeMap::from([(ORIGIN_KEY.to_string(), origin.clone())]);
+        let file = ResourceFile {
+            path: "out".to_string(),
+            url: format!("{origin}/manifest.mpd").parse().unwrap(),
+            size: None,
+            checksum: None,
+            headers: Vec::new(),
+            metadata: metadata.clone(),
+            use_response_filename: false,
+        };
+        let resource = Resource {
+            kind: ResourceKind::Custom {
+                protocol: DASH_PROTOCOL.to_string(),
+            },
+            name: "out".to_string(),
+            files: vec![file],
+            request: Default::default(),
+            checksum: None,
+            revision: None,
+            metadata,
+        };
+        let options = core
+            .resolve(
+                destination.path(),
+                &TaskOptions {
+                    // Transcoding implies remuxing even when remux_periods is
+                    // not set explicitly.
+                    transcode_periods: Some(true),
+                    ..TaskOptions::default()
+                },
+            )
+            .unwrap();
+        let request = DownloadRequest {
+            task_id: TaskId::nil(),
+            resource,
+            destination: destination.path().to_path_buf(),
+            options,
+            resume: None,
+            cancel: CancellationToken::new(),
+            events: EventSink::default(),
+            checkpoint: Arc::new(NoopCheckpoint),
+        };
+
+        let outcome = backend.download(request).await.unwrap();
+        let DownloadOutcome::Completed(files) = outcome else {
+            panic!("expected a completed download");
+        };
+        assert_eq!(std::fs::read(&files[0].path).unwrap(), b"P1IA1A2P2IB1B2");
+        assert_eq!(concat_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(transcode_calls.load(Ordering::Relaxed), 1);
+        server.abort();
     }
 
     async fn download_subtitles(

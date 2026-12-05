@@ -16,8 +16,9 @@ use shaul_core::{
     BackendCapabilities, ByteRange, Checksum, ChecksumAlgorithm, ConfigCell, ContentCache,
     CoreConfig, DownloadBackend, DownloadOutcome, DownloadRequest, Error, EventKind, EventSink,
     FileOutcome, FileResume, Header, ProxySetting, ResolvedOptions, Resource, ResourceFile,
-    ResourceKind, Result, ResumeCheckpoint, TaskId, TaskResume, Telemetry, Validator, VerifyMode,
-    completed_bytes, merge_ranges, metrics, missing_ranges, part_path, sanitize_file_name,
+    ResourceKind, Result, ResumeCheckpoint, TaskControl, TaskId, TaskResume, Telemetry, Validator,
+    VerifyMode, completed_bytes, merge_ranges, metrics, missing_ranges, part_path,
+    sanitize_file_name,
 };
 use tokio::io::{AsyncSeekExt, AsyncWriteExt, SeekFrom};
 use tokio::sync::Mutex;
@@ -25,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::budget::{ConnectionBudget, ConnectionPermit};
+use crate::digest::{Challenge, DigestAuth};
 use crate::filename::parse_content_disposition;
 use crate::rate::{RateLimiter, RateLimiters};
 use crate::work::{Piece, SegmentTable, SliceSizer, Work};
@@ -80,6 +82,7 @@ struct HttpRuntime {
     host_rates: StdMutex<HashMap<String, Arc<RateLimiter>>>,
     task_rates: TaskRates,
     active_connections: Arc<AtomicU64>,
+    digest: StdMutex<HashMap<String, Arc<DigestAuth>>>,
 }
 
 impl HttpRuntime {
@@ -124,8 +127,74 @@ impl HttpRuntime {
             host_rates: StdMutex::new(HashMap::new()),
             task_rates: Arc::new(StdMutex::new(HashMap::new())),
             active_connections: Arc::new(AtomicU64::new(0)),
+            digest: StdMutex::new(HashMap::new()),
         })
     }
+
+    fn store_digest(&self, url: &Url, auth: Arc<DigestAuth>) {
+        let Some(key) = digest_key(url, auth.username()) else {
+            return;
+        };
+        self.digest
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key, auth);
+    }
+
+    fn digest_authorization(
+        &self,
+        url: &Url,
+        method: &Method,
+        request: &shaul_core::RequestOptions,
+    ) -> Option<String> {
+        let username = match &request.auth {
+            Some(shaul_core::Auth::Basic { username, .. }) => {
+                shaul_core::expand_env(username).ok()?
+            }
+            _ => return None,
+        };
+        let key = digest_key(url, &username)?;
+        let auth = self
+            .digest
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key)
+            .cloned()?;
+        if auth.username() != username {
+            return None;
+        }
+        Some(auth.authorization(method, &digest_uri(url)))
+    }
+}
+
+fn digest_auth_for(request: &DownloadRequest, response: &Response) -> Option<Arc<DigestAuth>> {
+    let (username, password) = match &request.options.request.auth {
+        Some(shaul_core::Auth::Basic { username, password }) => (
+            shaul_core::expand_env(username).ok()?,
+            shaul_core::expand_env(password).ok()?,
+        ),
+        _ => return None,
+    };
+    let challenge = Challenge::from_headers(response.headers())?;
+    Some(Arc::new(DigestAuth::new(challenge, username, password)))
+}
+
+fn digest_key(url: &Url, username: &str) -> Option<String> {
+    let host = url.host_str()?;
+    Some(format!(
+        "{}:{}|{username}",
+        host,
+        url.port_or_known_default().unwrap_or_default()
+    ))
+}
+
+fn digest_uri(url: &Url) -> String {
+    let mut uri = url.path().to_string();
+    if let Some(query) = url.query() {
+        uri.push('?');
+        uri.push_str(query);
+    }
+    uri
 }
 
 impl HttpBackend {
@@ -170,24 +239,39 @@ impl HttpBackend {
 
     fn request_rate(&self, request: &DownloadRequest, host: &str) -> Result<RateLimiters> {
         let runtime = self.runtime()?;
-        let task = request
-            .options
-            .task_rate_limit
-            .filter(|value| *value > 0)
-            .map(|rate| {
-                let mut rates = runtime
-                    .task_rates
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if let Some((existing, limiter)) = rates.get(&request.task_id)
-                    && *existing == rate
-                {
-                    return limiter.clone();
+        let task = if let Some(control) = request.events.control(request.task_id) {
+            let mut rates = runtime
+                .task_rates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            Some(match rates.get(&request.task_id) {
+                Some((0, limiter)) => limiter.clone(),
+                _ => {
+                    let limiter = Arc::new(RateLimiter::shared(control.rate_limit_shared()));
+                    rates.insert(request.task_id, (0, limiter.clone()));
+                    limiter
                 }
-                let limiter = Arc::new(RateLimiter::new(rate));
-                rates.insert(request.task_id, (rate, limiter.clone()));
-                limiter
-            });
+            })
+        } else {
+            request
+                .options
+                .task_rate_limit
+                .filter(|value| *value > 0)
+                .map(|rate| {
+                    let mut rates = runtime
+                        .task_rates
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Some((existing, limiter)) = rates.get(&request.task_id)
+                        && *existing == rate
+                    {
+                        return limiter.clone();
+                    }
+                    let limiter = Arc::new(RateLimiter::new(rate));
+                    rates.insert(request.task_id, (rate, limiter.clone()));
+                    limiter
+                })
+        };
         let host = runtime.per_host_rate.map(|rate| {
             let mut rates = runtime
                 .host_rates
@@ -438,7 +522,7 @@ impl HttpBackend {
                     &request.events,
                 )
                 .await;
-            let (response, captured, _, _permit) = match sent {
+            let (response, captured, _, permit) = match sent {
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
                 Err(error) => {
                     if attempt >= request.options.retries {
@@ -457,6 +541,7 @@ impl HttpBackend {
                 || status == StatusCode::REQUEST_TIMEOUT
                 || status == StatusCode::TOO_MANY_REQUESTS
             {
+                permit.failed();
                 drop(response);
                 if attempt >= request.options.retries {
                     return Err(http_error(status, &captured));
@@ -560,10 +645,12 @@ impl HttpBackend {
             output.sync_all().await?;
             drop(output);
             if written == limit {
+                permit.succeeded();
                 remove_if_exists(destination).await?;
                 tokio::fs::rename(&part, destination).await?;
                 return Ok(written);
             }
+            permit.failed();
             let message = retry_message.unwrap_or_else(|| "range download failed".to_string());
             if attempt >= request.options.retries {
                 return Err(Error::Backend(message));
@@ -603,7 +690,7 @@ impl HttpBackend {
                     &request.events,
                 )
                 .await;
-            let (response, captured, _, _permit) = match sent {
+            let (response, captured, _, permit) = match sent {
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
                 Err(error) => {
                     if attempt >= request.options.retries {
@@ -622,6 +709,7 @@ impl HttpBackend {
                 || status == StatusCode::REQUEST_TIMEOUT
                 || status == StatusCode::TOO_MANY_REQUESTS
             {
+                permit.failed();
                 drop(response);
                 if attempt >= request.options.retries {
                     return Err(http_error(status, &captured));
@@ -675,10 +763,12 @@ impl HttpBackend {
 
             let short = expected.is_some_and(|expected| written < expected);
             if retry_message.is_none() && !short {
+                permit.succeeded();
                 remove_if_exists(destination).await?;
                 tokio::fs::rename(&part, destination).await?;
                 return Ok(written);
             }
+            permit.failed();
             let message = retry_message.unwrap_or_else(|| {
                 format!(
                     "short response: {written} of {} bytes",
@@ -996,7 +1086,7 @@ impl HttpBackend {
             if !resume_valid {
                 file.set_len(0).await?;
             }
-            file.set_len(total).await?;
+            shaul_core::preallocate(&file, total).await?;
             file.sync_all().await?;
         } else if !resume_valid {
             tokio::fs::OpenOptions::new()
@@ -1161,6 +1251,7 @@ impl HttpBackend {
             0
         };
         let mut attempt = 0u32;
+        let mut digest_attempted = false;
         loop {
             let range = if single_shot {
                 None
@@ -1193,6 +1284,15 @@ impl HttpBackend {
                 Ok((response, captured, final_url, permit)) => {
                     let status = response.status();
                     let retry_after = retry_after(response.headers());
+                    if status == StatusCode::UNAUTHORIZED
+                        && !single_shot
+                        && !digest_attempted
+                        && let Some(auth) = digest_auth_for(request, &response)
+                    {
+                        self.runtime()?.store_digest(&final_url, auth);
+                        digest_attempted = true;
+                        continue;
+                    }
                     if status.is_server_error()
                         || status == StatusCode::REQUEST_TIMEOUT
                         || status == StatusCode::TOO_MANY_REQUESTS
@@ -1353,6 +1453,19 @@ impl HttpBackend {
         let runtime = self.runtime()?;
 
         for _ in 0..MAX_REDIRECTS {
+            let existing_authorization = headers
+                .get(AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            let may_replace = existing_authorization
+                .as_deref()
+                .is_none_or(|value| value.starts_with("Basic "));
+            if may_replace
+                && let Some(value) =
+                    runtime.digest_authorization(&current, &method, &options.request)
+            {
+                insert_header(&mut headers, "authorization", &value)?;
+            }
             let permit = runtime
                 .budget
                 .acquire(current.host_str().unwrap_or_default(), cancel)
@@ -1552,9 +1665,10 @@ impl HttpBackend {
         let child_cancel = request.cancel.child_token();
         let if_range = strong_if_range(&file_resume.validator);
         let workers = request.options.connections.max(1);
+        let control = request.events.control(request.task_id);
 
         let mut set = tokio::task::JoinSet::new();
-        for _ in 0..workers {
+        for index in 0..workers {
             let backend = self.clone();
             let request = request.clone();
             let file = file.clone();
@@ -1568,6 +1682,7 @@ impl HttpBackend {
             let cancel = child_cancel.clone();
             let if_range = if_range.clone();
             let rate = rate.clone();
+            let control = control.clone();
             set.spawn(async move {
                 backend
                     .segment_worker(
@@ -1585,6 +1700,8 @@ impl HttpBackend {
                         if_range,
                         rate,
                         segment_size,
+                        control,
+                        index,
                     )
                     .await
             });
@@ -1698,6 +1815,8 @@ impl HttpBackend {
         if_range: Option<String>,
         rate: RateLimiters,
         slice_max: u64,
+        control: Option<Arc<TaskControl>>,
+        index: usize,
     ) -> std::result::Result<(), FetchError> {
         let mut part = tokio::fs::OpenOptions::new()
             .write(true)
@@ -1708,6 +1827,24 @@ impl HttpBackend {
         loop {
             if cancel.is_cancelled() || range_broken.load(Ordering::SeqCst) {
                 break;
+            }
+            if let Some(control) = &control {
+                while index >= control.connections() {
+                    if cancel.is_cancelled() || table.is_empty() {
+                        return Ok(());
+                    }
+                    let changed = table.wait_change();
+                    tokio::pin!(changed);
+                    changed.as_mut().enable();
+                    if table.is_empty() || index < control.connections() {
+                        continue;
+                    }
+                    tokio::select! {
+                        _ = changed => {}
+                        _ = control.wait_for_change() => {}
+                        _ = cancel.cancelled() => return Ok(()),
+                    }
+                }
             }
             let piece = match table.claim_or_wait(&cancel).await {
                 Work::Piece(piece) => piece,
@@ -3046,6 +3183,84 @@ mod tests {
             }
         });
         (format!("http://{addr}/seg.ts"), count)
+    }
+
+    async fn spawn_status_server(status_line: &'static str) -> (Url, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buffer = [0u8; 4096];
+                    let _ = socket.read(&mut buffer).await;
+                    let response = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (
+            Url::parse(&format!("http://{addr}/seg.bin")).unwrap(),
+            handle,
+        )
+    }
+
+    #[tokio::test]
+    async fn single_stream_failures_reduce_the_host_limit() {
+        let (url, server) = spawn_status_server("500 Internal Server Error").await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = CoreConfig::default();
+        config.download.per_host_active = 2;
+        let backend = HttpBackend::new(&config).unwrap();
+        let mut options = config
+            .resolve(dir.path(), &shaul_core::TaskOptions::default())
+            .unwrap();
+        options.retries = 0;
+        let resource = Resource::http_file(url.clone(), options.request.clone(), None).unwrap();
+        let request = DownloadRequest {
+            task_id: uuid::Uuid::now_v7(),
+            resource,
+            destination: dir.path().to_path_buf(),
+            options: options.clone(),
+            resume: None,
+            cancel: CancellationToken::new(),
+            events: EventSink::default(),
+            checkpoint: Arc::new(TestCheckpoint),
+        };
+
+        let error = backend
+            .download_segment(
+                &request,
+                &options,
+                &url,
+                dir.path(),
+                "seg.bin",
+                Some(ByteRange::new(0, 4).unwrap()),
+                &EventSink::default(),
+            )
+            .await;
+        assert!(error.is_err());
+        server.abort();
+
+        let budget = Arc::clone(&backend.runtime().unwrap().budget);
+        let cancel = CancellationToken::new();
+        let _first = budget.acquire("127.0.0.1", &cancel).await.unwrap();
+        let second = tokio::time::timeout(
+            Duration::from_millis(50),
+            budget.acquire("127.0.0.1", &cancel),
+        )
+        .await;
+        assert!(
+            second.is_err(),
+            "a failed single-stream request must halve the host limit"
+        );
     }
 
     #[tokio::test]
