@@ -2,6 +2,11 @@ name: Kani
 
 on:
   workflow_dispatch:
+    inputs:
+      harness:
+        description: "Optional harness name to verify"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -20,5 +25,7 @@ jobs:
       - uses: model-checking/kani-github-action@v1
         with:
           args: >-
-            -p shaul-core --no-memory-safety-checks --no-overflow-checks
-            --no-undefined-function-checks --no-assertion-reach-checks
+            -p shaul-core --solver kissat --no-memory-safety-checks
+            --no-overflow-checks --no-undefined-function-checks
+            --no-assertion-reach-checks
+            ${{ inputs.harness != '' && format('--harness {0}', inputs.harness) || '' }}
