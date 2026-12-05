@@ -1537,10 +1537,15 @@ impl HlsBackend {
             }
 
             let blocking = media.can_block_reload;
+            let skip = media.can_skip_until.is_some();
             let request_url = if blocking {
-                blocking_target(&media, &seen_parts, last_sequence)
-                    .map(|(msn, part)| with_blocking_params(&media_url, msn, part))
-                    .unwrap_or_else(|| without_blocking_params(&media_url))
+                with_reload_params(
+                    &media_url,
+                    blocking_target(&media, &seen_parts, last_sequence),
+                    skip,
+                )
+            } else if skip {
+                with_reload_params(&media_url, None, true)
             } else {
                 media_url.clone()
             };
@@ -1557,7 +1562,7 @@ impl HlsBackend {
                 }
                 Err(error) => return Err(error),
             };
-            let next_url = without_blocking_params(&next_url);
+            let next_url = without_reload_hints(&next_url);
             let Playlist::Media(next) = Playlist::parse(&next_url, &text)? else {
                 return Err(Error::Backend(
                     "live HLS URL stopped returning a media playlist".to_string(),
@@ -1851,24 +1856,29 @@ fn blocking_target(
     Some((next, None))
 }
 
-/// Adds blocking-reload hints to a media playlist URL.
-fn with_blocking_params(base: &Url, msn: u64, part: Option<usize>) -> Url {
-    let mut url = base.clone();
+/// Adds blocking-reload and delta-update hints to a media playlist URL.
+fn with_reload_params(base: &Url, target: Option<(u64, Option<usize>)>, skip: bool) -> Url {
+    let mut url = without_reload_hints(base);
     {
         let mut pairs = url.query_pairs_mut();
-        pairs.append_pair("_HLS_msn", &msn.to_string());
-        if let Some(part) = part {
-            pairs.append_pair("_HLS_part", &part.to_string());
+        if let Some((msn, part)) = target {
+            pairs.append_pair("_HLS_msn", &msn.to_string());
+            if let Some(part) = part {
+                pairs.append_pair("_HLS_part", &part.to_string());
+            }
+        }
+        if skip {
+            pairs.append_pair("_HLS_skip", "YES");
         }
     }
     url
 }
 
-/// Removes blocking-reload hints while keeping unrelated query parameters.
-fn without_blocking_params(url: &Url) -> Url {
+/// Removes blocking/delta hints while keeping unrelated query parameters.
+fn without_reload_hints(url: &Url) -> Url {
     let retained: Vec<(String, String)> = url
         .query_pairs()
-        .filter(|(name, _)| name != "_HLS_msn" && name != "_HLS_part")
+        .filter(|(name, _)| name != "_HLS_msn" && name != "_HLS_part" && name != "_HLS_skip")
         .map(|(name, value)| (name.into_owned(), value.into_owned()))
         .collect();
     let mut clean = url.clone();
@@ -2115,13 +2125,14 @@ mod tests {
     #[test]
     fn blocking_reload_urls_round_trip() {
         let base = Url::parse("https://example.com/live.m3u8?token=x").unwrap();
-        let with = with_blocking_params(&base, 42, Some(3));
+        let with = with_reload_params(&base, Some((42, Some(3))), true);
         let pairs: HashMap<_, _> = with.query_pairs().into_owned().collect();
         assert_eq!(pairs.get("_HLS_msn").map(String::as_str), Some("42"));
         assert_eq!(pairs.get("_HLS_part").map(String::as_str), Some("3"));
+        assert_eq!(pairs.get("_HLS_skip").map(String::as_str), Some("YES"));
         assert_eq!(pairs.get("token").map(String::as_str), Some("x"));
 
-        let clean = without_blocking_params(&with);
+        let clean = without_reload_hints(&with);
         assert_eq!(clean.as_str(), "https://example.com/live.m3u8?token=x");
     }
 
@@ -2524,15 +2535,17 @@ mod tests {
     }
 
     const LL_FIRST: &str = "#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:2\n\
-        #EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES\n\
+        #EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES,CAN-SKIP-UNTIL=12.0\n\
         #EXT-X-PART-INF:PART-TARGET=0.05\n#EXT-X-MEDIA-SEQUENCE:0\n\
         #EXTINF:2.0,\nv0.ts\n\
         #EXT-X-PART:DURATION=1.0,URI=\"p1.0.ts\"\n\
         #EXT-X-PART:DURATION=1.0,URI=\"p1.1.ts\"\n";
+    // A delta update: media sequence 1 and v0 omitted (the client already has
+    // it). Parts still belong to sequence 2.
     const LL_SECOND: &str = "#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:2\n\
-        #EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES\n\
-        #EXT-X-PART-INF:PART-TARGET=0.05\n#EXT-X-MEDIA-SEQUENCE:0\n\
-        #EXTINF:2.0,\nv0.ts\n#EXTINF:2.0,\nv1.ts\n\
+        #EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES,CAN-SKIP-UNTIL=12.0\n\
+        #EXT-X-PART-INF:PART-TARGET=0.05\n#EXT-X-MEDIA-SEQUENCE:1\n\
+        #EXTINF:2.0,\nv1.ts\n\
         #EXT-X-PART:DURATION=1.0,URI=\"p2.0.ts\"\n#EXT-X-ENDLIST\n";
     const LL_PARTIAL_FIRST: &str = "#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:2\n\
         #EXT-X-PART-INF:PART-TARGET=0.05\n#EXT-X-MEDIA-SEQUENCE:0\n\
@@ -2753,6 +2766,10 @@ mod tests {
                 .iter()
                 .any(|path| path.contains("_HLS_msn=1") && path.contains("_HLS_part=2")),
             "blocking reload hints were not sent: {requests:?}"
+        );
+        assert!(
+            requests.iter().any(|path| path.contains("_HLS_skip=YES")),
+            "delta-update hints were not sent: {requests:?}"
         );
     }
 

@@ -61,7 +61,8 @@ $ shaul download https://example.com/live/index.m3u8 --live-segments 300
   `GAP` 与 AES-128 key 继承）按 URI 去重并按顺序录制；轮询间隔优先使用
   `#EXT-X-PART-INF:PART-TARGET`，并在
   `#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES` 时使用
-  `_HLS_msn`/`_HLS_part` blocking 请求（失败回退普通请求）。如果完整分片出现
+  `_HLS_msn`/`_HLS_part` blocking 请求（失败回退普通请求），
+  `CAN-SKIP-UNTIL` 存在时使用 `_HLS_skip=YES` delta 清单。如果完整分片出现
   时仍有 part 未录完，会回滚该分片的 part 并改为下载完整分片，避免缺口或
   重复。`#EXT-X-PRELOAD-HINT` 会被忽略。见
   [ADR 0037](../../docs/adr/0037-low-latency-segments.md)
@@ -76,7 +77,7 @@ $ shaul download https://example.com/live/index.m3u8 --live-segments 300
 - SAMPLE-AES 加密
 - 无限直播录制（必须提供时长或分片上限）
 - 直播续传（每次运行从当前窗口重新开始）
-- `#EXT-X-SKIP` 增量更新，以及交替音轨的 blocking reload 提示
+- 交替音轨 playlist 的 blocking reload 与 delta 提示
 - DASH（请使用独立的 `shaul-dash` crate）
 - `--mirror`（HLS 任务会忽略）
 

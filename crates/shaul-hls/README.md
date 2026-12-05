@@ -67,7 +67,8 @@ backend is protocol-isolated: `shaul-core` does not depend on HLS.
   `INDEPENDENT`, `GAP` and AES-128 inheritance) are deduplicated and recorded
   in order. Polling uses `#EXT-X-PART-INF:PART-TARGET`, and
   `#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES` enables `_HLS_msn`/`_HLS_part`
-  blocking requests (with a plain-request fallback). If the completed segment
+  blocking requests (with a plain-request fallback), and `CAN-SKIP-UNTIL`
+  enables `_HLS_skip=YES` delta playlists. If the completed segment
   arrives before every part was recorded, the partial parts are rolled back and
   the whole segment is downloaded instead. `#EXT-X-PRELOAD-HINT` is ignored.
   See [ADR 0037](../../docs/adr/0037-low-latency-segments.md)
@@ -84,7 +85,7 @@ Not supported yet:
 - SAMPLE-AES encryption
 - Unbounded live capture (a duration or segment limit is required)
 - Live resume (a new run starts from the current window)
-- `#EXT-X-SKIP` delta updates and blocking reload hints for alternate audio
+- Blocking reload and delta-update hints for alternate audio playlists
 - DASH (use the separate `shaul-dash` crate)
 - `--mirror` (ignored for HLS tasks)
 

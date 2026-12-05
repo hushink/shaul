@@ -18,7 +18,8 @@
 - DRM 明确不在支持范围（见
   [ADR 0036](adr/0036-drm-out-of-scope.md)）。
 - HLS 低延迟 part 级录制已交付：`#EXT-X-PART`/`PART-TARGET`、URI 去重、
-  blocking reload（`_HLS_msn`/`_HLS_part`）、part 回滚与完整分片回退；DASH 由
+  blocking reload（`_HLS_msn`/`_HLS_part`）、delta updates
+  （`_HLS_skip=YES`）、part 回滚与完整分片回退；DASH 由
   `availabilityTimeOffset` + 流式响应覆盖，chunk 级调度仍是可选后续（见
   [ADR 0037](adr/0037-low-latency-segments.md)）。
 - 下一开发线：DASH chunk 级调度等；HTTP 侧已吸收 Prism 的工作窃取、自适应
