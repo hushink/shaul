@@ -227,3 +227,90 @@ mod tests {
         }
     }
 }
+
+/// Bounded Kani proofs for the range algebra used by segmented downloads.
+///
+/// Run with `cargo kani -p shaul-core`; see `.github/workflows/kani.yml`.
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(40)]
+    fn split_range_covers_the_input() {
+        let start: u64 = kani::any();
+        let len: u64 = kani::any();
+        kani::assume!(len > 0 && len <= 32);
+        kani::assume!(start <= u64::MAX - len);
+        let chunk: u64 = kani::any();
+        kani::assume!(chunk > 0 && chunk <= 32);
+
+        let range = ByteRange::new(start, start + len).unwrap();
+        let chunks = split_range(range, chunk);
+        assert!(!chunks.is_empty());
+        assert_eq!(chunks[0].start, start);
+        assert_eq!(chunks[chunks.len() - 1].end, start + len);
+
+        let mut cursor = start;
+        let mut total = 0_u64;
+        for chunk in &chunks {
+            assert_eq!(chunk.start, cursor);
+            assert!(chunk.end > chunk.start);
+            total += chunk.len();
+            cursor = chunk.end;
+        }
+        assert_eq!(total, len);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(40)]
+    fn merge_ranges_preserves_completed_bytes() {
+        let count: usize = kani::any();
+        kani::assume!(count <= 4);
+        let mut ranges = Vec::new();
+        for _ in 0..count {
+            let start: u64 = kani::any();
+            let len: u64 = kani::any();
+            kani::assume!(len > 0 && len <= 16);
+            kani::assume!(start <= 64);
+            ranges.push(ByteRange::new(start, start + len).unwrap());
+        }
+
+        let before = completed_bytes(&ranges);
+        let merged = merge_ranges(ranges);
+        assert_eq!(completed_bytes(&merged), before);
+        for pair in merged.windows(2) {
+            assert!(pair[0].end < pair[1].start);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(40)]
+    fn missing_ranges_partition_the_file() {
+        let total: u64 = kani::any();
+        kani::assume!(total > 0 && total <= 32);
+        let count: usize = kani::any();
+        kani::assume!(count <= 3);
+        let mut completed = Vec::new();
+        for _ in 0..count {
+            let start: u64 = kani::any();
+            let len: u64 = kani::any();
+            kani::assume!(len > 0 && len <= 16);
+            kani::assume!(start < total);
+            kani::assume!(start + len <= total);
+            completed.push(ByteRange::new(start, start + len).unwrap());
+        }
+
+        let merged = merge_ranges(completed);
+        let missing = missing_ranges(total, &merged);
+        let mut cursor = 0_u64;
+        for range in &missing {
+            assert!(range.start >= cursor);
+            assert!(range.start < range.end);
+            assert!(range.end <= total);
+            cursor = range.end;
+        }
+        let missing_bytes: u64 = missing.iter().map(ByteRange::len).sum();
+        assert_eq!(completed_bytes(&merged) + missing_bytes, total);
+    }
+}

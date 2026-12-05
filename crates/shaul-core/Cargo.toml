@@ -45,6 +45,9 @@ zip.workspace = true
 proptest = "1"
 tempfile.workspace = true
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
 [package.metadata.docs.rs]
 all-features = true
 

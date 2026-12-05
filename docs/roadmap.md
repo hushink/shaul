@@ -13,8 +13,10 @@
 - DASH 静态 Period 转码已交付（`--transcode-periods`，见
   [ADR 0033](adr/0033-dash-period-transcoding.md)）；DASH/HLS 点播的源键控输出
   缓存已交付（见 [ADR 0034](adr/0034-source-keyed-output-cache.md)）。
-- 下一开发线：DASH/HLS 低延迟分块、DRM 与 Kani 验证；HTTP 侧已吸收 Prism 的
-  工作窃取、自适应请求与学习型主机上限。
+- Kani 有界验证已加入 range 代数（见
+  [ADR 0035](adr/0035-kani-range-proofs.md)）。
+- 下一开发线：DASH/HLS 低延迟分块与 DRM；HTTP 侧已吸收 Prism 的工作窃取、
+  自适应请求与学习型主机上限。
 - 目标：在不破坏 1.0 兼容性的前提下，把 shaul 从“能下载”推进到“可长期运行、可嵌入、可扩展”的生产级下载引擎。
 
 ## 原则
