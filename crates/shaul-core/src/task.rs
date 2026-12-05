@@ -212,6 +212,11 @@ pub struct TaskOptions {
     /// Stop a live stream capture after this many segments.
     #[serde(default)]
     pub live_segments: Option<usize>,
+    /// Start a dynamic DASH capture at the beginning of the available DVR
+    /// window instead of at the live edge. HLS live captures already record
+    /// every segment in the playlist window.
+    #[serde(default)]
+    pub live_from_start: Option<bool>,
     /// DASH Period id or 1-based index. Selects one Period from a static
     /// multi-Period manifest instead of downloading all of them.
     #[serde(default)]

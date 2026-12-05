@@ -1664,7 +1664,12 @@ impl DashBackend {
                 )));
             }
             let (new_segments, ended) = if let Some(template) = &selected.dynamic {
-                let (segments, next, ended) = template.segments_from(state.next_number)?;
+                let from = match state.next_number {
+                    Some(number) => Some(number),
+                    None if request.options.live_from_start => template.window_start()?,
+                    None => None,
+                };
+                let (segments, next, ended) = template.segments_from(from)?;
                 state.next_number = next;
                 (segments, ended)
             } else {
@@ -2772,6 +2777,140 @@ mod tests {
         );
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         server.abort();
+    }
+
+    const CONSTANT_LIVE_MANIFEST: &str = r#"<MPD type="dynamic" minimumUpdatePeriod="PT1S"
+        availabilityStartTime="2026-01-01T00:00:00Z"
+        publishTime="2026-01-01T00:00:22Z"
+        suggestedPresentationDelay="PT0S" timeShiftBufferDepth="PT6S">
+      <Period start="PT0S"><AdaptationSet mimeType="video/mp4" contentType="video">
+        <SegmentTemplate timescale="1" duration="2" startNumber="1" media="s$Number$.m4s"/>
+        <Representation id="v" bandwidth="1000"/>
+      </AdaptationSet></Period></MPD>"#;
+
+    fn constant_live_response(path: &str) -> (&'static str, Vec<u8>, &'static str) {
+        if path == "/manifest.mpd" {
+            return (
+                "application/dash+xml",
+                CONSTANT_LIVE_MANIFEST.as_bytes().to_vec(),
+                "200 OK",
+            );
+        }
+        let number = path
+            .strip_prefix("/s")
+            .and_then(|rest| rest.strip_suffix(".m4s"))
+            .and_then(|digits| digits.parse::<u64>().ok());
+        match number {
+            Some(number) if (1..=12).contains(&number) => {
+                ("video/mp4", format!("S{number}").into_bytes(), "200 OK")
+            }
+            _ => ("text/plain", Vec::new(), "404 Not Found"),
+        }
+    }
+
+    async fn spawn_constant_live_server() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 4096];
+                    let read = stream.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..read]);
+                    let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let (content_type, body, status) = constant_live_response(&path);
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+        (origin, handle)
+    }
+
+    fn constant_live_request(
+        origin: &str,
+        destination: &std::path::Path,
+        task_options: TaskOptions,
+    ) -> DownloadRequest {
+        let core = CoreConfig::default();
+        let metadata = BTreeMap::from([(ORIGIN_KEY.to_string(), origin.to_string())]);
+        let file = ResourceFile {
+            path: "out".to_string(),
+            url: format!("{origin}/manifest.mpd").parse().unwrap(),
+            size: None,
+            checksum: None,
+            headers: Vec::new(),
+            metadata: metadata.clone(),
+            use_response_filename: false,
+        };
+        let resource = Resource {
+            kind: ResourceKind::Custom {
+                protocol: DASH_PROTOCOL.to_string(),
+            },
+            name: "out".to_string(),
+            files: vec![file],
+            request: Default::default(),
+            checksum: None,
+            revision: None,
+            metadata,
+        };
+        let options = core.resolve(destination, &task_options).unwrap();
+        DownloadRequest {
+            task_id: TaskId::nil(),
+            resource,
+            destination: destination.to_path_buf(),
+            options,
+            resume: None,
+            cancel: CancellationToken::new(),
+            events: EventSink::default(),
+            checkpoint: Arc::new(NoopCheckpoint),
+        }
+    }
+
+    async fn record_constant_live(task_options: TaskOptions) -> Vec<u8> {
+        let (origin, server) = spawn_constant_live_server().await;
+        let destination = tempfile::tempdir().unwrap();
+        let core = CoreConfig::default();
+        let backend = DashBackend::new(
+            Arc::new(DashClient::new(&core).unwrap()),
+            HttpBackend::new(&core).unwrap(),
+        );
+        let request = constant_live_request(&origin, destination.path(), task_options);
+        let outcome = backend.download(request).await.unwrap();
+        server.abort();
+        let DownloadOutcome::Completed(files) = outcome else {
+            panic!("expected a completed download");
+        };
+        std::fs::read(&files[0].path).unwrap()
+    }
+
+    #[tokio::test]
+    async fn live_dash_starts_at_the_dvr_window_when_requested() {
+        let bytes = record_constant_live(TaskOptions {
+            live_segments: Some(3),
+            live_from_start: Some(true),
+            ..TaskOptions::default()
+        })
+        .await;
+        assert_eq!(bytes, b"S9S10S11");
+    }
+
+    #[tokio::test]
+    async fn live_dash_defaults_to_the_live_edge() {
+        let bytes = record_constant_live(TaskOptions {
+            live_segments: Some(1),
+            ..TaskOptions::default()
+        })
+        .await;
+        assert_eq!(bytes, b"S11");
     }
 
     #[tokio::test]

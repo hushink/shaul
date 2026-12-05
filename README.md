@@ -295,10 +295,12 @@ HTTPS URLs also accept `/tree/<rev>`, `/blob/<rev>/<path>` and
   at the limit, when the MPD becomes static, or when the Period ends. New
   segments are downloaded concurrently up to `--connections`.
   Constant-duration captures start at the live edge and use `publishTime` (or
-  the local clock) to compute availability. Dynamic captures are not resumable.
+  the local clock) to compute availability; `availabilityTimeOffset` makes
+  segments available earlier, and `--live-from-start` records from the start
+  of the DVR window. Dynamic captures are not resumable.
 - DRM (`ContentProtection`), transcoding Period codecs that cannot be joined
-  with an ffmpeg stream copy, `availabilityTimeOffset` and low-latency chunked
-  delivery are not supported yet.
+  with an ffmpeg stream copy, and low-latency chunked delivery are not
+  supported yet.
 
 ### ED2K
 

@@ -220,8 +220,8 @@ when recording stops.
 
 ## Can I record a live DASH stream?
 
-Yes, as a bounded capture, when the `type="dynamic"` MPD has a single Period
-and uses either `SegmentTemplate` + `SegmentTimeline`, or a constant-duration
+Yes, as a bounded capture, when the `type="dynamic"` MPD uses either
+`SegmentTemplate` + `SegmentTimeline`, or a constant-duration
 `SegmentTemplate` with `availabilityStartTime`. Pass `--live-duration`,
 `--live-segments`, or both. The backend polls at `minimumUpdatePeriod`
 (clamped to 1-60 seconds), keeps the initially selected representation id,
@@ -230,7 +230,9 @@ stops at a limit, when the MPD becomes `type="static"`, or when the Period
 ends.
 
 Constant-duration captures start at the live edge (adjusted by
-`suggestedPresentationDelay`) rather than the whole DVR window. They use
+`suggestedPresentationDelay`) by default; pass `--live-from-start` to record
+from the start of the DVR window instead. `availabilityTimeOffset` is honored
+and makes segments available before their nominal end time. Captures use
 `publishTime` as the reference clock when present (otherwise the local clock),
 and use `timeShiftBufferDepth` (or a 30-second lookback) to detect segments
 that expired before download. A clock or availability mismatch fails explicitly
@@ -241,7 +243,7 @@ and the current window. `shaul clean --orphans` removes temp files from failed
 dynamic captures as well as completed/cancelled tasks. Dynamic multi-period
 manifests and alternate audio muxing (`--mux-audio`) are supported. Static text
 and image tracks can be downloaded as sidecars with `--subtitles` and
-`--thumbnails`. DRM and low-latency `availabilityTimeOffset` are not supported.
+`--thumbnails`. DRM and low-latency chunked delivery are not supported.
 
 ## Does shaul support multi-period DASH?
 
@@ -292,8 +294,8 @@ supported when all periods use compatible representations (see below), and
 `--mux-audio` remuxes a separate audio AdaptationSet through an external
 `ffmpeg`. `--subtitles` downloads static text AdaptationSets as sidecar files
 named `<output>.<lang>.<ext>`, and `--thumbnails` saves image segments under
-`<output>.thumbnails/`. DRM (`ContentProtection`) and low-latency
-`availabilityTimeOffset` are not supported yet. `--mirror` URLs are alternate
+`<output>.thumbnails/`. DRM (`ContentProtection`) and low-latency chunked
+delivery are not supported yet. `--mirror` URLs are alternate
 DASH manifest sources; `xlink:href` references are resolved while loading the
 manifest. The final-output content cache does not apply. Completed
 segments live in `<output>.shaul.dash.parts/`; `shaul clean --orphans` removes

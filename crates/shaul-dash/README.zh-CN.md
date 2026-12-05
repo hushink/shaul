@@ -36,7 +36,13 @@ $ shaul download https://example.com/video/manifest.mpd --include '*1080*'
 ```console
 $ shaul download https://example.com/live/manifest.mpd --live-duration 10m
 $ shaul download https://example.com/live/manifest.mpd --live-segments 300
+$ shaul download https://example.com/live/manifest.mpd --live-segments 300 --live-from-start
 ```
+
+constant-duration 录制默认从 live edge 开始；`--live-from-start` 改为从 DVR
+窗口中最旧的分片开始。后端的 `availabilityTimeOffset` 支持从 MPD、Period、
+AdaptationSet、Representation 到 SegmentTemplate 的继承（包括 `INF`），因此
+分片会按声明的提前量变为可用。
 
 按 `Period@id` 或 1 起始的位置只下载静态多 Period 清单中的一个 Period。
 当整个拼接需要转封装时，这是可用的回退方案：
@@ -86,7 +92,8 @@ $ shaul download https://example.com/video/manifest.mpd --thumbnails
   duration 的 `SegmentTemplate` + `availabilityStartTime`。后端按
   `minimumUpdatePeriod` 轮询、按 presentation time 去重，并在达到时长/分片
   上限、清单变为静态或 Period 结束时停止。constant-duration 录制从 live
-  edge（按 `suggestedPresentationDelay` 调整）开始
+  edge（按 `suggestedPresentationDelay` 与 `availabilityTimeOffset` 调整）
+  开始；`--live-from-start` 改为从 DVR 窗口起点开始
 - 动态多 Period 清单：新 Period 优先沿用之前的 Representation id，要求
   MIME/codecs 兼容且 init 段相同，并按 Period 顺序记录分片。每个 Period 独立
   维护 SegmentTimeline 状态，时间戳可以在新 Period 中重新开始
@@ -130,7 +137,8 @@ $ shaul download https://example.com/video/manifest.mpd --thumbnails
 
 - 无法通过 ffmpeg 流拷贝拼接、必须重新编码的 Period codecs（
   `--remux-periods` 只做流拷贝，不转码）
-- `availabilityTimeOffset`、低延迟分块和显式从 DVR 窗口起点录制
+- 低延迟分块传输（chunked CMAF）；`availabilityTimeOffset` 与从 DVR 窗口
+  起点录制已支持
 - DRM（`ContentProtection`、CENC）
 - 最终输出的内容寻址缓存
 

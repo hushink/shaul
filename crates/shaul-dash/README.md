@@ -38,7 +38,14 @@ Record a dynamic live stream with a duration or segment limit:
 ```console
 $ shaul download https://example.com/live/manifest.mpd --live-duration 10m
 $ shaul download https://example.com/live/manifest.mpd --live-segments 300
+$ shaul download https://example.com/live/manifest.mpd --live-segments 300 --live-from-start
 ```
+
+Constant-duration captures start at the live edge by default. `--live-from-start`
+records from the oldest segment still inside the DVR window instead.
+`availabilityTimeOffset` is honored (inherited from MPD, Period, AdaptationSet,
+Representation or SegmentTemplate, including `INF`), so segments become
+available before their nominal end time.
 
 Download a single Period of a static multi-Period manifest by `Period@id` or by
 its 1-based position. This is the fallback when a full concatenation needs
@@ -94,7 +101,8 @@ backend is protocol-isolated: `shaul-core` does not depend on DASH.
   polls at `minimumUpdatePeriod`, deduplicates by presentation time, and stops
   at a duration/segment limit, when the MPD becomes static, or when the Period
   ends. Constant-duration captures start at the live edge (adjusted by
-  `suggestedPresentationDelay`)
+  `suggestedPresentationDelay` and `availabilityTimeOffset`); `--live-from-start`
+  records from the start of the DVR window instead
 - Dynamic multi-Period manifests: each new Period is selected with the previous
   representation id when available, must use compatible MIME/codecs and the
   same initialization segment, and its segments are recorded in Period order.
@@ -150,8 +158,8 @@ roadmap:
 
 - Transcoding Periods whose codecs cannot be joined with an ffmpeg stream copy
   (`--remux-periods` only copies streams; it does not re-encode)
-- `availabilityTimeOffset`, low-latency chunked delivery and DVR-window start
-  selection
+- Low-latency chunked delivery (chunked CMAF); `availabilityTimeOffset` and
+  DVR-window start selection are supported
 - DRM (`ContentProtection`, CENC)
 - Content-addressed cache for the final output
 

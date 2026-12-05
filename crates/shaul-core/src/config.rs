@@ -219,6 +219,8 @@ pub struct ResolvedOptions {
     pub live_duration_secs: Option<u64>,
     /// Stop a live stream capture after this many segments.
     pub live_segments: Option<usize>,
+    /// Start a dynamic DASH capture at the beginning of the DVR window.
+    pub live_from_start: bool,
     /// DASH Period id or 1-based index selecting a single Period.
     pub period: Option<String>,
     /// Whether incompatible static DASH Periods may be remuxed with ffmpeg.
@@ -394,6 +396,7 @@ impl CoreConfig {
             resume: options.resume.unwrap_or(self.download.resume),
             live_duration_secs: options.live_duration_secs,
             live_segments: options.live_segments,
+            live_from_start: options.live_from_start.unwrap_or(false),
             period: options.period.clone(),
             remux_periods: options.remux_periods.unwrap_or(false),
             subtitles: options.subtitles.unwrap_or(false),
@@ -835,6 +838,26 @@ mod tests {
         assert_eq!(options.rate_limit_bps(), Some(500));
         options.rate_limit = Some(2_000);
         assert_eq!(options.rate_limit_bps(), Some(500));
+    }
+
+    #[test]
+    fn resolves_live_from_start() {
+        let config = CoreConfig::default();
+        let resolved = config
+            .resolve(
+                Path::new("."),
+                &TaskOptions {
+                    live_from_start: Some(true),
+                    ..TaskOptions::default()
+                },
+            )
+            .unwrap();
+        assert!(resolved.live_from_start);
+
+        let default = config
+            .resolve(Path::new("."), &TaskOptions::default())
+            .unwrap();
+        assert!(!default.live_from_start);
     }
 
     #[test]

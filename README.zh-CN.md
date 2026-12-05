@@ -272,10 +272,11 @@ DASH 链接用 `--include`/`--exclude` 选择变体或 Representation。
   `--live-duration` 或 `--live-segments` 录制。后端按 `minimumUpdatePeriod`
   轮询、按 presentation time 去重，达到上限、清单变为静态或 Period 结束时
   停止。constant-duration 录制从 live edge 开始，用 `publishTime`（缺失时用
-  本机时钟）计算可用窗口。新分片按 `--connections` 并发下载。动态录制不支持
-  续传。
+  本机时钟）计算可用窗口；`availabilityTimeOffset` 会提前分片可用时间，
+  `--live-from-start` 改为从 DVR 窗口起点录制。新分片按 `--connections`
+  并发下载。动态录制不支持续传。
 - 暂不支持 DRM（`ContentProtection`）、无法用 ffmpeg 流拷贝拼接而必须转码的
-  Period codecs、`availabilityTimeOffset` 与低延迟分块。
+  Period codecs 与低延迟分块传输。
 
 ### ED2K
 
