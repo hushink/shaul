@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.0.1](https://github.com/hushink/shaul/compare/shaul-v4.0.0...shaul-v4.0.1) - 2026-12-05
+
+### Fixed
+
+- *(ci)* prove the allocation-free range steps with kani
+- *(ci)* shrink the split_range proof domain
+- *(ci)* reduce the checks generated for the kani proofs
+
 ## [4.0.0](https://github.com/hushink/shaul/compare/shaul-v3.4.0...shaul-v4.0.0) - 2026-12-05
 
 ### Added
