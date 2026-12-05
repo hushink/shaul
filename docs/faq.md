@@ -250,7 +250,8 @@ and the current window. `shaul clean --orphans` removes temp files from failed
 dynamic captures as well as completed/cancelled tasks. Dynamic multi-period
 manifests and alternate audio muxing (`--mux-audio`) are supported. Static text
 and image tracks can be downloaded as sidecars with `--subtitles` and
-`--thumbnails`. DRM and low-latency chunked DASH delivery are not supported.
+`--thumbnails`. DRM is not supported; chunked DASH responses are written to
+disk as they arrive.
 
 ## Does shaul support multi-period DASH?
 
@@ -301,8 +302,8 @@ supported when all periods use compatible representations (see below), and
 `--mux-audio` remuxes a separate audio AdaptationSet through an external
 `ffmpeg`. `--subtitles` downloads static text AdaptationSets as sidecar files
 named `<output>.<lang>.<ext>`, and `--thumbnails` saves image segments under
-`<output>.thumbnails/`. DRM (`ContentProtection`) and low-latency chunked DASH
-delivery are not supported yet. `--mirror` URLs are alternate
+`<output>.thumbnails/`. DRM (`ContentProtection`) is not supported. `--mirror`
+URLs are alternate
 DASH manifest sources; `xlink:href` references are resolved while loading the
 manifest. The final-output content cache does not apply. Completed
 segments live in `<output>.shaul.dash.parts/`; `shaul clean --orphans` removes

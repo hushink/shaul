@@ -47,8 +47,8 @@ addressing, segment-level VOD resume, compatible static multi-period
 concatenation (with `remux_periods`/`transcode_periods` for incompatible
 Periods), bounded dynamic captures with SegmentTemplate + SegmentTimeline
 or a constant-duration template (including `availabilityTimeOffset`), dynamic
-multi-period manifests, and `--live-from-start` DVR-window recording. DRM and
-low-latency chunked DASH delivery are not supported yet.
+multi-period manifests, and `--live-from-start` DVR-window recording. DRM is
+not supported.
 
 ## Quick start
 

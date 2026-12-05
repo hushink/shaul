@@ -305,8 +305,7 @@ HTTPS URLs also accept `/tree/<rev>`, `/blob/<rev>/<path>` and
   the local clock) to compute availability; `availabilityTimeOffset` makes
   segments available earlier, and `--live-from-start` records from the start
   of the DVR window. Dynamic captures are not resumable.
-- DRM (`ContentProtection`) and low-latency chunked DASH delivery are not
-  supported yet.
+- DRM (`ContentProtection`) is not supported.
 
 ### ED2K
 

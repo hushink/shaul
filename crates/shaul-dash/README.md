@@ -167,16 +167,16 @@ backend is protocol-isolated: `shaul-core` does not depend on DASH.
 
 ## TODO / future work
 
-These items are not implemented and do not change the currently supported
-behavior. DASH-specific follow-ups are tracked here instead of the project
-roadmap:
+No open DASH-specific implementation items.
 
-- Low-latency chunked delivery (chunked CMAF); `availabilityTimeOffset`,
-  DVR-window start selection and Period transcoding are supported
+Not planned:
 
-Not planned: DRM (`ContentProtection`, CENC). Protected manifests are rejected
-with an explicit error; see
-[ADR 0036](../../docs/adr/0036-drm-out-of-scope.md).
+- DRM (`ContentProtection`, CENC). Protected manifests are rejected with an
+  explicit error; see [ADR 0036](../../docs/adr/0036-drm-out-of-scope.md)
+- Per-chunk playback scheduling. Chunked HTTP bodies are written to disk as
+  they arrive and `availabilityTimeOffset` controls when a segment is
+  requested; shaul is a file downloader, not a player. See
+  [ADR 0037](../../docs/adr/0037-low-latency-segments.md)
 
 The output extension is `.webm` for WebM representations, otherwise `.mp4`.
 `--output` overrides it.

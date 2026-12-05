@@ -282,7 +282,7 @@ DASH 链接用 `--include`/`--exclude` 选择变体或 Representation。
   本机时钟）计算可用窗口；`availabilityTimeOffset` 会提前分片可用时间，
   `--live-from-start` 改为从 DVR 窗口起点录制。新分片按 `--connections`
   并发下载。动态录制不支持续传。
-- 暂不支持 DRM（`ContentProtection`）与 DASH 低延迟分块传输。
+- 暂不支持 DRM（`ContentProtection`）。
 
 ### ED2K
 

@@ -144,14 +144,15 @@ $ shaul download https://example.com/video/manifest.mpd --thumbnails
 
 ## TODO / future work
 
-以下项目尚未实现，不影响当前已支持的能力。DASH 专属的后续工作集中记录在
-此 crate README，而不是根 roadmap：
+没有未完成的 DASH 实现项。
 
-- 低延迟分块传输（chunked CMAF）；`availabilityTimeOffset`、从 DVR 窗口起点
-  录制与 Period 转码已支持
+不再计划：
 
-不再计划：DRM（`ContentProtection`、CENC）。受保护清单会返回明确错误，见
-[ADR 0036](../../docs/adr/0036-drm-out-of-scope.md)。
+- DRM（`ContentProtection`、CENC）。受保护清单会返回明确错误，见
+  [ADR 0036](../../docs/adr/0036-drm-out-of-scope.md)
+- chunk 级播放调度。chunked HTTP 响应会边到达边写入磁盘，
+  `availabilityTimeOffset` 控制分片请求时机；shaul 是文件下载器而非播放器，
+  见 [ADR 0037](../../docs/adr/0037-low-latency-segments.md)
 
 输出扩展名：WebM Representation 为 `.webm`，其余为 `.mp4`。`--output` 优先。
 

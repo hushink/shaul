@@ -46,7 +46,8 @@ SegmentBase 寻址、点播分片级续传和兼容的静态多 Period 拼接（
 可用 `remux_periods`/`transcode_periods`）；动态清单支持
 SegmentTemplate + SegmentTimeline 或 constant-duration 模板的有界直播录制、
 `availabilityTimeOffset`、动态多 Period 与 `--live-from-start` DVR 窗口录制。
-暂不支持 DRM 与 DASH 低延迟分块传输。
+暂不支持 DRM。DASH 的 chunked 响应会流式写盘，`availabilityTimeOffset`
+控制请求时机。
 
 ## 快速开始
 

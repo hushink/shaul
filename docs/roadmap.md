@@ -22,8 +22,8 @@
   （`_HLS_skip=YES`）、part 回滚与完整分片回退；DASH 由
   `availabilityTimeOffset` + 流式响应覆盖，chunk 级调度仍是可选后续（见
   [ADR 0037](adr/0037-low-latency-segments.md)）。
-- 下一开发线：DASH chunk 级调度等；HTTP 侧已吸收 Prism 的工作窃取、自适应
-  请求与学习型主机上限。
+- DASH chunked 响应已流式写盘，chunk 级播放调度不属于文件下载器目标
+  （ADR 0037）；HTTP 侧已吸收 Prism 的工作窃取、自适应请求与学习型主机上限。
 - 目标：在不破坏 1.0 兼容性的前提下，把 shaul 从“能下载”推进到“可长期运行、可嵌入、可扩展”的生产级下载引擎。
 
 ## 原则
