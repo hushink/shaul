@@ -82,10 +82,10 @@ backend is protocol-isolated: `shaul-core` does not depend on HLS.
 
 Not supported yet:
 
-- SAMPLE-AES encryption
+- SAMPLE-AES encryption (see
+  [ADR 0038](../../docs/adr/0038-sample-aes-out-of-scope.md))
 - Unbounded live capture (a duration or segment limit is required)
 - Live resume (a new run starts from the current window)
-- Blocking reload and delta-update hints for alternate audio playlists
 - DASH (use the separate `shaul-dash` crate)
 - `--mirror` (ignored for HLS tasks)
 

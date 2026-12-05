@@ -74,10 +74,10 @@ $ shaul download https://example.com/live/index.m3u8 --live-segments 300
 
 暂不支持：
 
-- SAMPLE-AES 加密
+- SAMPLE-AES 加密（见
+  [ADR 0038](../../docs/adr/0038-sample-aes-out-of-scope.md)）
 - 无限直播录制（必须提供时长或分片上限）
 - 直播续传（每次运行从当前窗口重新开始）
-- 交替音轨 playlist 的 blocking reload 与 delta 提示
 - DASH（请使用独立的 `shaul-dash` crate）
 - `--mirror`（HLS 任务会忽略）
 

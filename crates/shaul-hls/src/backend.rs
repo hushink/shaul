@@ -385,10 +385,33 @@ impl HlsBackend {
         if audio.media.end_list {
             return Ok(());
         }
-        let (text, next_url) = self
+        let blocking = audio.media.can_block_reload;
+        let skip = audio.media.can_skip_until.is_some();
+        let request_url = if blocking {
+            with_reload_params(
+                &audio.url,
+                blocking_target(&audio.media, &audio.seen_parts, audio.last_sequence),
+                skip,
+            )
+        } else if skip {
+            with_reload_params(&audio.url, None, true)
+        } else {
+            audio.url.clone()
+        };
+        let fetched = self
             .client
-            .fetch_text(&audio.url, &audio.request, &request.cancel)
-            .await?;
+            .fetch_text(&request_url, &audio.request, &request.cancel)
+            .await;
+        let (text, next_url) = match fetched {
+            Ok(value) => value,
+            Err(_) if blocking => {
+                self.client
+                    .fetch_text(&audio.url, &audio.request, &request.cancel)
+                    .await?
+            }
+            Err(error) => return Err(error),
+        };
+        let next_url = without_reload_hints(&next_url);
         let Playlist::Media(next) = Playlist::parse(&next_url, &text)? else {
             return Err(Error::Backend(
                 "live HLS audio URL stopped returning a media playlist".to_string(),
@@ -2555,20 +2578,29 @@ mod tests {
         #EXTINF:2.0,\nv0.ts\n#EXTINF:2.0,\nv1.ts\n\
         #EXT-X-PART:DURATION=1.0,URI=\"p2.0.ts\"\n#EXT-X-ENDLIST\n";
     const LL_AUDIO_FIRST: &str = "#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:2\n\
+        #EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES,CAN-SKIP-UNTIL=12.0\n\
         #EXT-X-PART-INF:PART-TARGET=0.05\n#EXT-X-MEDIA-SEQUENCE:0\n\
         #EXTINF:2.0,\na0.ts\n\
         #EXT-X-PART:DURATION=1.0,URI=\"q1.0.ts\"\n\
         #EXT-X-PART:DURATION=1.0,URI=\"q1.1.ts\"\n";
+    // Delta update: a0 is omitted, so the media sequence advances to 1.
     const LL_AUDIO_SECOND: &str = "#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:2\n\
-        #EXT-X-PART-INF:PART-TARGET=0.05\n#EXT-X-MEDIA-SEQUENCE:0\n\
-        #EXTINF:2.0,\na0.ts\n#EXTINF:2.0,\na1.ts\n\
+        #EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES,CAN-SKIP-UNTIL=12.0\n\
+        #EXT-X-PART-INF:PART-TARGET=0.05\n#EXT-X-MEDIA-SEQUENCE:1\n\
+        #EXTINF:2.0,\na1.ts\n\
         #EXT-X-PART:DURATION=1.0,URI=\"q2.0.ts\"\n#EXT-X-ENDLIST\n";
 
-    async fn spawn_ll_audio_server() -> (String, tokio::task::JoinHandle<()>) {
+    async fn spawn_ll_audio_server() -> (
+        String,
+        tokio::task::JoinHandle<()>,
+        Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let video_fetches = Arc::new(AtomicU64::new(0));
         let audio_fetches = Arc::new(AtomicU64::new(0));
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = requests.clone();
         let handle = tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
@@ -2576,11 +2608,13 @@ mod tests {
                 };
                 let video_fetches = video_fetches.clone();
                 let audio_fetches = audio_fetches.clone();
+                let requests = recorded.clone();
                 tokio::spawn(async move {
                     let mut buf = vec![0_u8; 4096];
                     let read = stream.read(&mut buf).await.unwrap_or(0);
                     let request = String::from_utf8_lossy(&buf[..read]);
-                    let target = request.split_whitespace().nth(1).unwrap_or("/");
+                    let target = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    requests.lock().unwrap().push(target.clone());
                     let path = target.split('?').next().unwrap_or("/").to_string();
                     let body: Vec<u8> = match path.as_str() {
                         "/video.m3u8" => {
@@ -2631,7 +2665,7 @@ mod tests {
                 });
             }
         });
-        (origin, handle)
+        (origin, handle, requests)
     }
 
     async fn spawn_ll_hls_server(
@@ -2789,7 +2823,7 @@ mod tests {
 
     #[tokio::test]
     async fn records_low_latency_parts_for_alternate_audio() {
-        let (origin, server) = spawn_ll_audio_server().await;
+        let (origin, server, requests) = spawn_ll_audio_server().await;
         let destination = tempfile::tempdir().unwrap();
         let core = CoreConfig::default();
         let calls = Arc::new(AtomicU64::new(0));
@@ -2856,6 +2890,13 @@ mod tests {
             b"V0P1.0P1.1P2.0A0Q1.0Q1.1Q2.0"
         );
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let requests = requests.lock().unwrap().clone();
+        assert!(
+            requests.iter().any(|path| path.starts_with("/audio.m3u8?")
+                && path.contains("_HLS_msn=")
+                && path.contains("_HLS_skip=YES")),
+            "audio blocking/delta hints were not sent: {requests:?}"
+        );
     }
 
     #[tokio::test]
