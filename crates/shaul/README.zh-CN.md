@@ -291,8 +291,8 @@ fn main() -> shaul::Result<()> {
 
 ## 持久队列、暂停/恢复与取消
 
-任务通过 `TaskStore` 持久化。默认是 JSON sidecar（`FileTaskStore`，历史名称
-为 `SidecarStore`）；启用 `sqlite` feature 后会提供 `SqliteTaskStore`，把队列
+任务通过 `TaskStore` 持久化。默认是 JSON sidecar（`FileTaskStore`）；启用
+`sqlite` feature 后会提供 `SqliteTaskStore`，把队列
 放进单个数据库。两种 store 都会按规范化后的链接 + 目标目录对活动任务去重；
 已经持有跨进程锁的任务不能被第二个执行者启动。`requeue_stale` 会恢复那些
 因进程崩溃而遗留为 `Running`、但 OS 锁已释放的任务。

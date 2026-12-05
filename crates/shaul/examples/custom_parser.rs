@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use shaul::{
-    Config, DirectLinkParser, DownloadEngine, Error, HttpBackend, Link, LinkParser, ParseOptions,
-    ParserRegistry, Resource, Result, Router, SidecarStore, TaskOptions, TaskStore, backend_arc,
+    Config, DirectLinkParser, DownloadEngine, Error, FileTaskStore, HttpBackend, Link, LinkParser,
+    ParseOptions, ParserRegistry, Resource, Result, Router, TaskOptions, TaskStore, backend_arc,
     parser_arc,
 };
 use url::Url;
@@ -50,7 +50,7 @@ async fn main() -> Result<()> {
     let mut parsers = ParserRegistry::new().with(parser_arc(DemoParser));
     parsers.register(parser_arc(DirectLinkParser));
     let router = Router::new(parsers, vec![backend_arc(HttpBackend::new(&config)?)]);
-    let store: Arc<dyn TaskStore> = Arc::new(SidecarStore::new(config.state_dir()?)?);
+    let store: Arc<dyn TaskStore> = Arc::new(FileTaskStore::new(config.state_dir()?)?);
     let engine = DownloadEngine::new(Arc::new(router), store, config.core);
 
     let link = Link::new(

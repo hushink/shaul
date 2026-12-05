@@ -17,7 +17,7 @@ use crate::util::now_ms;
 ///
 /// Tasks and their resume manifests are kept in one database
 /// (`<state_dir>/tasks.sqlite3`) with the resume manifest in a separate table,
-/// mirroring [`SidecarStore`](crate::store::SidecarStore) so frequent
+/// mirroring [`FileTaskStore`](crate::store::FileTaskStore) so frequent
 /// checkpoints do not rewrite task metadata. The connection runs in WAL mode
 /// with a busy timeout so several processes can share the same state
 /// directory; cross-process run locks use the same `locks/<id>.lock` files as

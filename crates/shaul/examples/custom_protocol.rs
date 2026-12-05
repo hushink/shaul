@@ -14,8 +14,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use shaul::{
     BackendCapabilities, Config, DownloadBackend, DownloadEngine, DownloadOutcome, DownloadRequest,
-    Error, EventKind, FileOutcome, Link, LinkParser, ParseOptions, ParserRegistry, Resource,
-    ResourceFile, ResourceKind, Result, Router, SidecarStore, TaskOptions, TaskStore, Telemetry,
+    Error, EventKind, FileOutcome, FileTaskStore, Link, LinkParser, ParseOptions, ParserRegistry,
+    Resource, ResourceFile, ResourceKind, Result, Router, TaskOptions, TaskStore, Telemetry,
     backend_arc, parser_arc,
 };
 use url::Url;
@@ -140,7 +140,7 @@ async fn main() -> Result<()> {
 
     let parsers = ParserRegistry::new().with(parser_arc(MemoryParser));
     let router = Router::new(parsers, vec![backend_arc(MemoryBackend)]);
-    let store: Arc<dyn TaskStore> = Arc::new(SidecarStore::new(config.state_dir()?)?);
+    let store: Arc<dyn TaskStore> = Arc::new(FileTaskStore::new(config.state_dir()?)?);
     let engine = DownloadEngine::new(Arc::new(router), store, config.core)
         .with_telemetry(Arc::new(PrintTelemetry));
 

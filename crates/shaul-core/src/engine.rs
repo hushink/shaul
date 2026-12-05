@@ -1159,12 +1159,12 @@ mod tests {
     use super::*;
     use crate::link::Link;
     use crate::parser::{LinkParser, ParserRegistry};
-    use crate::store::SidecarStore;
+    use crate::store::FileTaskStore;
     use crate::task::VerifyMode;
     use crate::{backend_arc, parser_arc};
 
-    fn engine_with_store(dir: &std::path::Path) -> (DownloadEngine, Arc<SidecarStore>) {
-        let store = Arc::new(SidecarStore::new(dir).unwrap());
+    fn engine_with_store(dir: &std::path::Path) -> (DownloadEngine, Arc<FileTaskStore>) {
+        let store = Arc::new(FileTaskStore::new(dir).unwrap());
         let router = Router::new(ParserRegistry::new(), Vec::new());
         let engine = DownloadEngine::new(Arc::new(router), store.clone(), CoreConfig::default());
         (engine, store)
@@ -1370,7 +1370,7 @@ mod tests {
 
     async fn checkpoint_harness(
         dir: &std::path::Path,
-    ) -> (Arc<SidecarStore>, Task, StoreCheckpoint) {
+    ) -> (Arc<FileTaskStore>, Task, StoreCheckpoint) {
         let (_engine, store) = engine_with_store(dir);
         let task = Task::new(
             Link::new("https://example.com/file").unwrap(),
@@ -1465,7 +1465,7 @@ mod tests {
     }
 
     struct NoLockStore {
-        inner: SidecarStore,
+        inner: FileTaskStore,
     }
 
     #[async_trait]
@@ -1495,7 +1495,7 @@ mod tests {
     async fn requeue_stale_skips_stores_without_run_locks() {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(NoLockStore {
-            inner: SidecarStore::new(dir.path()).unwrap(),
+            inner: FileTaskStore::new(dir.path()).unwrap(),
         });
         let mut task = Task::new(
             Link::new("https://example.com/file").unwrap(),
@@ -1534,7 +1534,7 @@ mod tests {
     }
 
     struct RecordingBackend {
-        store: Arc<SidecarStore>,
+        store: Arc<FileTaskStore>,
         observed: Arc<std::sync::Mutex<Option<FileState>>>,
     }
 
@@ -1586,7 +1586,7 @@ mod tests {
     #[tokio::test]
     async fn live_config_defaults_leave_task_options_untouched() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(SidecarStore::new(dir.path()).unwrap());
+        let store = Arc::new(FileTaskStore::new(dir.path()).unwrap());
         let observed = Arc::new(std::sync::Mutex::new(None));
         let router = Router::new(
             ParserRegistry::new().with(parser_arc(SingleFileParser)),
@@ -1640,7 +1640,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let observed = Arc::new(std::sync::Mutex::new(None));
         let (engine, store) = {
-            let store = Arc::new(SidecarStore::new(dir.path()).unwrap());
+            let store = Arc::new(FileTaskStore::new(dir.path()).unwrap());
             let backend = Arc::new(RecordingBackend {
                 store: store.clone(),
                 observed: observed.clone(),
@@ -1677,7 +1677,7 @@ mod tests {
     #[tokio::test]
     async fn pause_and_cancel_reset_downloading_files_to_pending() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(SidecarStore::new(dir.path()).unwrap());
+        let store = Arc::new(FileTaskStore::new(dir.path()).unwrap());
         let backend = Arc::new(RecordingBackend {
             store: store.clone(),
             observed: Arc::new(std::sync::Mutex::new(None)),
@@ -1773,7 +1773,7 @@ mod tests {
     #[tokio::test]
     async fn pausing_one_task_does_not_cancel_another_task_sharing_the_run_token() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(SidecarStore::new(dir.path()).unwrap());
+        let store = Arc::new(FileTaskStore::new(dir.path()).unwrap());
         let slow_started = Arc::new(tokio::sync::Notify::new());
         let fast_started = Arc::new(tokio::sync::Notify::new());
         let release_fast = Arc::new(tokio::sync::Notify::new());
@@ -1842,7 +1842,7 @@ mod tests {
     #[tokio::test]
     async fn run_pending_picks_up_tasks_added_after_the_first_wave() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(SidecarStore::new(dir.path()).unwrap());
+        let store = Arc::new(FileTaskStore::new(dir.path()).unwrap());
         let slow_started = Arc::new(tokio::sync::Notify::new());
         let fast_started = Arc::new(tokio::sync::Notify::new());
         let release_fast = Arc::new(tokio::sync::Notify::new());
@@ -2131,7 +2131,7 @@ mod tests {
         ))
         .unwrap();
 
-        let store = Arc::new(SidecarStore::new(dir.path()).unwrap());
+        let store = Arc::new(FileTaskStore::new(dir.path()).unwrap());
         let router = Router::new(
             ParserRegistry::new().with(parser_arc(SingleFileParser)),
             vec![backend_arc(VerifiedBackend {

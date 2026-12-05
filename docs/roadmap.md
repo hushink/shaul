@@ -356,7 +356,7 @@ pub struct ExtractorFinalizer { /* registry */ }
 
 1. **协议扩展**：现有 `LinkParser` + `DownloadBackend` + `ResourceKind::Custom` 保持不变，用户可自行实现任意协议。1.x 不再为 SFTP、WebDAV、S3 签名等非目标新增专门支持；FTP 作为可选 `ftp` feature 提供。
 2. **解压扩展**：1.x 唯一新增的专用扩展点是 `ArchiveExtractor` + `ExtractorRegistry`；7z/rar/xz 由用户实现。
-3. **任务存储扩展**：`TaskStore` 保持可替换；`SidecarStore` 只是默认实现。
+3. **任务存储扩展**：`TaskStore` 保持可替换；`FileTaskStore` 只是默认实现。
 4. **观测扩展**：`Telemetry`、`tracing`、事件流保持独立，不绑定具体后端。
 5. **不引入动态插件 ABI**：所有扩展仍是编译期 trait 组合。
 

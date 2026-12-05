@@ -8,7 +8,7 @@ use librqbit::{
 };
 use shaul_bt::{BtBackend, BtConfig, TorrentParser};
 use shaul_core::{
-    CoreConfig, DownloadBackend, DownloadEngine, Link, ParserRegistry, Router, SidecarStore,
+    CoreConfig, DownloadBackend, DownloadEngine, FileTaskStore, Link, ParserRegistry, Router,
     TaskOptions, TaskState, TaskStore, backend_arc, parser_arc,
 };
 
@@ -109,7 +109,7 @@ async fn downloads_a_local_torrent_from_a_local_peer() {
     let backends: Vec<Arc<dyn DownloadBackend>> =
         vec![backend_arc(BtBackend::new(&core, &bt).unwrap())];
     let router = Router::new(parsers, backends);
-    let store: Arc<dyn TaskStore> = Arc::new(SidecarStore::new(state_dir).unwrap());
+    let store: Arc<dyn TaskStore> = Arc::new(FileTaskStore::new(state_dir).unwrap());
     let engine = DownloadEngine::new(Arc::new(router), store, core.clone());
 
     let output_task = engine
@@ -228,7 +228,7 @@ async fn refuses_to_reuse_a_managed_torrent_in_a_different_folder() {
     let backends: Vec<Arc<dyn DownloadBackend>> =
         vec![backend_arc(BtBackend::new(&core, &bt).unwrap())];
     let router = Router::new(parsers, backends);
-    let store: Arc<dyn TaskStore> = Arc::new(SidecarStore::new(state_dir).unwrap());
+    let store: Arc<dyn TaskStore> = Arc::new(FileTaskStore::new(state_dir).unwrap());
     let engine = DownloadEngine::new(Arc::new(router), store, core.clone());
 
     let first = engine
@@ -362,7 +362,7 @@ async fn refuses_to_overwrite_existing_files_without_force() {
     let backends: Vec<Arc<dyn DownloadBackend>> =
         vec![backend_arc(BtBackend::new(&core, &bt).unwrap())];
     let router = Router::new(parsers, backends);
-    let store: Arc<dyn TaskStore> = Arc::new(SidecarStore::new(state_dir).unwrap());
+    let store: Arc<dyn TaskStore> = Arc::new(FileTaskStore::new(state_dir).unwrap());
     let engine = DownloadEngine::new(Arc::new(router), store, core.clone());
 
     let task = engine
@@ -466,7 +466,7 @@ async fn selects_files_from_a_multi_file_torrent() {
     let backends: Vec<Arc<dyn DownloadBackend>> =
         vec![backend_arc(BtBackend::new(&core, &bt).unwrap())];
     let router = Router::new(parsers, backends);
-    let store: Arc<dyn TaskStore> = Arc::new(SidecarStore::new(state_dir).unwrap());
+    let store: Arc<dyn TaskStore> = Arc::new(FileTaskStore::new(state_dir).unwrap());
     let engine = DownloadEngine::new(Arc::new(router), store, core.clone());
 
     let options = TaskOptions {
