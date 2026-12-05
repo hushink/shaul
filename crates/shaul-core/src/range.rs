@@ -196,5 +196,34 @@ mod tests {
             let total: u64 = chunks.iter().map(|chunk| chunk.end - chunk.start).sum();
             prop_assert_eq!(total, end - start);
         }
+
+        #[test]
+        fn missing_ranges_partition_the_file(
+            total in 1u64..1_000_000,
+            pairs in prop::collection::vec((0u64..1_000_000, 1u64..1_000_000), 0..20),
+        ) {
+            let completed: Vec<ByteRange> = pairs
+                .into_iter()
+                .filter_map(|(start, len)| {
+                    let start = start.min(total - 1);
+                    let end = start.saturating_add(len).min(total);
+                    ByteRange::new(start, end).ok()
+                })
+                .collect();
+            let merged = merge_ranges(completed);
+            let missing = missing_ranges(total, &merged);
+            let mut cursor = 0u64;
+            for range in &missing {
+                prop_assert!(range.start >= cursor);
+                prop_assert!(range.start < range.end);
+                prop_assert!(range.end <= total);
+                cursor = range.end;
+            }
+            let missing_bytes: u64 = missing
+                .iter()
+                .map(|range| range.end - range.start)
+                .sum();
+            prop_assert_eq!(completed_bytes(&merged) + missing_bytes, total);
+        }
     }
 }
