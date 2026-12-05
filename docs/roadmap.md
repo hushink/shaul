@@ -17,8 +17,11 @@
   [ADR 0035](adr/0035-kani-range-proofs.md)）。
 - DRM 明确不在支持范围（见
   [ADR 0036](adr/0036-drm-out-of-scope.md)）。
-- 下一开发线：DASH/HLS 低延迟分块（chunked CMAF 与 HLS parts）；HTTP 侧已
-  吸收 Prism 的工作窃取、自适应请求与学习型主机上限。
+- 低延迟分片取舍已记录：DASH 由 `availabilityTimeOffset` + 流式响应覆盖，
+  HLS 使用已完成分片录制（见
+  [ADR 0037](adr/0037-low-latency-segments.md)）。
+- 下一开发线：可选的 HLS part 级录制与 chunk 级调度；HTTP 侧已吸收 Prism 的
+  工作窃取、自适应请求与学习型主机上限。
 - 目标：在不破坏 1.0 兼容性的前提下，把 shaul 从“能下载”推进到“可长期运行、可嵌入、可扩展”的生产级下载引擎。
 
 ## 原则

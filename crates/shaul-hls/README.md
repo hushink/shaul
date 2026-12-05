@@ -62,7 +62,9 @@ backend is protocol-isolated: `shaul-core` does not depend on HLS.
 - Bounded live capture with `live_duration_secs` (`--live-duration`) or
   `live_segments` (`--live-segments`); the backend polls at the target
   duration, records new media sequence numbers, and stops at the limit or
-  `#EXT-X-ENDLIST`
+  `#EXT-X-ENDLIST`. Low-latency playlists are recorded from their completed
+  segments; `#EXT-X-PART`/`#EXT-X-PRELOAD-HINT` are ignored (see
+  [ADR 0037](../../docs/adr/0037-low-latency-segments.md))
 - Alternate audio renditions (`#EXT-X-MEDIA`) for VOD and bounded live captures
   with `--mux-audio` (or `TaskOptions::mux_audio`): the `DEFAULT`, then
   `AUTOSELECT`, then first rendition is downloaded and muxed with the video by

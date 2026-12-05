@@ -56,7 +56,9 @@ $ shaul download https://example.com/live/index.m3u8 --live-segments 300
   `--no-verify` 会禁用
 - 有界直播录制：`live_duration_secs`（`--live-duration`）或
   `live_segments`（`--live-segments`）；后端按 target duration 轮询，只录制
-  新的 media sequence，达到上限或出现 `#EXT-X-ENDLIST` 时停止
+  新的 media sequence，达到上限或出现 `#EXT-X-ENDLIST` 时停止。低延迟
+  playlist 使用已完成分片录制；`#EXT-X-PART`/`#EXT-X-PRELOAD-HINT` 会被忽略
+  （见 [ADR 0037](../../docs/adr/0037-low-latency-segments.md)）
 - 点播与有界直播的交替音轨（`#EXT-X-MEDIA`）配合 `--mux-audio`（或
   `TaskOptions::mux_audio`）：按 `DEFAULT`、`AUTOSELECT`、声明顺序选择音轨，
   并通过外部 `ffmpeg` 与视频混流（`SHAUL_FFMPEG` 可覆盖可执行文件路径）；
