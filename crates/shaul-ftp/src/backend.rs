@@ -454,6 +454,7 @@ async fn segmented_ftp_worker(
         .open(&part)
         .await
         .map_err(|error| SegmentError::Fatal(Error::Io(error)))?;
+    let mut control_stream: Option<AsyncRustlsFtpStream> = None;
     loop {
         if cancel.is_cancelled() || rest_failed.load(Ordering::SeqCst) {
             break;
@@ -486,19 +487,25 @@ async fn segmented_ftp_worker(
         let start = usize::try_from(chunk.start).map_err(|_| {
             SegmentError::Fatal(Error::Backend("FTP offset is too large".to_string()))
         })?;
-        let mut stream = connect_stream(
-            &request,
-            ca_certificate.as_deref(),
-            secure,
-            implicit,
-            &host,
-            port,
-        )
-        .await
-        .map_err(SegmentError::Fatal)?;
-        login_stream(&request, &mut stream)
+        if control_stream.is_none() {
+            let mut fresh = connect_stream(
+                &request,
+                ca_certificate.as_deref(),
+                secure,
+                implicit,
+                &host,
+                port,
+            )
             .await
             .map_err(SegmentError::Fatal)?;
+            login_stream(&request, &mut fresh)
+                .await
+                .map_err(SegmentError::Fatal)?;
+            control_stream = Some(fresh);
+        }
+        let stream = control_stream
+            .as_mut()
+            .expect("control connection was established");
         if start > 0 {
             stream
                 .resume_transfer(start)
@@ -563,11 +570,21 @@ async fn segmented_ftp_worker(
             progress.fetch_add(read as u64, Ordering::Relaxed);
             remaining -= read as u64;
         }
-        // The range is complete. Drop both connections instead of waiting for
-        // the transfer-complete reply: servers answer 226 when the range ended
-        // at EOF and 426 when the client intentionally stopped early.
-        drop(transfer);
-        drop(stream);
+        // The range is complete. Finish the transfer so the data connection is
+        // closed and the server's 226/426 reply is consumed before the next
+        // chunk reuses this control connection. A 426 is expected when the
+        // range stopped before EOF; both replies leave the connection usable.
+        let finished = tokio::time::timeout(request.options.timeout, transfer.finish()).await;
+        match finished {
+            Ok(Ok(())) => {}
+            Ok(Err(FtpError::UnexpectedResponse(response)))
+                if response.status == Status::TransferAborted => {}
+            _ => {
+                // A timed-out or broken `finish` may leave the reply unread;
+                // reconnect instead of desynchronising the next command.
+                control_stream = None;
+            }
+        }
         part_file
             .sync_all()
             .await
@@ -2297,6 +2314,7 @@ mod tests {
     struct RangeServerStats {
         active: std::sync::atomic::AtomicUsize,
         max_active: std::sync::atomic::AtomicUsize,
+        control_connections: std::sync::atomic::AtomicUsize,
         rest_offsets: std::sync::Mutex<Vec<u64>>,
     }
 
@@ -2305,6 +2323,7 @@ mod tests {
             Self {
                 active: std::sync::atomic::AtomicUsize::new(0),
                 max_active: std::sync::atomic::AtomicUsize::new(0),
+                control_connections: std::sync::atomic::AtomicUsize::new(0),
                 rest_offsets: std::sync::Mutex::new(Vec::new()),
             }
         }
@@ -2346,6 +2365,9 @@ mod tests {
         stats: Arc<RangeServerStats>,
         rest_mode: RestMode,
     ) {
+        stats
+            .control_connections
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let _ = socket.write_all(b"220 shaul-test ready\r\n").await;
         let mut control = BufReader::new(socket);
         let mut data_listener = None;
@@ -2543,6 +2565,23 @@ mod tests {
             offsets
                 .iter()
                 .all(|offset| *offset > 0 && *offset < body.len() as u64)
+        );
+    }
+
+    #[tokio::test]
+    async fn reuses_control_connections_across_chunks() {
+        use std::sync::atomic::Ordering;
+
+        let body = patterned_body(2 * 1024 * 1024);
+        let (contents, stats) =
+            run_range_download(body.clone(), RestMode::Supported, 4, 256 * 1024).await;
+        assert_eq!(contents, body);
+        let chunk_size = effective_segment_size(body.len() as u64, 256 * 1024, 4);
+        let chunks = split_range(ByteRange::new(0, body.len() as u64).unwrap(), chunk_size).len();
+        let controls = stats.control_connections.load(Ordering::SeqCst);
+        assert!(
+            controls <= 5,
+            "expected the probe plus four workers to reuse control connections, saw {controls} for {chunks} chunks"
         );
     }
 

@@ -22,11 +22,14 @@ FTP 的范围下载依赖 `REST <offset>` + `RETR`，且每个并发数据传输
 有效分块大小沿用 HTTP 的规则：`min(segment_size, total / (4 × connections))`，
 下限 64 KiB。每个 worker：
 
-1. 独立建立控制连接，登录并切换到二进制模式；
+1. 首次领取 chunk 时建立控制连接，登录并切换到二进制模式；后续 chunk 复用
+   该控制连接，每个 chunk 仍使用独立的数据连接；
 2. 对起点大于 0 的 chunk 调用 `REST`，随后 `RETR`；
 3. 只读取该 chunk 的字节数，定位写入 `.part`；
-4. `sync_all` 后在检查点锁内把该区间写入 resume manifest；
-5. 关闭数据和控制连接，不等待 `226/426`——不同服务器对提前结束的回复不同。
+4. 读取完成后调用 `TransferStream::finish` 关闭数据连接并消费服务器的
+   `226`（到达 EOF）或 `426`（提前结束）；`finish` 超时或连接出错时丢弃
+   控制连接，下一个 chunk 重新连接；
+5. `sync_all` 后在检查点锁内把该区间写入 resume manifest。
 
 续传读取 `FileResume.completed` 的任意区间：多连接任务只调度缺失 chunk；
 单流回退路径只使用从 0 开始的连续前缀并截断其后的数据。
@@ -43,7 +46,9 @@ checkpoint，下一次运行继续缺失区间。
 - FTP 无法校验“服务器是否真的从 offset 开始发送”。依赖 `FEAT` 广告
   `REST STREAM`；若服务器错误地忽略 REST，只有已知 checksum 的最终校验能
   发现。此限制来自协议本身。
-- 每个 chunk 一次控制连接登录；chunk 较大（≥64 KiB，通常数百 KiB 以上），
-  相比数据传输开销可接受。后续可复用控制连接或改为有界 slice。
+- 每个 worker 的控制连接跨 chunk 复用，只登录一次；`426` 是提前结束的正常
+  回复，不会导致重连。数据连接仍按 chunk 建立，这是 FTP 协议的限制。
+- 如果服务器在 `426` 后关闭控制连接，或 `finish` 超时，worker 会重连而不是
+  让后续 chunk 失败。
 - 限速器在任务内共享，`--limit` 仍是所有 worker 的聚合上限；校验 finalizer
   与内容缓存不变。
