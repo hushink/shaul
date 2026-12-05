@@ -66,7 +66,7 @@ pub use backend::{
     ResumeCheckpoint,
 };
 pub use blocking::BlockingEngine;
-pub use cache::{CachePruneReport, CacheStats, ContentCache};
+pub use cache::{CachePruneReport, CacheStats, ContentCache, KeyedEntry};
 pub use checksum::{Checksum, ChecksumAlgorithm, compute_file_checksum};
 pub use config::{
     CoreConfig, CoreConfigBuilder, DownloadConfig, DownloadConfigBuilder, NetworkConfig,

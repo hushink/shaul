@@ -114,6 +114,10 @@ $ shaul download https://example.com/video/manifest.mpd --thumbnails
 - 通过共享 HTTP 后端并发下载分片，代理、认证、超时、重试、限速和连接预算
   都生效
 - 点播分片级续传：暂停或失败后复用已完成分片文件（动态录制不可续传）
+- 启用 `download.content_cache` 时，点播输出按清单指纹、选中的 Representation、
+  分片数量、remux/转码模式与 shaul 版本写入源键控输出缓存；再次下载同一清单
+  时直接复用校验过的输出，不再抓取分片。`--no-verify` 会禁用；请求
+  `--subtitles` 或 `--thumbnails` 的任务不经过该缓存
 - 可选的点播与有界直播交替音轨混流：`--mux-audio`（或
   `TaskOptions::mux_audio`）会把最佳音频 AdaptationSet 下载到独立的可续传
   临时目录，并通过外部 `ffmpeg` 与视频混流（`SHAUL_FFMPEG` 可覆盖可执行文件
@@ -146,7 +150,6 @@ $ shaul download https://example.com/video/manifest.mpd --thumbnails
 - 低延迟分块传输（chunked CMAF）；`availabilityTimeOffset`、从 DVR 窗口起点
   录制与 Period 转码已支持
 - DRM（`ContentProtection`、CENC）
-- 最终输出的内容寻址缓存
 
 输出扩展名：WebM Representation 为 `.webm`，其余为 `.mp4`。`--output` 优先。
 

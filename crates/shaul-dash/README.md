@@ -129,6 +129,12 @@ backend is protocol-isolated: `shaul-core` does not depend on DASH.
   authentication, timeouts, retries, rate limits and connection budgets apply
 - Segment-level VOD resume: completed segment files are reused after a pause or
   failure (dynamic captures are not resumable)
+- Source-keyed output cache for VOD when `download.content_cache` is enabled:
+  the assembled output is stored against the manifest fingerprint, selected
+  representation, segment counts, remux/transcode mode and shaul version. A
+  later download of the same manifest reuses the verified output without
+  fetching segments. `--no-verify` disables it, and tasks requesting
+  `--subtitles` or `--thumbnails` bypass it
 - Optional alternate-audio muxing for VOD and bounded live captures with
   `--mux-audio` (or `TaskOptions::mux_audio`): the best audio AdaptationSet is
   downloaded into a second resumable temp directory and muxed with the video
@@ -168,7 +174,6 @@ roadmap:
 - Low-latency chunked delivery (chunked CMAF); `availabilityTimeOffset`,
   DVR-window start selection and Period transcoding are supported
 - DRM (`ContentProtection`, CENC)
-- Content-addressed cache for the final output
 
 The output extension is `.webm` for WebM representations, otherwise `.mp4`.
 `--output` overrides it.

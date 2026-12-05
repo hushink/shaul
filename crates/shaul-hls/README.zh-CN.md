@@ -51,6 +51,9 @@ $ shaul download https://example.com/live/index.m3u8 --live-segments 300
 - 通过共享 HTTP 后端并发下载分片，因此代理、认证、超时、重试、限速和连接预算
   都生效
 - 点播分片级续传：暂停或失败后复用已完成的分片文件
+- 启用 `download.content_cache` 时，点播输出按视频/音频 playlist 指纹写入源键控
+  输出缓存；再次下载同一 playlist 时直接复用校验过的 `.ts`/`.mp4`。
+  `--no-verify` 会禁用
 - 有界直播录制：`live_duration_secs`（`--live-duration`）或
   `live_segments`（`--live-segments`）；后端按 target duration 轮询，只录制
   新的 media sequence，达到上限或出现 `#EXT-X-ENDLIST` 时停止
@@ -66,7 +69,6 @@ $ shaul download https://example.com/live/index.m3u8 --live-segments 300
 - 无限直播录制（必须提供时长或分片上限）
 - 直播续传（每次运行从当前窗口重新开始）
 - DASH（请使用独立的 `shaul-dash` crate）
-- 最终输出的内容寻址缓存
 - `--mirror`（HLS 任务会忽略）
 
 输出扩展名：有 init map 时为 `.mp4`，否则为 `.ts`；`--output` 优先。

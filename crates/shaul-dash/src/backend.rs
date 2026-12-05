@@ -8,9 +8,10 @@ use async_trait::async_trait;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use shaul_core::{
-    BackendCapabilities, ByteRange, Checksum, DownloadBackend, DownloadOutcome, DownloadRequest,
-    Error, EventKind, EventSink, FileOutcome, FileResume, ResolvedOptions, Resource, ResourceFile,
-    ResourceKind, Result, VerifyMode, ensure_free_space, part_path, sanitize_file_name,
+    BackendCapabilities, ByteRange, Checksum, ContentCache, DownloadBackend, DownloadOutcome,
+    DownloadRequest, Error, EventKind, EventSink, FileOutcome, FileResume, ResolvedOptions,
+    Resource, ResourceFile, ResourceKind, Result, VerifyMode, ensure_free_space, metrics,
+    part_path, sanitize_file_name,
 };
 use shaul_http::HttpBackend;
 use shaul_http::segment::{
@@ -767,6 +768,12 @@ struct ResumeState {
     period_audio_segment_counts: Vec<usize>,
 }
 
+/// Source-addressed key for the assembled DASH output.
+fn keyed_cache_key(state: &ResumeState, transcode: bool) -> String {
+    let state = serde_json::to_string(state).unwrap_or_default();
+    format!("dash:v1:{}:{transcode}:{state}", env!("CARGO_PKG_VERSION"))
+}
+
 #[async_trait]
 impl DownloadBackend for DashBackend {
     fn name(&self) -> &'static str {
@@ -1060,6 +1067,66 @@ impl DownloadBackend for DashBackend {
                 remove_dir_all_if_exists(audio_temp_dir).await?;
             }
         }
+        let cache_key = (request.options.content_cache
+            && request.options.verify != VerifyMode::Disabled
+            && !request.options.subtitles
+            && !request.options.thumbnails)
+            .then(|| keyed_cache_key(&current_state, request.options.transcode_periods));
+        if !can_resume && let Some(key) = &cache_key {
+            match ContentCache::new(&request.options.content_cache_dir) {
+                Ok(cache) => match cache.lookup_keyed(key).await {
+                    Ok(Some(entry)) => {
+                        match cache
+                            .materialize(&entry.path, &final_path, entry.size)
+                            .await
+                        {
+                            Ok(()) => {
+                                request
+                                    .events
+                                    .telemetry()
+                                    .counter(metrics::CACHE_HITS, 1, &[]);
+                                request.events.telemetry().counter(
+                                    metrics::CACHE_BYTES,
+                                    entry.size,
+                                    &[],
+                                );
+                                request.events.emit(EventKind::FileStarted {
+                                    task_id: request.task_id,
+                                    file: relative.clone(),
+                                    total_bytes: Some(entry.size),
+                                });
+                                request.events.emit(EventKind::Progress {
+                                    task_id: request.task_id,
+                                    file: relative.clone(),
+                                    downloaded_bytes: entry.size,
+                                    total_bytes: Some(entry.size),
+                                });
+                                return Ok(DownloadOutcome::Completed(vec![FileOutcome::new(
+                                    final_path,
+                                    relative,
+                                    entry.size,
+                                    Some(entry.checksum),
+                                    true,
+                                )]));
+                            }
+                            Err(error) => tracing::debug!(
+                                path = %entry.path.display(),
+                                %error,
+                                "could not materialize a cached DASH output"
+                            ),
+                        }
+                    }
+                    Ok(None) => request
+                        .events
+                        .telemetry()
+                        .counter(metrics::CACHE_MISSES, 1, &[]),
+                    Err(error) => {
+                        tracing::debug!(%error, "could not read the DASH output cache")
+                    }
+                },
+                Err(error) => tracing::debug!(%error, "could not open the DASH output cache"),
+            }
+        }
         create_dir_all(&temp_dir).await?;
         if let Some(audio_temp_dir) = &audio_temp_dir {
             create_dir_all(audio_temp_dir).await?;
@@ -1341,6 +1408,22 @@ impl DownloadBackend for DashBackend {
             downloaded_bytes: written,
             total_bytes: Some(written),
         });
+        if let Some(key) = &cache_key {
+            match ContentCache::new(&request.options.content_cache_dir) {
+                Ok(cache) => match cache.insert_keyed(key, &final_path).await {
+                    Ok(_) => request
+                        .events
+                        .telemetry()
+                        .counter(metrics::CACHE_INSERTS, 1, &[]),
+                    Err(error) => tracing::debug!(
+                        path = %final_path.display(),
+                        %error,
+                        "could not cache the DASH output"
+                    ),
+                },
+                Err(error) => tracing::debug!(%error, "could not open the DASH output cache"),
+            }
+        }
         let mut outcomes = Vec::with_capacity(1 + subtitle_outcomes.len());
         outcomes.push(FileOutcome::new(
             final_path, relative, written, checksum, false,
@@ -2917,6 +3000,122 @@ mod tests {
         })
         .await;
         assert_eq!(bytes, b"S11");
+    }
+
+    #[tokio::test]
+    async fn caches_and_reuses_the_assembled_dash_output() {
+        struct CountingTelemetry {
+            hits: AtomicU64,
+            inserts: AtomicU64,
+        }
+
+        impl shaul_core::Telemetry for CountingTelemetry {
+            fn counter(&self, name: &str, value: u64, _labels: &[(&str, &str)]) {
+                match name {
+                    metrics::CACHE_HITS => {
+                        self.hits.fetch_add(value, Ordering::Relaxed);
+                    }
+                    metrics::CACHE_INSERTS => {
+                        self.inserts.fetch_add(value, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        fn media_request(
+            origin: &str,
+            destination: &Path,
+            config: &CoreConfig,
+            task_options: TaskOptions,
+            events: EventSink,
+        ) -> DownloadRequest {
+            let metadata = BTreeMap::from([(ORIGIN_KEY.to_string(), origin.to_string())]);
+            let file = ResourceFile {
+                path: "out".to_string(),
+                url: format!("{origin}/manifest.mpd").parse().unwrap(),
+                size: None,
+                checksum: None,
+                headers: Vec::new(),
+                metadata: metadata.clone(),
+                use_response_filename: false,
+            };
+            let resource = Resource {
+                kind: ResourceKind::Custom {
+                    protocol: DASH_PROTOCOL.to_string(),
+                },
+                name: "out".to_string(),
+                files: vec![file],
+                request: Default::default(),
+                checksum: None,
+                revision: None,
+                metadata,
+            };
+            let options = config.resolve(destination, &task_options).unwrap();
+            DownloadRequest {
+                task_id: TaskId::nil(),
+                resource,
+                destination: destination.to_path_buf(),
+                options,
+                resume: None,
+                cancel: CancellationToken::new(),
+                events,
+                checkpoint: Arc::new(NoopCheckpoint),
+            }
+        }
+
+        let (origin, server) = spawn_media_server().await;
+        let state = tempfile::tempdir().unwrap();
+        let mut config = CoreConfig::default();
+        config.download.content_cache_dir = Some(state.path().join("cache"));
+        let backend = DashBackend::new(
+            Arc::new(DashClient::new(&config).unwrap()),
+            HttpBackend::new(&config).unwrap(),
+        );
+        let telemetry = Arc::new(CountingTelemetry {
+            hits: AtomicU64::new(0),
+            inserts: AtomicU64::new(0),
+        });
+        let events = EventSink::default().with_telemetry(telemetry.clone());
+        let task_options = TaskOptions {
+            content_cache: Some(true),
+            ..TaskOptions::default()
+        };
+
+        let first_destination = tempfile::tempdir().unwrap();
+        let first = backend
+            .download(media_request(
+                &origin,
+                first_destination.path(),
+                &config,
+                task_options.clone(),
+                events.clone(),
+            ))
+            .await
+            .unwrap();
+        let DownloadOutcome::Completed(first_files) = first else {
+            panic!("expected a completed download");
+        };
+        assert_eq!(std::fs::read(&first_files[0].path).unwrap(), b"VINITV0V1");
+        assert_eq!(telemetry.inserts.load(Ordering::Relaxed), 1);
+
+        let second_destination = tempfile::tempdir().unwrap();
+        let second = backend
+            .download(media_request(
+                &origin,
+                second_destination.path(),
+                &config,
+                task_options,
+                events,
+            ))
+            .await
+            .unwrap();
+        let DownloadOutcome::Completed(second_files) = second else {
+            panic!("expected a completed download");
+        };
+        assert_eq!(std::fs::read(&second_files[0].path).unwrap(), b"VINITV0V1");
+        assert_eq!(telemetry.hits.load(Ordering::Relaxed), 1);
+        server.abort();
     }
 
     #[tokio::test]

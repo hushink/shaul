@@ -55,6 +55,10 @@ backend is protocol-isolated: `shaul-core` does not depend on HLS.
   authentication, timeouts, retries, rate limits and connection budgets apply
 - Segment-level resume for VOD: completed segment files are reused after a
   pause or failure
+- Source-keyed output cache for VOD when `download.content_cache` is enabled:
+  the assembled `.ts`/`.mp4` is stored against the media and audio playlist
+  fingerprints and reused by a later download of the same playlists.
+  `--no-verify` disables it
 - Bounded live capture with `live_duration_secs` (`--live-duration`) or
   `live_segments` (`--live-segments`); the backend polls at the target
   duration, records new media sequence numbers, and stops at the limit or
@@ -73,7 +77,6 @@ Not supported yet:
 - Unbounded live capture (a duration or segment limit is required)
 - Live resume (a new run starts from the current window)
 - DASH (use the separate `shaul-dash` crate)
-- Content-addressed cache for the final output
 - `--mirror` (ignored for HLS tasks)
 
 The output extension is `.mp4` when the playlist has an init map, otherwise

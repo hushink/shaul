@@ -1,17 +1,18 @@
 //! Content-addressed cache for verified downloads.
 //!
-//! The cache is opt-in and only used when both a checksum and a size are
-//! known. Entries are keyed by `<algorithm>/<hex>` and can be hardlinked or
-//! copied into a task destination. A cache hit is verified again before it is
-//! used, so a corrupted cache entry cannot silently satisfy a download.
+//! The cache is opt-in. Checksum entries live under `<algorithm>/<hex>` and
+//! source-keyed assembled outputs live under `index/`; both can be hardlinked
+//! or copied into a task destination. A cache hit is verified again before it
+//! is used, so a corrupted entry cannot silently satisfy a download.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::checksum::{Checksum, compute_file_checksum};
+use crate::checksum::{Checksum, ChecksumAlgorithm, compute_file_checksum};
 use crate::error::{Error, Result};
 
 /// A content-addressed cache rooted at a directory.
@@ -30,6 +31,21 @@ pub struct CacheStats {
     /// Number of incomplete temporary files left behind by an interrupted
     /// insertion.
     pub temp_files: u64,
+}
+
+/// A source-keyed cache entry.
+///
+/// The key is an opaque fingerprint of the source (for example a manifest or
+/// playlist digest), while `checksum` and `size` describe the cached output.
+/// `lookup_keyed` re-hashes the file before returning it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyedEntry {
+    /// Path of the cached output file.
+    pub path: PathBuf,
+    /// SHA-256 of the cached output.
+    pub checksum: Checksum,
+    /// Size of the cached output in bytes.
+    pub size: u64,
 }
 
 /// Result of pruning a content cache by age and/or total size.
@@ -141,6 +157,120 @@ impl ContentCache {
         }
     }
 
+    /// Inserts an assembled output under an opaque source key.
+    ///
+    /// Entries live under `<root>/index/<key-prefix>/<key-hash>.<sha256>` so
+    /// maintenance commands see them as normal entries; the output checksum in
+    /// the file name lets [`ContentCache::lookup_keyed`] verify the bytes.
+    pub async fn insert_keyed(&self, key: &str, source: &Path) -> Result<KeyedEntry> {
+        let source_metadata = tokio::fs::metadata(source).await?;
+        if !source_metadata.is_file() {
+            return Err(Error::Config(format!(
+                "keyed cache source {} is not a file",
+                source.display()
+            )));
+        }
+        let size = source_metadata.len();
+        let checksum =
+            compute_file_checksum(source.to_path_buf(), ChecksumAlgorithm::Sha256).await?;
+        let key_hash = key_hash(key);
+        let target = self.keyed_path(&key_hash, &checksum);
+        match tokio::fs::metadata(&target).await {
+            Ok(metadata) if metadata.is_file() && metadata.len() == size => {
+                return Ok(KeyedEntry {
+                    path: target,
+                    checksum,
+                    size,
+                });
+            }
+            Ok(_) => {
+                let _ = tokio::fs::remove_file(&target).await;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Error::Io(error)),
+        }
+        if let Some(parent) = target.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let temp = self.root.join(format!(".tmp-{}", Uuid::new_v4()));
+        if tokio::fs::hard_link(source, &temp).await.is_err() {
+            tokio::fs::copy(source, &temp).await?;
+        }
+        match tokio::fs::rename(&temp, &target).await {
+            Ok(()) => {}
+            Err(_) => {
+                let _ = tokio::fs::remove_file(&temp).await;
+                if let Ok(metadata) = tokio::fs::metadata(&target).await
+                    && metadata.is_file()
+                    && metadata.len() == size
+                {
+                    return Ok(KeyedEntry {
+                        path: target,
+                        checksum,
+                        size,
+                    });
+                }
+                return Err(Error::Io(std::io::Error::other(format!(
+                    "could not publish keyed cache entry {}",
+                    target.display()
+                ))));
+            }
+        }
+        Ok(KeyedEntry {
+            path: target,
+            checksum,
+            size,
+        })
+    }
+
+    /// Looks up a source keyed entry and verifies the cached bytes.
+    ///
+    /// Corrupt entries are removed and reported as a miss.
+    pub async fn lookup_keyed(&self, key: &str) -> Result<Option<KeyedEntry>> {
+        let key_hash = key_hash(key);
+        let dir = self.root.join("index").join(&key_hash[..2]);
+        let mut entries = match tokio::fs::read_dir(&dir).await {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(Error::Io(error)),
+        };
+        let prefix = format!("{key_hash}.");
+        while let Some(entry) = entries.next_entry().await? {
+            if !entry.file_type().await?.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let Some(hex) = name.strip_prefix(&prefix) else {
+                continue;
+            };
+            let Ok(checksum) = Checksum::new(ChecksumAlgorithm::Sha256, hex) else {
+                continue;
+            };
+            let path = entry.path();
+            let metadata = tokio::fs::metadata(&path).await?;
+            let actual = compute_file_checksum(path.clone(), ChecksumAlgorithm::Sha256).await?;
+            if checksum.matches(&actual) {
+                return Ok(Some(KeyedEntry {
+                    path,
+                    checksum,
+                    size: metadata.len(),
+                }));
+            }
+            let _ = tokio::fs::remove_file(&path).await;
+        }
+        Ok(None)
+    }
+
+    fn keyed_path(&self, key_hash: &str, checksum: &Checksum) -> PathBuf {
+        self.root
+            .join("index")
+            .join(&key_hash[..2])
+            .join(format!("{key_hash}.{}", checksum.hex))
+    }
+
     /// Hardlinks or copies a cached file to `destination`. The caller is
     /// responsible for applying overwrite/rename conflict policy first.
     pub async fn materialize(&self, cached: &Path, destination: &Path, size: u64) -> Result<()> {
@@ -240,6 +370,10 @@ impl ContentCache {
 
 const CACHE_ALGORITHM_DIRS: &[&str] = &["sha256", "sha512", "sha1", "md5"];
 
+fn key_hash(key: &str) -> String {
+    hex::encode(Sha256::digest(key.as_bytes()))
+}
+
 /// Refuse destructive maintenance on a directory that does not look like a
 /// content cache. The root must be empty or contain only algorithm
 /// directories and temporary files written by [`ContentCache::insert`].
@@ -254,7 +388,8 @@ fn ensure_cache_layout(root: &Path) -> Result<()> {
         let file_type = entry.file_type()?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        let known_dir = file_type.is_dir() && CACHE_ALGORITHM_DIRS.contains(&name.as_ref());
+        let known_dir = file_type.is_dir()
+            && (CACHE_ALGORITHM_DIRS.contains(&name.as_ref()) || name == "index");
         let temp_file = file_type.is_file() && name.starts_with(".tmp-");
         if !known_dir && !temp_file {
             return Err(Error::Config(format!(
@@ -572,6 +707,77 @@ mod tests {
         let empty = tempfile::tempdir().unwrap();
         let empty_cache = ContentCache::new(empty.path()).unwrap();
         assert_eq!(empty_cache.clear().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn keyed_entries_are_stored_and_verified() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("assembled.mp4");
+        let data = b"assembled dash output";
+        tokio::fs::write(&source, data).await.unwrap();
+        let cache = ContentCache::new(dir.path().join("cache")).unwrap();
+
+        let inserted = cache
+            .insert_keyed("dash:v1:manifest-sha", &source)
+            .await
+            .unwrap();
+        assert_eq!(inserted.size, data.len() as u64);
+        assert!(inserted.path.is_file());
+
+        let found = cache
+            .lookup_keyed("dash:v1:manifest-sha")
+            .await
+            .unwrap()
+            .expect("keyed entry must be found");
+        assert_eq!(found.checksum, inserted.checksum);
+        assert_eq!(found.path, inserted.path);
+        assert!(
+            cache
+                .lookup_keyed("dash:v1:other-manifest")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn corrupted_keyed_entries_are_removed_on_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("assembled.mp4");
+        let data = b"good output";
+        tokio::fs::write(&source, data).await.unwrap();
+        let cache = ContentCache::new(dir.path().join("cache")).unwrap();
+        let inserted = cache
+            .insert_keyed("hls:v1:playlist", &source)
+            .await
+            .unwrap();
+        tokio::fs::write(&inserted.path, b"bad output")
+            .await
+            .unwrap();
+
+        assert!(
+            cache
+                .lookup_keyed("hls:v1:playlist")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(!inserted.path.exists());
+    }
+
+    #[tokio::test]
+    async fn keyed_entries_count_toward_stats_and_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("assembled.mp4");
+        tokio::fs::write(&source, b"output").await.unwrap();
+        let cache = ContentCache::new(dir.path().join("cache")).unwrap();
+        cache.insert_keyed("key", &source).await.unwrap();
+
+        let stats = cache.stats().await.unwrap();
+        assert_eq!(stats.entries, 1);
+        assert_eq!(stats.bytes, 6);
+        assert_eq!(cache.clear().await.unwrap(), 6);
+        assert!(cache.lookup_keyed("key").await.unwrap().is_none());
     }
 
     #[tokio::test]
