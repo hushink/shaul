@@ -55,7 +55,7 @@
 builder、`RequestOptions`、`Auth`、`Header`、
 `FtpBackend`/`FtpParser`（启用 `ftp` 时）、
 `EventKind`/`DownloadEvent`/`EventSink`、`Checksum`/`ChecksumAlgorithm`、
-`Error`/`Result`、`TaskStore`/`SidecarStore`、`Finalizer` 管线、
+`Error`/`Result`、`TaskStore`/`FileTaskStore`、`Finalizer` 管线、
 `Telemetry`/`NoopTelemetry`/`metrics`、`ContentCache`/`CacheStats`/
 `CachePruneReport`、`ensure_free_space`。
 
@@ -85,7 +85,7 @@ semver 保护，但额外约定：
 sidecar 的**语义**仍受保护：`TASK_SCHEMA_VERSION = 1`、`TaskResume.version = 1`
 在 1.x 内保持可读；新增字段必须带 `#[serde(default)]`，未知字段按 serde
 默认策略忽略。删除或重命名字段需要提供迁移逻辑，不能静默丢任务。
-`SidecarStore` 把 resume 清单存放在独立的 `<task-id>.resume.json`，任务 JSON
+`FileTaskStore` 把 resume 清单存放在独立的 `<task-id>.resume.json`，任务 JSON
 不再内联 `resume`；旧的内联清单在下次保存时迁移，两者都保持 schema version 1。
 
 例外（3.0）：Hub 与 BitTorrent 的 `ResourceKind` 专属变体已移除，旧 sidecar

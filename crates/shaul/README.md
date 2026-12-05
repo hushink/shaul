@@ -292,7 +292,7 @@ fn main() -> shaul::Result<()> {
 ## Persistent queue, pause/resume and cancellation
 
 Tasks are persisted by a `TaskStore`. The default is JSON sidecars
-(`FileTaskStore`, historically `SidecarStore`); enabling the `sqlite` feature
+(`FileTaskStore`); enabling the `sqlite` feature
 exposes `SqliteTaskStore` for a single-database queue. Both stores deduplicate
 active tasks by canonical link + destination, and every running task already
 holding a cross-process lock cannot be started a second time. `requeue_stale`

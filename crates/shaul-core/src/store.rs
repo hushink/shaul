@@ -108,17 +108,11 @@ pub trait TaskStore: Send + Sync {
 /// One JSON sidecar per task under a state directory. Writes are atomic
 /// (temp file + rename) and serialized by a cross-process lock file.
 #[derive(Clone, Debug)]
-pub struct SidecarStore {
+pub struct FileTaskStore {
     root: PathBuf,
 }
 
-/// Preferred name for [`SidecarStore`], the JSON-file-backed [`TaskStore`].
-///
-/// The struct keeps its historical name until the next major release to avoid
-/// a source-breaking rename; new code should use this alias.
-pub type FileTaskStore = SidecarStore;
-
-impl SidecarStore {
+impl FileTaskStore {
     /// Creates a store rooted at `root`, creating the directory if it does not
     /// exist yet. On Unix the directory is restricted to mode 0700 because
     /// sidecars can contain credentials and request bodies.
@@ -401,7 +395,7 @@ struct RunLock {
 }
 
 #[async_trait]
-impl TaskStore for SidecarStore {
+impl TaskStore for FileTaskStore {
     async fn save(&self, task: &Task) -> Result<()> {
         let store = self.clone();
         let task = task.clone();
@@ -521,7 +515,7 @@ mod tests {
     #[tokio::test]
     async fn resume_is_stored_in_a_separate_file() {
         let dir = tempfile::tempdir().unwrap();
-        let store = SidecarStore::new(dir.path()).unwrap();
+        let store = FileTaskStore::new(dir.path()).unwrap();
         let mut task = Task::new(
             Link::new("https://example.com/file").unwrap(),
             dir.path().to_path_buf(),
@@ -546,7 +540,7 @@ mod tests {
     #[tokio::test]
     async fn quarantines_unreadable_legacy_task_sidecars() {
         let dir = tempfile::tempdir().unwrap();
-        let store = SidecarStore::new(dir.path()).unwrap();
+        let store = FileTaskStore::new(dir.path()).unwrap();
         let mut task = Task::new(
             Link::new("hf://org/repo").unwrap(),
             dir.path().to_path_buf(),
@@ -586,7 +580,7 @@ mod tests {
     #[tokio::test]
     async fn resume_checkpoints_do_not_rewrite_task_metadata() {
         let dir = tempfile::tempdir().unwrap();
-        let store = SidecarStore::new(dir.path()).unwrap();
+        let store = FileTaskStore::new(dir.path()).unwrap();
         let task = Task::new(
             Link::new("https://example.com/file").unwrap(),
             dir.path().to_path_buf(),
@@ -608,7 +602,7 @@ mod tests {
     #[tokio::test]
     async fn clearing_a_resume_removes_the_separate_file() {
         let dir = tempfile::tempdir().unwrap();
-        let store = SidecarStore::new(dir.path()).unwrap();
+        let store = FileTaskStore::new(dir.path()).unwrap();
         let task = Task::new(
             Link::new("https://example.com/file").unwrap(),
             dir.path().to_path_buf(),
@@ -630,7 +624,7 @@ mod tests {
     #[tokio::test]
     async fn legacy_inline_resume_is_migrated_on_save() {
         let dir = tempfile::tempdir().unwrap();
-        let store = SidecarStore::new(dir.path()).unwrap();
+        let store = FileTaskStore::new(dir.path()).unwrap();
         let mut task = Task::new(
             Link::new("https://example.com/file").unwrap(),
             dir.path().to_path_buf(),
@@ -658,7 +652,7 @@ mod tests {
     #[test]
     fn sidecar_store_supports_run_locks() {
         let dir = tempfile::tempdir().unwrap();
-        let store = SidecarStore::new(dir.path()).unwrap();
+        let store = FileTaskStore::new(dir.path()).unwrap();
         assert!(store.supports_run_locks());
     }
 
@@ -669,7 +663,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("state");
-        let store = SidecarStore::new(&root).unwrap();
+        let store = FileTaskStore::new(&root).unwrap();
         let mode = std::fs::metadata(&root).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
 
@@ -687,7 +681,7 @@ mod tests {
     #[tokio::test]
     async fn saves_loads_and_updates() {
         let dir = tempfile::tempdir().unwrap();
-        let store = SidecarStore::new(dir.path()).unwrap();
+        let store = FileTaskStore::new(dir.path()).unwrap();
         let task = Task::new(
             Link::new("https://example.com/file").unwrap(),
             dir.path().to_path_buf(),
@@ -714,7 +708,7 @@ mod tests {
     #[tokio::test]
     async fn a_stale_temp_file_does_not_block_saving() {
         let dir = tempfile::tempdir().unwrap();
-        let store = SidecarStore::new(dir.path()).unwrap();
+        let store = FileTaskStore::new(dir.path()).unwrap();
         let task = Task::new(
             Link::new("https://example.com/file").unwrap(),
             dir.path().to_path_buf(),
@@ -729,7 +723,7 @@ mod tests {
     #[tokio::test]
     async fn overwriting_a_sidecar_leaves_no_temp_files() {
         let dir = tempfile::tempdir().unwrap();
-        let store = SidecarStore::new(dir.path()).unwrap();
+        let store = FileTaskStore::new(dir.path()).unwrap();
         let mut task = Task::new(
             Link::new("https://example.com/file").unwrap(),
             dir.path().to_path_buf(),
@@ -751,7 +745,7 @@ mod tests {
     #[tokio::test]
     async fn unique_insert_returns_an_active_duplicate() {
         let dir = tempfile::tempdir().unwrap();
-        let store = SidecarStore::new(dir.path()).unwrap();
+        let store = FileTaskStore::new(dir.path()).unwrap();
         let first = Task::new(
             Link::new("https://example.com/file").unwrap(),
             dir.path().to_path_buf(),
@@ -781,7 +775,7 @@ mod tests {
     #[tokio::test]
     async fn listing_skips_corrupt_sidecars() {
         let dir = tempfile::tempdir().unwrap();
-        let store = SidecarStore::new(dir.path()).unwrap();
+        let store = FileTaskStore::new(dir.path()).unwrap();
         let task = Task::new(
             Link::new("https://example.com/file").unwrap(),
             dir.path().to_path_buf(),

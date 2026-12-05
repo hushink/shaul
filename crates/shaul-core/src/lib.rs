@@ -94,7 +94,7 @@ pub use resource::{Resource, ResourceFile, ResourceKind};
 pub use router::{RoutedResource, Router, backend_arc, parser_arc};
 #[cfg(feature = "sqlite")]
 pub use store::sqlite::SqliteTaskStore;
-pub use store::{FileTaskStore, RunLockGuard, SidecarStore, TaskStore, TaskUpdate};
+pub use store::{FileTaskStore, RunLockGuard, TaskStore, TaskUpdate};
 pub use task::{
     FileItem, FileResume, FileState, Task, TaskId, TaskOptions, TaskResume, TaskState, Validator,
     VerifyMode, destination_file, part_path,

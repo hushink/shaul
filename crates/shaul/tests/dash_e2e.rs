@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use shaul::{Config, DownloadEngine, Link, SidecarStore, TaskOptions, TaskState};
+use shaul::{Config, DownloadEngine, FileTaskStore, Link, TaskOptions, TaskState};
 use shaul_testserver::{DashVod, TestServer, pattern_range};
 
 #[test]
@@ -35,7 +35,7 @@ async fn testserver_dash_fixture_downloads_through_the_engine() {
     let dir = tempfile::tempdir().unwrap();
     let config = Config::default();
     let router = shaul::default_router(&config).unwrap();
-    let store = Arc::new(SidecarStore::new(dir.path().join("state")).unwrap());
+    let store = Arc::new(FileTaskStore::new(dir.path().join("state")).unwrap());
     let engine = DownloadEngine::new(Arc::new(router), store, config.core);
     let task = engine
         .add(
