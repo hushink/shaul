@@ -6,9 +6,10 @@
 - 已完成线：1.5 流媒体加固（交替音轨/转封装）与 DASH 多 Period/直播均已
   交付；本地 Xet CAS fixture 已补齐。DASH 专属后续见
   [shaul-dash README](../crates/shaul-dash/README.zh-CN.md#todo--future-work)。
-- 下一开发线：NTLM（单独评估）、MCP/本地 IPC 等；HTTP 侧已吸收 Prism 的工作
-  窃取、自适应请求与学习型主机上限；GCRA 层级限速已在 HTTP/FTP/ED2K 交付
-  （见 [ADR 0029](adr/0029-hierarchical-gcra-rate-limiting.md)）。
+- 下一开发线：MCP/本地 IPC 等；HTTP 侧已吸收 Prism 的工作窃取、自适应请求与
+  学习型主机上限；GCRA 层级限速已在 HTTP/FTP/ED2K 交付（见
+  [ADR 0029](adr/0029-hierarchical-gcra-rate-limiting.md)）；NTLM 经评估暂不
+  实现（见 [ADR 0031](adr/0031-ntlm-evaluation.md)）。
 - 目标：在不破坏 1.0 兼容性的前提下，把 shaul 从“能下载”推进到“可长期运行、可嵌入、可扩展”的生产级下载引擎。
 
 ## 原则
@@ -200,8 +201,9 @@ pub struct ExtractorFinalizer { /* registry */ }
   checkpoint；REST 被拒绝时回退单流。设计见
   [ADR 0025](adr/0025-ftp-multi-connection.md)。
 - [x] HTTP Digest 认证：`401` 挑战后支持 `MD5`/`MD5-sess`/`SHA-256`/
-  `SHA-256-sess` 与 `qop=auth`；NTLM 暂不实现。设计见
-  [ADR 0026](adr/0026-http-digest-auth.md)。
+  `SHA-256-sess` 与 `qop=auth`。设计见
+  [ADR 0026](adr/0026-http-digest-auth.md)；NTLM 经评估暂不实现，见
+  [ADR 0031](adr/0031-ntlm-evaluation.md)。
 - [x] 磁盘预分配：`fallocate`/文件分配信息预留块，不支持时回退 `set_len`；
   HTTP 与 FTP 的 `.part` 文件均已接入。设计见
   [ADR 0027](adr/0027-disk-preallocation.md)。
