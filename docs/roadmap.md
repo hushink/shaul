@@ -16,7 +16,8 @@
 - Kani 有界验证已加入 range 代数（见
   [ADR 0035](adr/0035-kani-range-proofs.md)）。
 - DRM 明确不在支持范围（见
-  [ADR 0036](adr/0036-drm-out-of-scope.md)）。
+  [ADR 0036](adr/0036-drm-out-of-scope.md)）；HLS SAMPLE-AES 同理，见
+  [ADR 0038](adr/0038-sample-aes-out-of-scope.md)。
 - HLS 低延迟 part 级录制已交付：`#EXT-X-PART`/`PART-TARGET`、URI 去重、
   blocking reload（`_HLS_msn`/`_HLS_part`）、delta updates
   （`_HLS_skip=YES`）、part 回滚与完整分片回退；DASH 由
