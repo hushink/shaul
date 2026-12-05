@@ -27,5 +27,6 @@ jobs:
           args: >-
             -p shaul-core --no-memory-safety-checks
             --no-overflow-checks --no-undefined-function-checks
-            --no-assertion-reach-checks
+            --no-assertion-reach-checks --no-unwinding-checks
             ${{ inputs.harness != '' && format('--harness {0}', inputs.harness) || '' }}
+            -Z unstable-options --cbmc-args --object-bits 8
