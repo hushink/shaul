@@ -240,10 +240,10 @@ mod kani_proofs {
     fn split_range_covers_the_input() {
         let start: u64 = kani::any();
         let len: u64 = kani::any();
-        kani::assume!(len > 0 && len <= 32);
-        kani::assume!(start <= u64::MAX - len);
+        kani::assume(len > 0 && len <= 32);
+        kani::assume(start <= u64::MAX - len);
         let chunk: u64 = kani::any();
-        kani::assume!(chunk > 0 && chunk <= 32);
+        kani::assume(chunk > 0 && chunk <= 32);
 
         let range = ByteRange::new(start, start + len).unwrap();
         let chunks = split_range(range, chunk);
@@ -266,13 +266,13 @@ mod kani_proofs {
     #[kani::unwind(40)]
     fn merge_ranges_preserves_completed_bytes() {
         let count: usize = kani::any();
-        kani::assume!(count <= 4);
+        kani::assume(count <= 4);
         let mut ranges = Vec::new();
         for _ in 0..count {
             let start: u64 = kani::any();
             let len: u64 = kani::any();
-            kani::assume!(len > 0 && len <= 16);
-            kani::assume!(start <= 64);
+            kani::assume(len > 0 && len <= 16);
+            kani::assume(start <= 64);
             ranges.push(ByteRange::new(start, start + len).unwrap());
         }
 
@@ -288,16 +288,16 @@ mod kani_proofs {
     #[kani::unwind(40)]
     fn missing_ranges_partition_the_file() {
         let total: u64 = kani::any();
-        kani::assume!(total > 0 && total <= 32);
+        kani::assume(total > 0 && total <= 32);
         let count: usize = kani::any();
-        kani::assume!(count <= 3);
+        kani::assume(count <= 3);
         let mut completed = Vec::new();
         for _ in 0..count {
             let start: u64 = kani::any();
             let len: u64 = kani::any();
-            kani::assume!(len > 0 && len <= 16);
-            kani::assume!(start < total);
-            kani::assume!(start + len <= total);
+            kani::assume(len > 0 && len <= 16);
+            kani::assume(start < total);
+            kani::assume(start + len <= total);
             completed.push(ByteRange::new(start, start + len).unwrap());
         }
 
