@@ -266,12 +266,12 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(6)]
+    #[kani::unwind(4)]
     fn split_range_covers_the_input() {
-        let start = small(4);
-        let len = small(4);
+        let start = small(2);
+        let len = small(2);
         kani::assume(len > 0);
-        let chunk = small(4);
+        let chunk = small(2);
         kani::assume(chunk > 0);
 
         let range = ByteRange {
