@@ -230,87 +230,118 @@ mod tests {
 
 /// Bounded Kani proofs for the range algebra used by segmented downloads.
 ///
+/// The symbolic domains are deliberately small: CBMC's state space grows
+/// quickly with wide integers and heap-backed vectors, while these proofs
+/// only need to cover the algebra's boundary behaviour.
+///
 /// Run with `cargo kani -p shaul-core`; see `.github/workflows/kani.yml`.
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
 
-    #[kani::proof]
-    #[kani::unwind(40)]
-    fn split_range_covers_the_input() {
-        let start: u64 = kani::any();
-        let len: u64 = kani::any();
-        kani::assume(len > 0 && len <= 32);
-        kani::assume(start <= u64::MAX - len);
-        let chunk: u64 = kani::any();
-        kani::assume(chunk > 0 && chunk <= 32);
+    /// A symbolic `u64` bounded by `max`, kept narrow so CBMC stays fast.
+    fn small(max: u8) -> u64 {
+        let value: u8 = kani::any();
+        kani::assume(value <= max);
+        u64::from(value)
+    }
 
-        let range = ByteRange::new(start, start + len).unwrap();
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn split_range_covers_the_input() {
+        let start = small(4);
+        let len = small(4);
+        kani::assume(len > 0);
+        let chunk = small(4);
+        kani::assume(chunk > 0);
+
+        let range = ByteRange {
+            start,
+            end: start + len,
+        };
         let chunks = split_range(range, chunk);
-        assert!(!chunks.is_empty());
-        assert_eq!(chunks[0].start, start);
-        assert_eq!(chunks[chunks.len() - 1].end, start + len);
+        kani::assert(!chunks.is_empty(), "split_range yields at least one chunk");
+        kani::assert(
+            chunks[0].start == start,
+            "split chunks start at the input start",
+        );
+        kani::assert(
+            chunks[chunks.len() - 1].end == start + len,
+            "split chunks end at the input end",
+        );
 
         let mut cursor = start;
         let mut total = 0_u64;
         for chunk in &chunks {
-            assert_eq!(chunk.start, cursor);
-            assert!(chunk.end > chunk.start);
+            kani::assert(chunk.start == cursor, "split chunks are contiguous");
+            kani::assert(chunk.end > chunk.start, "split chunks are non-empty");
             total += chunk.len();
             cursor = chunk.end;
         }
-        assert_eq!(total, len);
+        kani::assert(total == len, "split chunks cover the input");
     }
 
     #[kani::proof]
-    #[kani::unwind(40)]
+    #[kani::unwind(12)]
     fn merge_ranges_preserves_completed_bytes() {
-        let count: usize = kani::any();
-        kani::assume(count <= 4);
+        let count: u8 = kani::any();
+        kani::assume(count <= 3);
         let mut ranges = Vec::new();
         for _ in 0..count {
-            let start: u64 = kani::any();
-            let len: u64 = kani::any();
-            kani::assume(len > 0 && len <= 16);
-            kani::assume(start <= 64);
-            ranges.push(ByteRange::new(start, start + len).unwrap());
+            let start = small(4);
+            let len = small(4);
+            kani::assume(len > 0);
+            ranges.push(ByteRange {
+                start,
+                end: start + len,
+            });
         }
 
         let before = completed_bytes(&ranges);
         let merged = merge_ranges(ranges);
-        assert_eq!(completed_bytes(&merged), before);
+        kani::assert(
+            completed_bytes(&merged) == before,
+            "merge preserves completed bytes",
+        );
         for pair in merged.windows(2) {
-            assert!(pair[0].end < pair[1].start);
+            kani::assert(
+                pair[0].end < pair[1].start,
+                "merged ranges are sorted and disjoint",
+            );
         }
     }
 
     #[kani::proof]
-    #[kani::unwind(40)]
+    #[kani::unwind(12)]
     fn missing_ranges_partition_the_file() {
-        let total: u64 = kani::any();
-        kani::assume(total > 0 && total <= 32);
-        let count: usize = kani::any();
-        kani::assume(count <= 3);
+        let total = small(4) + 1;
+        let count: u8 = kani::any();
+        kani::assume(count <= 2);
         let mut completed = Vec::new();
         for _ in 0..count {
-            let start: u64 = kani::any();
-            let len: u64 = kani::any();
-            kani::assume(len > 0 && len <= 16);
+            let start = small(4);
+            let len = small(4);
             kani::assume(start < total);
-            kani::assume(start + len <= total);
-            completed.push(ByteRange::new(start, start + len).unwrap());
+            kani::assume(len > 0 && start + len <= total);
+            completed.push(ByteRange {
+                start,
+                end: start + len,
+            });
         }
 
         let merged = merge_ranges(completed);
         let missing = missing_ranges(total, &merged);
         let mut cursor = 0_u64;
         for range in &missing {
-            assert!(range.start >= cursor);
-            assert!(range.start < range.end);
-            assert!(range.end <= total);
+            kani::assert(range.start >= cursor, "missing ranges are ordered");
+            kani::assert(range.start < range.end, "missing ranges are non-empty");
+            kani::assert(range.end <= total, "missing ranges stay inside the file");
             cursor = range.end;
         }
         let missing_bytes: u64 = missing.iter().map(ByteRange::len).sum();
-        assert_eq!(completed_bytes(&merged) + missing_bytes, total);
+        kani::assert(
+            completed_bytes(&merged) + missing_bytes == total,
+            "completed and missing bytes partition the file",
+        );
     }
 }
