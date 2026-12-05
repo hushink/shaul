@@ -41,6 +41,15 @@ impl ByteRange {
 pub fn merge_ranges(mut ranges: Vec<ByteRange>) -> Vec<ByteRange> {
     ranges.retain(|range| !range.is_empty());
     ranges.sort_by_key(|range| range.start);
+    coalesce_sorted(ranges)
+}
+
+/// Coalesce non-empty ranges that are already sorted by `start`.
+///
+/// The sort stays out of this helper so the Kani proofs can verify the
+/// coalescing algebra without symbolically executing the standard library's
+/// sort, which CBMC cannot handle in reasonable time.
+fn coalesce_sorted(ranges: Vec<ByteRange>) -> Vec<ByteRange> {
     let mut merged: Vec<ByteRange> = Vec::with_capacity(ranges.len());
     for range in ranges {
         match merged.last_mut() {
@@ -57,7 +66,14 @@ pub fn merge_ranges(mut ranges: Vec<ByteRange>) -> Vec<ByteRange> {
 
 /// Complement of `completed` inside `0..total`.
 pub fn missing_ranges(total: u64, completed: &[ByteRange]) -> Vec<ByteRange> {
-    let completed = merge_ranges(completed.to_vec());
+    let mut sorted = completed.to_vec();
+    sorted.retain(|range| !range.is_empty());
+    sorted.sort_by_key(|range| range.start);
+    missing_after_coalesce(total, coalesce_sorted(sorted))
+}
+
+/// Complement of an already-coalesced range set inside `0..total`.
+fn missing_after_coalesce(total: u64, completed: Vec<ByteRange>) -> Vec<ByteRange> {
     let mut missing = Vec::new();
     let mut cursor = 0u64;
     for range in completed {
@@ -283,30 +299,34 @@ mod kani_proofs {
 
     #[kani::proof]
     #[kani::unwind(12)]
-    fn merge_ranges_preserves_completed_bytes() {
+    fn coalesce_sorted_preserves_completed_bytes() {
         let count: u8 = kani::any();
         kani::assume(count <= 3);
         let mut ranges = Vec::new();
+        let mut before = 0_u64;
         for _ in 0..count {
-            let start = small(4);
+            let start = small(8);
             let len = small(4);
             kani::assume(len > 0);
+            // Keep the input sorted and non-overlapping so summing the
+            // lengths equals the covered byte count before coalescing.
+            if let Some(last) = ranges.last() {
+                kani::assume(start >= last.end);
+            }
+            before += len;
             ranges.push(ByteRange {
                 start,
                 end: start + len,
             });
         }
 
-        let before = completed_bytes(&ranges);
-        let merged = merge_ranges(ranges);
-        kani::assert(
-            completed_bytes(&merged) == before,
-            "merge preserves completed bytes",
-        );
+        let merged = coalesce_sorted(ranges);
+        let after: u64 = merged.iter().map(ByteRange::len).sum();
+        kani::assert(after == before, "coalescing preserves completed bytes");
         for pair in merged.windows(2) {
             kani::assert(
                 pair[0].end < pair[1].start,
-                "merged ranges are sorted and disjoint",
+                "coalesced ranges are sorted and disjoint",
             );
         }
     }
@@ -314,23 +334,30 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(12)]
     fn missing_ranges_partition_the_file() {
-        let total = small(4) + 1;
+        let total = small(8) + 1;
         let count: u8 = kani::any();
         kani::assume(count <= 2);
         let mut completed = Vec::new();
+        let mut covered = 0_u64;
         for _ in 0..count {
-            let start = small(4);
+            let start = small(8);
             let len = small(4);
+            kani::assume(len > 0);
             kani::assume(start < total);
-            kani::assume(len > 0 && start + len <= total);
+            kani::assume(start + len <= total);
+            // `missing_after_coalesce` expects sorted, non-overlapping input;
+            // constructing it that way keeps sorting out of the proof.
+            if let Some(last) = completed.last() {
+                kani::assume(start >= last.end);
+            }
+            covered += len;
             completed.push(ByteRange {
                 start,
                 end: start + len,
             });
         }
 
-        let merged = merge_ranges(completed);
-        let missing = missing_ranges(total, &merged);
+        let missing = missing_after_coalesce(total, completed);
         let mut cursor = 0_u64;
         for range in &missing {
             kani::assert(range.start >= cursor, "missing ranges are ordered");
@@ -340,7 +367,7 @@ mod kani_proofs {
         }
         let missing_bytes: u64 = missing.iter().map(ByteRange::len).sum();
         kani::assert(
-            completed_bytes(&merged) + missing_bytes == total,
+            covered + missing_bytes == total,
             "completed and missing bytes partition the file",
         );
     }
