@@ -46,7 +46,7 @@ router, or when you want to embed only the engine and task store.
 
 ```toml
 [dependencies]
-shaul-core = "1.2"
+shaul-core = "5.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

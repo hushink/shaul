@@ -58,10 +58,10 @@ available for custom routers and tooling.
 
 ```toml
 [dependencies]
-shaul-hub = "1.2"
+shaul-hub = "5.0"
 
 # Optional Hugging Face Xet support:
-# shaul-hub = { version = "1.2", features = ["xet"] }
+# shaul-hub = { version = "5.0", features = ["xet"] }
 ```
 
 Hub downloads always write into a directory (`--dir`); a single-file

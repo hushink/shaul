@@ -17,7 +17,7 @@
 
 ```toml
 [dependencies]
-shaul = { version = "1.2", features = ["dash"] }
+shaul = { version = "5.0", features = ["dash"] }
 ```
 
 ```console

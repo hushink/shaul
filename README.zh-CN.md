@@ -65,14 +65,14 @@ $ cargo install shaul-cli
 
 ```toml
 [dependencies]
-shaul = "1.4"
+shaul = "5.0"
 ```
 
 按需启用协议支持：
 
 ```toml
 [dependencies]
-shaul = { version = "1.4", features = ["bt", "dash", "ed2k", "ftp", "hls", "xet"] }
+shaul = { version = "5.0", features = ["bt", "dash", "ed2k", "ftp", "hls", "xet"] }
 ```
 
 `shaul` 默认不启用任何可选协议；所有协议 feature 都需显式开启。
@@ -392,7 +392,7 @@ delete_archive = false
 timeout_secs = 60
 connect_timeout_secs = 15
 retries = 5            # HTTP 传输
-user_agent = "shaul/1.4.0"
+user_agent = "shaul/5.0.0"
 allow_cross_origin_auth = false
 # proxy = "http://127.0.0.1:8080"
 # no_proxy = "localhost,127.0.0.1"

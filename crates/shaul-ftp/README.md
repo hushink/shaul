@@ -21,7 +21,7 @@ Most applications should depend on the `shaul` facade with the `ftp` feature:
 
 ```toml
 [dependencies]
-shaul = { version = "1.2", features = ["ftp"] }
+shaul = { version = "5.0", features = ["ftp"] }
 ```
 
 ```console

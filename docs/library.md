@@ -23,11 +23,11 @@ The examples below are complete programs under
 
 ```toml
 [dependencies]
-shaul = "1"
+shaul = "5"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 # Optional: BitTorrent, ED2K, FTP, HLS, DASH and Hugging Face Xet support.
-# shaul = { version = "1.4", features = ["bt", "dash", "ed2k", "ftp", "hls", "xet"] }
+# shaul = { version = "5.0", features = ["bt", "dash", "ed2k", "ftp", "hls", "xet"] }
 ```
 
 The async API needs a Tokio runtime. The blocking facade

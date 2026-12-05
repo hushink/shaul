@@ -22,11 +22,11 @@ ModelScope、BitTorrent、FTP，以及可选的 Hugging Face Xet。
 
 ```toml
 [dependencies]
-shaul = "1.2"
+shaul = "5.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 # 可选协议支持：
-# shaul = { version = "1.4", features = ["bt", "dash", "ftp", "hls", "xet"] }
+# shaul = { version = "5.0", features = ["bt", "dash", "ftp", "hls", "xet"] }
 ```
 
 | Feature | 增加的协议 |

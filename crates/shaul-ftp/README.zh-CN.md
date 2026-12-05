@@ -20,7 +20,7 @@ FTP backend；以 `/` 结尾的 URL 会递归下载目录。它使用
 
 ```toml
 [dependencies]
-shaul = { version = "1.2", features = ["ftp"] }
+shaul = { version = "5.0", features = ["ftp"] }
 ```
 
 ```console

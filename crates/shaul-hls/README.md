@@ -19,7 +19,7 @@ Most applications should depend on the `shaul` facade with the `hls` feature:
 
 ```toml
 [dependencies]
-shaul = { version = "1.2", features = ["hls"] }
+shaul = { version = "5.0", features = ["hls"] }
 ```
 
 ```console
