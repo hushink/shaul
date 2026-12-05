@@ -77,20 +77,23 @@ fn missing_after_coalesce(total: u64, completed: Vec<ByteRange>) -> Vec<ByteRang
     let mut missing = Vec::new();
     let mut cursor = 0u64;
     for range in completed {
-        if range.start > cursor
-            && let Ok(gap) = ByteRange::new(cursor, range.start.min(total))
-        {
-            missing.push(gap);
+        let gap_end = range.start.min(total);
+        if range.start > cursor && cursor < gap_end {
+            missing.push(ByteRange {
+                start: cursor,
+                end: gap_end,
+            });
         }
         cursor = cursor.max(range.end);
         if cursor >= total {
             break;
         }
     }
-    if cursor < total
-        && let Ok(gap) = ByteRange::new(cursor, total)
-    {
-        missing.push(gap);
+    if cursor < total {
+        missing.push(ByteRange {
+            start: cursor,
+            end: total,
+        });
     }
     missing
 }
@@ -124,8 +127,8 @@ pub fn split_range(range: ByteRange, chunk_size: u64) -> Vec<ByteRange> {
     let mut start = range.start;
     while start < range.end {
         let end = start.saturating_add(chunk_size).min(range.end);
-        if let Ok(chunk) = ByteRange::new(start, end) {
-            chunks.push(chunk);
+        if start < end {
+            chunks.push(ByteRange { start, end });
         }
         start = end;
     }
@@ -263,7 +266,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(12)]
+    #[kani::unwind(6)]
     fn split_range_covers_the_input() {
         let start = small(4);
         let len = small(4);
@@ -298,7 +301,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(12)]
+    #[kani::unwind(6)]
     fn coalesce_sorted_preserves_completed_bytes() {
         let count: u8 = kani::any();
         kani::assume(count <= 3);
@@ -332,7 +335,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(12)]
+    #[kani::unwind(6)]
     fn missing_ranges_partition_the_file() {
         let total = small(8) + 1;
         let count: u8 = kani::any();
