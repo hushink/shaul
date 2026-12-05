@@ -522,7 +522,7 @@ impl HttpBackend {
                     &request.events,
                 )
                 .await;
-            let (response, captured, _, _permit) = match sent {
+            let (response, captured, _, permit) = match sent {
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
                 Err(error) => {
                     if attempt >= request.options.retries {
@@ -541,6 +541,7 @@ impl HttpBackend {
                 || status == StatusCode::REQUEST_TIMEOUT
                 || status == StatusCode::TOO_MANY_REQUESTS
             {
+                permit.failed();
                 drop(response);
                 if attempt >= request.options.retries {
                     return Err(http_error(status, &captured));
@@ -644,10 +645,12 @@ impl HttpBackend {
             output.sync_all().await?;
             drop(output);
             if written == limit {
+                permit.succeeded();
                 remove_if_exists(destination).await?;
                 tokio::fs::rename(&part, destination).await?;
                 return Ok(written);
             }
+            permit.failed();
             let message = retry_message.unwrap_or_else(|| "range download failed".to_string());
             if attempt >= request.options.retries {
                 return Err(Error::Backend(message));
@@ -687,7 +690,7 @@ impl HttpBackend {
                     &request.events,
                 )
                 .await;
-            let (response, captured, _, _permit) = match sent {
+            let (response, captured, _, permit) = match sent {
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
                 Err(error) => {
                     if attempt >= request.options.retries {
@@ -706,6 +709,7 @@ impl HttpBackend {
                 || status == StatusCode::REQUEST_TIMEOUT
                 || status == StatusCode::TOO_MANY_REQUESTS
             {
+                permit.failed();
                 drop(response);
                 if attempt >= request.options.retries {
                     return Err(http_error(status, &captured));
@@ -759,10 +763,12 @@ impl HttpBackend {
 
             let short = expected.is_some_and(|expected| written < expected);
             if retry_message.is_none() && !short {
+                permit.succeeded();
                 remove_if_exists(destination).await?;
                 tokio::fs::rename(&part, destination).await?;
                 return Ok(written);
             }
+            permit.failed();
             let message = retry_message.unwrap_or_else(|| {
                 format!(
                     "short response: {written} of {} bytes",
@@ -3177,6 +3183,84 @@ mod tests {
             }
         });
         (format!("http://{addr}/seg.ts"), count)
+    }
+
+    async fn spawn_status_server(status_line: &'static str) -> (Url, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buffer = [0u8; 4096];
+                    let _ = socket.read(&mut buffer).await;
+                    let response = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (
+            Url::parse(&format!("http://{addr}/seg.bin")).unwrap(),
+            handle,
+        )
+    }
+
+    #[tokio::test]
+    async fn single_stream_failures_reduce_the_host_limit() {
+        let (url, server) = spawn_status_server("500 Internal Server Error").await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = CoreConfig::default();
+        config.download.per_host_active = 2;
+        let backend = HttpBackend::new(&config).unwrap();
+        let mut options = config
+            .resolve(dir.path(), &shaul_core::TaskOptions::default())
+            .unwrap();
+        options.retries = 0;
+        let resource = Resource::http_file(url.clone(), options.request.clone(), None).unwrap();
+        let request = DownloadRequest {
+            task_id: uuid::Uuid::now_v7(),
+            resource,
+            destination: dir.path().to_path_buf(),
+            options: options.clone(),
+            resume: None,
+            cancel: CancellationToken::new(),
+            events: EventSink::default(),
+            checkpoint: Arc::new(TestCheckpoint),
+        };
+
+        let error = backend
+            .download_segment(
+                &request,
+                &options,
+                &url,
+                dir.path(),
+                "seg.bin",
+                Some(ByteRange::new(0, 4).unwrap()),
+                &EventSink::default(),
+            )
+            .await;
+        assert!(error.is_err());
+        server.abort();
+
+        let budget = Arc::clone(&backend.runtime().unwrap().budget);
+        let cancel = CancellationToken::new();
+        let _first = budget.acquire("127.0.0.1", &cancel).await.unwrap();
+        let second = tokio::time::timeout(
+            Duration::from_millis(50),
+            budget.acquire("127.0.0.1", &cancel),
+        )
+        .await;
+        assert!(
+            second.is_err(),
+            "a failed single-stream request must halve the host limit"
+        );
     }
 
     #[tokio::test]
