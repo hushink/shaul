@@ -84,7 +84,10 @@ async fn bounded_slices_return_tails_to_the_work_table() {
         .iter()
         .filter(|record| record.bytes_sent <= 1)
         .count();
-    assert_eq!(probes, 1, "expected exactly one range probe");
+    assert_eq!(
+        probes, 0,
+        "the probe must carry the first data slice instead of a 1-byte request"
+    );
     let bodies: Vec<_> = ranges
         .iter()
         .filter(|record| record.bytes_sent > 1)
@@ -110,6 +113,62 @@ async fn bounded_slices_return_tails_to_the_work_table() {
         "range requests must cover every byte exactly once"
     );
     assert!(stats.max_concurrent >= 2);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fresh_downloads_fold_the_probe_into_the_first_slice() {
+    const TOTAL: u64 = 4 * MIB;
+    let server = TestServer::builder()
+        .file("/payload.bin", TOTAL)
+        .start()
+        .await
+        .unwrap();
+    let base = tempfile::tempdir().unwrap();
+    let downloads = prepared_downloads(base.path());
+    let engine = engine(base.path(), 2, 0);
+
+    let output = download(&engine, &server.url("/payload.bin"), &downloads).await;
+    assert_eq!(std::fs::read(output).unwrap(), pattern(TOTAL, 0));
+
+    let stats = server.stats();
+    let first = &stats.requests[0];
+    assert_eq!(first.range.as_deref(), Some("bytes=0-65535"));
+    assert_eq!(first.bytes_sent, 64 * 1024);
+    let sent: u64 = stats
+        .requests
+        .iter()
+        .filter(|record| record.range.is_some())
+        .map(|record| record.bytes_sent)
+        .sum();
+    assert_eq!(
+        sent, TOTAL,
+        "the probe body must be persisted as the first slice, not fetched again"
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_probe_body_falls_back_to_ranged_fetching() {
+    const TOTAL: u64 = 2 * MIB;
+    let server = TestServer::builder()
+        .route(Route::new("/payload.bin", TOTAL).fault(Fault::Truncate {
+            after: 1000,
+            count: 1,
+        }))
+        .start()
+        .await
+        .unwrap();
+    let base = tempfile::tempdir().unwrap();
+    let downloads = prepared_downloads(base.path());
+    let engine = engine(base.path(), 2, 0);
+
+    let output = download(&engine, &server.url("/payload.bin"), &downloads).await;
+    assert_eq!(std::fs::read(output).unwrap(), pattern(TOTAL, 0));
+
+    let stats = server.stats();
+    assert_eq!(stats.requests[0].range.as_deref(), Some("bytes=0-65535"));
+    assert!(stats.requests[0].bytes_sent <= 1000);
     server.shutdown().await;
 }
 
