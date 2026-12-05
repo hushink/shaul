@@ -173,7 +173,10 @@ roadmap:
 
 - Low-latency chunked delivery (chunked CMAF); `availabilityTimeOffset`,
   DVR-window start selection and Period transcoding are supported
-- DRM (`ContentProtection`, CENC)
+
+Not planned: DRM (`ContentProtection`, CENC). Protected manifests are rejected
+with an explicit error; see
+[ADR 0036](../../docs/adr/0036-drm-out-of-scope.md).
 
 The output extension is `.webm` for WebM representations, otherwise `.mp4`.
 `--output` overrides it.

@@ -149,7 +149,9 @@ $ shaul download https://example.com/video/manifest.mpd --thumbnails
 
 - 低延迟分块传输（chunked CMAF）；`availabilityTimeOffset`、从 DVR 窗口起点
   录制与 Period 转码已支持
-- DRM（`ContentProtection`、CENC）
+
+不再计划：DRM（`ContentProtection`、CENC）。受保护清单会返回明确错误，见
+[ADR 0036](../../docs/adr/0036-drm-out-of-scope.md)。
 
 输出扩展名：WebM Representation 为 `.webm`，其余为 `.mp4`。`--output` 优先。
 
