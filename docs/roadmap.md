@@ -6,8 +6,9 @@
 - 已完成线：1.5 流媒体加固（交替音轨/转封装）与 DASH 多 Period/直播均已
   交付；本地 Xet CAS fixture 已补齐。DASH 专属后续见
   [shaul-dash README](../crates/shaul-dash/README.zh-CN.md#todo--future-work)。
-- 下一开发线：NTLM（单独评估）、GCRA 层级限速、MCP/本地 IPC 等；HTTP 侧已
-  吸收 Prism 的工作窃取、自适应请求与学习型主机上限。
+- 下一开发线：NTLM（单独评估）、MCP/本地 IPC 等；HTTP 侧已吸收 Prism 的工作
+  窃取、自适应请求与学习型主机上限；GCRA 层级限速已在 HTTP/FTP/ED2K 交付
+  （见 [ADR 0029](adr/0029-hierarchical-gcra-rate-limiting.md)）。
 - 目标：在不破坏 1.0 兼容性的前提下，把 shaul 从“能下载”推进到“可长期运行、可嵌入、可扩展”的生产级下载引擎。
 
 ## 原则
