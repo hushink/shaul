@@ -237,8 +237,8 @@ Apache License 2.0
 ================================================================================
 
 Used by:
-- shaul-bt 3.3.0 - https://github.com/hushink/shaul
-- shaul-core 3.3.0 - https://github.com/hushink/shaul
+- shaul-bt 3.4.0 - https://github.com/hushink/shaul
+- shaul-core 3.4.0 - https://github.com/hushink/shaul
 - chardetng 1.0.0 - https://github.com/hsivonen/chardetng
 - encoding_rs 0.8.44 - https://github.com/hsivonen/encoding_rs
 - multiversion_no_op 1.0.0 - https://github.com/hsivonen/multiversion_no_op
