@@ -660,15 +660,15 @@ Apache License 2.0
 ================================================================================
 
 Used by:
-- shaul 3.3.0 - https://github.com/hushink/shaul
-- shaul-bt 3.3.0 - https://github.com/hushink/shaul
-- shaul-core 3.3.0 - https://github.com/hushink/shaul
-- shaul-dash 3.3.0 - https://github.com/hushink/shaul
-- shaul-ed2k 3.3.0 - https://github.com/hushink/shaul
-- shaul-ftp 3.3.0 - https://github.com/hushink/shaul
-- shaul-hls 3.3.0 - https://github.com/hushink/shaul
-- shaul-http 3.3.0 - https://github.com/hushink/shaul
-- shaul-hub 3.3.0 - https://github.com/hushink/shaul
+- shaul 3.4.0 - https://github.com/hushink/shaul
+- shaul-bt 3.4.0 - https://github.com/hushink/shaul
+- shaul-core 3.4.0 - https://github.com/hushink/shaul
+- shaul-dash 3.4.0 - https://github.com/hushink/shaul
+- shaul-ed2k 3.4.0 - https://github.com/hushink/shaul
+- shaul-ftp 3.4.0 - https://github.com/hushink/shaul
+- shaul-hls 3.4.0 - https://github.com/hushink/shaul
+- shaul-http 3.4.0 - https://github.com/hushink/shaul
+- shaul-hub 3.4.0 - https://github.com/hushink/shaul
 - chardetng 1.0.0 - https://github.com/hsivonen/chardetng
 - encoding_rs 0.8.44 - https://github.com/hsivonen/encoding_rs
 - more-asserts 0.3.1 - https://github.com/thomcc/rust-more-asserts
