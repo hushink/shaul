@@ -30,6 +30,9 @@ use crate::rate::{RateLimiter, RateLimiters};
 use crate::work::{Piece, SegmentTable, SliceSizer, Work};
 
 const MAX_REDIRECTS: usize = 10;
+/// Data carried by the probe request of a fresh download. The response body is
+/// persisted as the first slice instead of being thrown away.
+const PROBE_DATA_BYTES: u64 = 64 * 1024;
 
 const CAPTURE_HEADERS: &[&str] = &[
     "content-disposition",
@@ -265,7 +268,13 @@ impl HttpBackend {
                 };
                 &mirror_request
             };
-            let probe = match self.probe(request, &candidate).await {
+            let prefetch = request.options.connections > 1
+                && (!request.options.resume
+                    || task_resume
+                        .files
+                        .get(candidate.url.as_str())
+                        .is_none_or(|stored| stored.completed.is_empty()));
+            let probe = match self.probe(request, &candidate, prefetch).await {
                 Ok(probe) => probe,
                 Err(error) if error.is_cancelled() => return Err(error),
                 Err(error) => {
@@ -1004,6 +1013,18 @@ impl HttpBackend {
         task_resume.files.insert(key.clone(), file_resume.clone());
         request.checkpoint.save(task_resume).await?;
 
+        let rate = self.request_rate(request, file.url.host_str().unwrap_or_default())?;
+        let prefetched = probe.data.take();
+        if total.is_some_and(|total| total > 0)
+            && let Some(data) = prefetched
+            && self
+                .consume_probe_data(request, &part_name, &mut file_resume, data, &rate)
+                .await?
+        {
+            task_resume.files.insert(key.clone(), file_resume.clone());
+            request.checkpoint.save(task_resume).await?;
+        }
+
         let initial = completed_bytes(&file_resume.completed);
         let progress = Arc::new(AtomicU64::new(initial));
         request.events.emit(EventKind::FileStarted {
@@ -1022,7 +1043,6 @@ impl HttpBackend {
             progress_stop.clone(),
         );
 
-        let rate = self.request_rate(request, file.url.host_str().unwrap_or_default())?;
         let initial = probe
             .response
             .take()
@@ -1127,7 +1147,12 @@ impl HttpBackend {
         ))
     }
 
-    async fn probe(&self, request: &DownloadRequest, file: &ResourceFile) -> Result<Probe> {
+    async fn probe(
+        &self,
+        request: &DownloadRequest,
+        file: &ResourceFile,
+        prefetch: bool,
+    ) -> Result<Probe> {
         let method = configured_method(&request.options.request)?;
         let single_shot = method != Method::GET || request.options.request.body.is_some();
         let retries = if method_is_idempotent(&method) {
@@ -1137,8 +1162,14 @@ impl HttpBackend {
         };
         let mut attempt = 0u32;
         loop {
-            let range = (!single_shot).then_some("bytes=0-0");
-            let headers = build_headers(&request.options, &file.headers, range, None)?;
+            let range = if single_shot {
+                None
+            } else if prefetch {
+                Some(format!("bytes=0-{}", PROBE_DATA_BYTES - 1))
+            } else {
+                Some("bytes=0-0".to_string())
+            };
+            let headers = build_headers(&request.options, &file.headers, range.as_deref(), None)?;
             let sent = self
                 .send_follow(
                     &file.url,
@@ -1166,6 +1197,7 @@ impl HttpBackend {
                         || status == StatusCode::REQUEST_TIMEOUT
                         || status == StatusCode::TOO_MANY_REQUESTS
                     {
+                        permit.failed();
                         drop(response);
                         if attempt >= retries {
                             return Err(http_error(status, &captured));
@@ -1257,6 +1289,33 @@ impl HttpBackend {
                     if let Some(total) = total_size {
                         headers.insert("total-size".to_string(), total.to_string());
                     }
+                    let prefetched = if !single_shot && prefetch && status.is_success() {
+                        content_range.and_then(|(start, end, _)| {
+                            if start == 0 {
+                                ByteRange::new(start, end + 1).ok()
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    let (response, permit, data) = if single_shot {
+                        (Some(response), Some(permit), None)
+                    } else if let Some(range) = prefetched {
+                        (
+                            None,
+                            None,
+                            Some(ProbeData {
+                                response,
+                                permit,
+                                range,
+                            }),
+                        )
+                    } else {
+                        permit.succeeded();
+                        (None, None, None)
+                    };
                     return Ok(Probe {
                         final_url,
                         total_size,
@@ -1266,8 +1325,9 @@ impl HttpBackend {
                         last_modified,
                         checksum,
                         headers,
-                        response: single_shot.then_some(response),
-                        permit: single_shot.then_some(permit),
+                        response,
+                        permit,
+                        data,
                     });
                 }
             }
@@ -1311,16 +1371,23 @@ impl HttpBackend {
             }
             let response = tokio::select! {
                 _ = cancel.cancelled() => return Err(Error::Cancelled),
-                result = tokio::time::timeout(options.timeout, builder.send()) => match result {
-                    Ok(response) => response.map_err(|error| {
-                        Error::Backend(format!("request failed: {}", error.without_url()))
-                    })?,
-                    Err(_) => {
-                        return Err(Error::Backend(
-                            "request timed out waiting for response headers".to_string(),
-                        ));
-                    }
-                },
+                result = tokio::time::timeout(options.timeout, builder.send()) => result,
+            };
+            let response = match response {
+                Ok(Ok(response)) => response,
+                Ok(Err(error)) => {
+                    permit.failed();
+                    return Err(Error::Backend(format!(
+                        "request failed: {}",
+                        error.without_url()
+                    )));
+                }
+                Err(_) => {
+                    permit.failed();
+                    return Err(Error::Backend(
+                        "request timed out waiting for response headers".to_string(),
+                    ));
+                }
             };
             capture_headers(&response, &mut captured);
             let status = response.status();
@@ -1365,6 +1432,94 @@ impl HttpBackend {
             return Ok((response, captured, current, permit));
         }
         Err(Error::Backend("too many redirects".to_string()))
+    }
+
+    /// Persists the body of a data-bearing probe as the first completed slice.
+    ///
+    /// Returns `false` when the body was short or dropped: the caller then
+    /// fetches the same range through the normal workers. Cancellation and
+    /// filesystem errors abort the file instead of falling back.
+    async fn consume_probe_data(
+        &self,
+        request: &DownloadRequest,
+        part_name: &Path,
+        file_resume: &mut FileResume,
+        data: ProbeData,
+        rate: &RateLimiters,
+    ) -> Result<bool> {
+        let ProbeData {
+            response,
+            permit,
+            range,
+        } = data;
+        if self
+            .write_probe_body(request, part_name, &range, response, rate)
+            .await?
+        {
+            permit.succeeded();
+            file_resume.completed.push(range);
+            file_resume.normalize();
+            Ok(true)
+        } else {
+            permit.failed();
+            Ok(false)
+        }
+    }
+
+    async fn write_probe_body(
+        &self,
+        request: &DownloadRequest,
+        part_name: &Path,
+        range: &ByteRange,
+        response: Response,
+        rate: &RateLimiters,
+    ) -> Result<bool> {
+        let mut part = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(part_name)
+            .await?;
+        part.seek(SeekFrom::Start(range.start)).await?;
+        let mut written = 0_u64;
+        let mut stream = response.bytes_stream();
+        loop {
+            let next = tokio::select! {
+                _ = request.cancel.cancelled() => return Err(Error::Cancelled),
+                next = tokio::time::timeout(request.options.timeout, stream.next()) => next,
+            };
+            match next {
+                Ok(Some(Ok(chunk))) => {
+                    if written + chunk.len() as u64 > range.len() {
+                        let remaining = (range.len() - written) as usize;
+                        if remaining > 0 {
+                            rate.throttle(remaining as u64, &request.cancel).await?;
+                            part.write_all(&chunk[..remaining]).await?;
+                            written = range.len();
+                        }
+                        break;
+                    }
+                    rate.throttle(chunk.len() as u64, &request.cancel).await?;
+                    part.write_all(&chunk).await?;
+                    written += chunk.len() as u64;
+                }
+                Ok(Some(Err(error))) => {
+                    tracing::warn!(
+                        error = %error,
+                        "probe body failed; falling back to ranged fetch"
+                    );
+                    break;
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    tracing::warn!("probe body timed out; falling back to ranged fetch");
+                    break;
+                }
+            }
+        }
+        if written != range.len() {
+            return Ok(false);
+        }
+        part.sync_all().await?;
+        Ok(true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1684,7 +1839,7 @@ impl HttpBackend {
                     &request.events,
                 )
                 .await;
-            let (response, captured, _, _permit) = match sent {
+            let (response, captured, _, permit) = match sent {
                 Err(Error::Cancelled) => return Err(FetchError::Cancelled),
                 Err(error) => {
                     if attempt >= request.options.retries {
@@ -1713,6 +1868,7 @@ impl HttpBackend {
                 || status == StatusCode::REQUEST_TIMEOUT
                 || status == StatusCode::TOO_MANY_REQUESTS
             {
+                permit.failed();
                 drop(response);
                 if attempt >= request.options.retries {
                     return Err(FetchError::Fatal(http_error(status, &captured)));
@@ -1796,6 +1952,7 @@ impl HttpBackend {
                     }
                     Ok(None) => {
                         if written == range.len() {
+                            permit.succeeded();
                             return Ok(());
                         }
                         retry_message = Some(format!(
@@ -1810,6 +1967,7 @@ impl HttpBackend {
                     }
                 }
             }
+            permit.failed();
 
             // A retry rewrites this range from the beginning; remove the
             // partial bytes from the progress counter first.
@@ -2304,6 +2462,14 @@ struct Probe {
     response: Option<Response>,
     /// Connection permit held for `response`.
     permit: Option<TrackedPermit>,
+    /// Probe response whose body is the first data slice of a fresh download.
+    data: Option<ProbeData>,
+}
+
+struct ProbeData {
+    response: Response,
+    permit: TrackedPermit,
+    range: ByteRange,
 }
 
 impl Probe {
@@ -2801,7 +2967,7 @@ fn effective_segment_size(total: u64, requested: u64, connections: usize) -> u64
 }
 
 struct TrackedPermit {
-    _permit: ConnectionPermit,
+    permit: ConnectionPermit,
     active: Arc<AtomicU64>,
     telemetry: Arc<dyn Telemetry>,
 }
@@ -2815,10 +2981,18 @@ impl TrackedPermit {
         let current = active.fetch_add(1, Ordering::SeqCst) + 1;
         telemetry.gauge(metrics::ACTIVE_CONNECTIONS, current as f64, &[]);
         Self {
-            _permit: permit,
+            permit,
             active,
             telemetry,
         }
+    }
+
+    fn succeeded(&self) {
+        self.permit.succeeded();
+    }
+
+    fn failed(&self) {
+        self.permit.failed();
     }
 }
 

@@ -1285,7 +1285,10 @@ async fn cancelling_a_segmented_download_pauses_instead_of_completing() {
         let cancel = cancel.clone();
         tokio::spawn(async move {
             let deadline = Instant::now() + Duration::from_secs(5);
-            while server.transfer_requests() == 0 && Instant::now() < deadline {
+            // The data-bearing probe counts as the first transfer request;
+            // wait for a real segment request so cancellation happens after
+            // the part file and its checkpoint exist.
+            while server.transfer_requests() < 2 && Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             cancel.cancel();

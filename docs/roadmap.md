@@ -188,6 +188,10 @@ pub struct ExtractorFinalizer { /* registry */ }
 - [x] 自适应 HTTP 分片大小，小文件中提高并发切分利用率。
 - [x] 工作窃取分段表与约 1 秒的有界请求；慢连接未完成的尾部可由空闲连接
   接管。设计见 [ADR 0022](adr/0022-http-work-stealing-segments.md)。
+- [x] 学习型每主机连接上限：429/5xx/超时后减半，指数冷却后逐步恢复。设计见
+  [ADR 0023](adr/0023-http-adaptive-host-limits.md)。
+- [x] 新下载的探测请求直接携带首个 64 KiB 数据切片。设计见
+  [ADR 0024](adr/0024-http-probe-as-data.md)。
 - [x] `shaul clean --orphans` 清理已完成/取消任务遗留的 `.part`。
 - [x] 内置解压的条目数/展开大小上限（100,000 条目、100 GiB）。
 

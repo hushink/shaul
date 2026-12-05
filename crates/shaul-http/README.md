@@ -13,6 +13,10 @@ multi-protocol download engine.
 - Segmented downloads over HTTP range requests
 - Work-stealing range table with adaptive, time-bounded requests that idle
   connections can reclaim from slow ones
+- Learned per-host connection limits that halve on retryable failures and
+  recover gradually after an exponential cooldown
+- Fresh downloads fold the probe into the first 64 KiB data slice instead of
+  sending a separate 1-byte request
 - Resumable transfers with `ETag`, `Last-Modified` and size validators
 - Positioned writes into one preallocated `.part` file
 - `If-Range`, `416` and `200 + Content-Range` handling
