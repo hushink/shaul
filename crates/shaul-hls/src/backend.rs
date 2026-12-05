@@ -58,7 +58,11 @@ struct LiveAudio {
     dir: PathBuf,
     init_path: Option<PathBuf>,
     seen: HashSet<u64>,
-    ordered: Vec<u64>,
+    seen_parts: HashSet<Url>,
+    part_records: HashMap<u64, Vec<RecordedPart>>,
+    recorded_sequences: HashSet<u64>,
+    chunks: Vec<String>,
+    last_sequence: Option<u64>,
 }
 
 /// HLS backend. Segments are downloaded concurrently through a shared
@@ -159,7 +163,7 @@ impl HlsBackend {
         segment_events: &EventSink,
         writer: &Arc<Mutex<CheckpointWriter>>,
     ) -> Result<()> {
-        if let Some(last) = audio.ordered.last().copied()
+        if let Some(last) = audio.last_sequence
             && let Some(first) = audio.media.segments.first()
             && first.sequence > last.saturating_add(1)
         {
@@ -169,6 +173,148 @@ impl HlsBackend {
                 first.sequence
             )));
         }
+        let parts_active = !audio.media.parts.is_empty() || !audio.part_records.is_empty();
+        if parts_active {
+            let mut batch = Vec::new();
+            for segment in &audio.media.segments {
+                if audio.seen.contains(&segment.sequence) {
+                    continue;
+                }
+                if let Some(records) = audio.part_records.get(&segment.sequence) {
+                    let recorded: f64 = records.iter().map(|record| record.duration).sum();
+                    let tolerance = audio.media.part_target.unwrap_or(0.001).max(0.001);
+                    if recorded + tolerance >= segment.duration {
+                        audio.seen.insert(segment.sequence);
+                        audio.recorded_sequences.insert(segment.sequence);
+                        audio.last_sequence = Some(
+                            audio
+                                .last_sequence
+                                .map_or(segment.sequence, |last| last.max(segment.sequence)),
+                        );
+                        continue;
+                    }
+                    let _ = rollback_parts(
+                        segment.sequence,
+                        &mut audio.part_records,
+                        &mut audio.seen_parts,
+                        &mut audio.chunks,
+                        &audio.dir,
+                    )
+                    .await;
+                }
+                batch.push(segment.clone());
+            }
+            if !batch.is_empty() {
+                let downloaded = self
+                    .download_live_segments_batch(
+                        request,
+                        trust_origin,
+                        batch,
+                        &audio.dir,
+                        &audio.keys,
+                        segment_events,
+                        progress,
+                        relative,
+                    )
+                    .await?;
+                for (sequence, _, _) in downloaded {
+                    audio.seen.insert(sequence);
+                    audio.recorded_sequences.insert(sequence);
+                    audio.chunks.push(live_segment_name(sequence));
+                    audio.last_sequence = Some(
+                        audio
+                            .last_sequence
+                            .map_or(sequence, |last| last.max(sequence)),
+                    );
+                }
+                writer
+                    .lock()
+                    .await
+                    .save_progress(request, progress.load(Ordering::Relaxed))
+                    .await?;
+            }
+
+            let sequence = audio.media.parts_sequence;
+            let part_batch: Vec<(usize, Part)> = audio
+                .media
+                .parts
+                .iter()
+                .enumerate()
+                .filter(|(_, part)| !part.gap && !audio.seen_parts.contains(&part.uri))
+                .map(|(index, part)| (index, part.clone()))
+                .collect();
+            if !part_batch.is_empty() {
+                let concurrency = request.options.connections.max(1).min(part_batch.len());
+                let audio_dir = &audio.dir;
+                let audio_keys = &audio.keys;
+                let mut results = stream::iter(part_batch.into_iter().enumerate())
+                    .map(|(position, (index, part)): (usize, (usize, Part))| {
+                        let name = live_part_name(sequence, index);
+                        let segment = Segment {
+                            uri: part.uri.clone(),
+                            duration: part.duration,
+                            byte_range: part.byte_range,
+                            discontinuity: false,
+                            key: part.key.clone(),
+                            sequence,
+                        };
+                        let options =
+                            options_for_origin(&request.options, trust_origin, &segment.uri);
+                        let segment_events = segment_events.clone();
+                        async move {
+                            let size = self
+                                .download_live_segment_named(
+                                    request,
+                                    &options,
+                                    &segment,
+                                    audio_dir,
+                                    audio_keys,
+                                    &segment_events,
+                                    &name,
+                                )
+                                .await?;
+                            Ok::<_, Error>((position, part, name, size))
+                        }
+                    })
+                    .buffer_unordered(concurrency)
+                    .try_collect::<Vec<_>>()
+                    .await?;
+                results.sort_by_key(|(position, _, _, _)| *position);
+                for (_, part, name, size) in results {
+                    audio.seen_parts.insert(part.uri.clone());
+                    audio
+                        .part_records
+                        .entry(sequence)
+                        .or_default()
+                        .push(RecordedPart {
+                            url: part.uri,
+                            file: name.clone(),
+                            duration: part.duration,
+                        });
+                    audio.chunks.push(name);
+                    audio.recorded_sequences.insert(sequence);
+                    audio.last_sequence = Some(
+                        audio
+                            .last_sequence
+                            .map_or(sequence, |last| last.max(sequence)),
+                    );
+                    let current = progress.fetch_add(size, Ordering::Relaxed) + size;
+                    request.events.emit(EventKind::Progress {
+                        task_id: request.task_id,
+                        file: relative.to_string(),
+                        downloaded_bytes: current,
+                        total_bytes: None,
+                    });
+                }
+                writer
+                    .lock()
+                    .await
+                    .save_progress(request, progress.load(Ordering::Relaxed))
+                    .await?;
+            }
+            return Ok(());
+        }
+
         let new_segments: Vec<Segment> = audio
             .media
             .segments
@@ -207,7 +353,13 @@ impl HlsBackend {
         results.sort_by_key(|(position, _, _)| *position);
         for (_, sequence, size) in results {
             audio.seen.insert(sequence);
-            audio.ordered.push(sequence);
+            audio.recorded_sequences.insert(sequence);
+            audio.chunks.push(live_segment_name(sequence));
+            audio.last_sequence = Some(
+                audio
+                    .last_sequence
+                    .map_or(sequence, |last| last.max(sequence)),
+            );
             let current = progress.fetch_add(size, Ordering::Relaxed) + size;
             request.events.emit(EventKind::Progress {
                 task_id: request.task_id,
@@ -1108,7 +1260,11 @@ impl HlsBackend {
                     dir,
                     init_path: audio_init,
                     seen: HashSet::new(),
-                    ordered: Vec::new(),
+                    seen_parts: HashSet::new(),
+                    part_records: HashMap::new(),
+                    recorded_sequences: HashSet::new(),
+                    chunks: Vec::new(),
+                    last_sequence: None,
                 })
             }
             None => None,
@@ -1415,12 +1571,10 @@ impl HlsBackend {
             ));
         }
         let mut total = total_live_bytes_named(&temp_dir, init_path.as_deref(), &chunks).await?;
-        let has_audio = audio
-            .as_ref()
-            .is_some_and(|audio| !audio.ordered.is_empty());
+        let has_audio = audio.as_ref().is_some_and(|audio| !audio.chunks.is_empty());
         if let Some(audio) = &audio {
-            total +=
-                total_live_bytes(&audio.dir, audio.init_path.as_deref(), &audio.ordered).await?;
+            total += total_live_bytes_named(&audio.dir, audio.init_path.as_deref(), &audio.chunks)
+                .await?;
         }
         if request.options.disk_space_check {
             ensure_free_space(&request.destination, total)?;
@@ -1431,11 +1585,11 @@ impl HlsBackend {
             let video_track = temp_dir.join(VIDEO_TRACK_NAME);
             let audio_track = audio.dir.join(AUDIO_TRACK_NAME);
             concat_live_named(&video_track, &temp_dir, init_path.as_deref(), &chunks).await?;
-            concat_live(
+            concat_live_named(
                 &audio_track,
                 &audio.dir,
                 audio.init_path.as_deref(),
-                &audio.ordered,
+                &audio.chunks,
             )
             .await?;
             let output_part = part_path(&final_path);
@@ -1724,44 +1878,6 @@ async fn rollback_parts(
         removed += record.duration;
     }
     removed
-}
-
-async fn total_live_bytes(temp_dir: &Path, init: Option<&Path>, sequences: &[u64]) -> Result<u64> {
-    let mut total = 0;
-    if let Some(init) = init {
-        total += tokio::fs::metadata(init).await?.len();
-    }
-    for sequence in sequences {
-        total += tokio::fs::metadata(temp_dir.join(live_segment_name(*sequence)))
-            .await?
-            .len();
-    }
-    Ok(total)
-}
-
-async fn concat_live(
-    final_path: &Path,
-    temp_dir: &Path,
-    init: Option<&Path>,
-    sequences: &[u64],
-) -> Result<u64> {
-    let part = part_path(final_path);
-    ensure_parent(&part).await?;
-    remove_if_exists(&part).await?;
-    let mut output = tokio::fs::File::create(&part).await?;
-    let mut written = 0u64;
-    if let Some(init) = init {
-        written += copy_file(init, &mut output).await?;
-    }
-    for sequence in sequences {
-        written += copy_file(&temp_dir.join(live_segment_name(*sequence)), &mut output).await?;
-    }
-    output.flush().await?;
-    output.sync_all().await?;
-    drop(output);
-    remove_if_exists(final_path).await?;
-    tokio::fs::rename(&part, final_path).await?;
-    Ok(written)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2301,6 +2417,84 @@ mod tests {
         #EXT-X-PART-INF:PART-TARGET=0.05\n#EXT-X-MEDIA-SEQUENCE:0\n\
         #EXTINF:2.0,\nv0.ts\n#EXTINF:2.0,\nv1.ts\n\
         #EXT-X-PART:DURATION=1.0,URI=\"p2.0.ts\"\n#EXT-X-ENDLIST\n";
+    const LL_AUDIO_FIRST: &str = "#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:2\n\
+        #EXT-X-PART-INF:PART-TARGET=0.05\n#EXT-X-MEDIA-SEQUENCE:0\n\
+        #EXTINF:2.0,\na0.ts\n\
+        #EXT-X-PART:DURATION=1.0,URI=\"q1.0.ts\"\n\
+        #EXT-X-PART:DURATION=1.0,URI=\"q1.1.ts\"\n";
+    const LL_AUDIO_SECOND: &str = "#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:2\n\
+        #EXT-X-PART-INF:PART-TARGET=0.05\n#EXT-X-MEDIA-SEQUENCE:0\n\
+        #EXTINF:2.0,\na0.ts\n#EXTINF:2.0,\na1.ts\n\
+        #EXT-X-PART:DURATION=1.0,URI=\"q2.0.ts\"\n#EXT-X-ENDLIST\n";
+
+    async fn spawn_ll_audio_server() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let video_fetches = Arc::new(AtomicU64::new(0));
+        let audio_fetches = Arc::new(AtomicU64::new(0));
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let video_fetches = video_fetches.clone();
+                let audio_fetches = audio_fetches.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 4096];
+                    let read = stream.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..read]);
+                    let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let body: Vec<u8> = match path.as_str() {
+                        "/video.m3u8" => {
+                            let fetch = video_fetches.fetch_add(1, Ordering::SeqCst);
+                            if fetch == 0 { LL_FIRST } else { LL_SECOND }
+                                .as_bytes()
+                                .to_vec()
+                        }
+                        "/audio.m3u8" => {
+                            let fetch = audio_fetches.fetch_add(1, Ordering::SeqCst);
+                            if fetch == 0 {
+                                LL_AUDIO_FIRST
+                            } else {
+                                LL_AUDIO_SECOND
+                            }
+                            .as_bytes()
+                            .to_vec()
+                        }
+                        "/v0.ts" => b"V0".to_vec(),
+                        "/v1.ts" => b"V1".to_vec(),
+                        "/p1.0.ts" => b"P1.0".to_vec(),
+                        "/p1.1.ts" => b"P1.1".to_vec(),
+                        "/p2.0.ts" => b"P2.0".to_vec(),
+                        "/a0.ts" => b"A0".to_vec(),
+                        "/a1.ts" => b"A1".to_vec(),
+                        "/q1.0.ts" => b"Q1.0".to_vec(),
+                        "/q1.1.ts" => b"Q1.1".to_vec(),
+                        "/q2.0.ts" => b"Q2.0".to_vec(),
+                        _ => Vec::new(),
+                    };
+                    let status = if body.is_empty() {
+                        "404 Not Found"
+                    } else {
+                        "200 OK"
+                    };
+                    let content_type = if path.ends_with(".m3u8") {
+                        "application/vnd.apple.mpegurl"
+                    } else {
+                        "video/mp2t"
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+        (origin, handle)
+    }
 
     async fn spawn_ll_hls_server(
         first: &'static str,
@@ -2433,6 +2627,77 @@ mod tests {
         )
         .await;
         assert_eq!(bytes, b"V0V1P2.0");
+    }
+
+    #[tokio::test]
+    async fn records_low_latency_parts_for_alternate_audio() {
+        let (origin, server) = spawn_ll_audio_server().await;
+        let destination = tempfile::tempdir().unwrap();
+        let core = CoreConfig::default();
+        let calls = Arc::new(AtomicU64::new(0));
+        let mut backend = HlsBackend::new(
+            Arc::new(HlsClient::new(&core).unwrap()),
+            HttpBackend::new(&core).unwrap(),
+        );
+        backend.remuxer = Arc::new(FakeRemuxer {
+            calls: calls.clone(),
+        });
+
+        let metadata = BTreeMap::from([
+            (ORIGIN_KEY.to_string(), origin.clone()),
+            (AUDIO_URI_KEY.to_string(), format!("{origin}/audio.m3u8")),
+        ]);
+        let file = ResourceFile {
+            path: "out".to_string(),
+            url: format!("{origin}/video.m3u8").parse().unwrap(),
+            size: None,
+            checksum: None,
+            headers: Vec::new(),
+            metadata: metadata.clone(),
+            use_response_filename: false,
+        };
+        let resource = Resource {
+            kind: ResourceKind::Custom {
+                protocol: HLS_PROTOCOL.to_string(),
+            },
+            name: "out".to_string(),
+            files: vec![file],
+            request: Default::default(),
+            checksum: None,
+            revision: None,
+            metadata,
+        };
+        let options = core
+            .resolve(
+                destination.path(),
+                &TaskOptions {
+                    mux_audio: Some(true),
+                    live_segments: Some(3),
+                    ..TaskOptions::default()
+                },
+            )
+            .unwrap();
+        let request = DownloadRequest {
+            task_id: TaskId::nil(),
+            resource,
+            destination: destination.path().to_path_buf(),
+            options,
+            resume: None,
+            cancel: CancellationToken::new(),
+            events: EventSink::default(),
+            checkpoint: Arc::new(NoopCheckpoint),
+        };
+
+        let outcome = backend.download(request).await.unwrap();
+        server.abort();
+        let DownloadOutcome::Completed(files) = outcome else {
+            panic!("expected a completed download");
+        };
+        assert_eq!(
+            std::fs::read(&files[0].path).unwrap(),
+            b"V0P1.0P1.1P2.0A0Q1.0Q1.1Q2.0"
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]

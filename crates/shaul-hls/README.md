@@ -83,8 +83,6 @@ Not supported yet:
 - Unbounded live capture (a duration or segment limit is required)
 - Live resume (a new run starts from the current window)
 - Blocking playlist reload and `#EXT-X-SKIP` delta updates
-- Part-level recording for alternate audio tracks (audio uses completed
-  segments)
 - DASH (use the separate `shaul-dash` crate)
 - `--mirror` (ignored for HLS tasks)
 

@@ -199,7 +199,8 @@ capture is supported with `--live-duration` and/or `--live-segments` (see
 below). Low-latency playlists record `#EXT-X-PART` parts and poll at
 `#EXT-X-PART-INF:PART-TARGET`; incomplete parts fall back to the completed
 segment. SAMPLE-AES is not supported yet. Alternate audio renditions can be
-muxed with `--mux-audio`; live audio uses completed segments. `--mirror` does
+muxed with `--mux-audio`, and live audio uses the same part-level recording.
+`--mirror` does
 not apply to HLS tasks, while VOD outputs participate in the source-keyed
 content cache when caching is enabled. Completed segments live in
 `<output>.shaul.hls.parts/`; `shaul clean --orphans` removes that directory for

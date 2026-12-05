@@ -74,7 +74,6 @@ $ shaul download https://example.com/live/index.m3u8 --live-segments 300
 - 无限直播录制（必须提供时长或分片上限）
 - 直播续传（每次运行从当前窗口重新开始）
 - blocking playlist reload 与 `#EXT-X-SKIP` 增量更新
-- 交替音轨的 part 级录制（音频仍按完整分片录制）
 - DASH（请使用独立的 `shaul-dash` crate）
 - `--mirror`（HLS 任务会忽略）
 

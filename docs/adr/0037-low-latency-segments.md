@@ -29,7 +29,7 @@ shaul 是文件下载器，不负责播放。需要判断“块级”支持对�
     `TARGETDURATION`；
   - `#EXT-X-PRELOAD-HINT` 只忽略而不下载（part 尚未生成）；不发送 blocking
     reload 参数，也不处理 `#EXT-X-SKIP` delta updates；
-  - 交替音轨仍按完整分片录制，part 级录制只覆盖视频主轨。
+  - 交替音轨使用同一套 part 录制/回滚逻辑，音视频窗口保持一致。
 - DASH 不实现 chunk 级调度或 part 级拼接；若后续需要更低的首字节延迟或
   chunk 级语义，应单独设计状态机并补充 fixture。
 
