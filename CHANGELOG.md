@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.2.0](https://github.com/hushink/shaul/compare/shaul-v3.1.0...shaul-v3.2.0) - 2026-12-04
+
+### Added
+
+- *(http)* use work-stealing bounded segment requests
+
 ## [3.1.0](https://github.com/hushink/shaul/compare/shaul-v3.0.1...shaul-v3.1.0) - 2026-12-04
 
 ### Added
