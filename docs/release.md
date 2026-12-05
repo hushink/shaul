@@ -2,11 +2,12 @@
 
 发布由 `.github/workflows/release-plz.yml` 驱动，配置在 `release-plz.toml`。
 
-当前状态：3.1.0 已发布（2026-12-04）；十个 crate 已在 crates.io 可见。
+当前状态：3.3.0 已发布（2026-12-05）；十个 crate 已在 crates.io 可见。
 `shaul-ed2k` 3.0.0 已通过一次性 bootstrap token 完成首次发布；3.1.0 起
-trusted publishing 已接管，`CARGO_REGISTRY_TOKEN` secret 已删除。Xet 作为
-`shaul-hub/xet` 与 `shaul/xet` 的可选 feature 发布，没有新增顶层 crate。
-`shaul-hls` / `shaul-dash` 的 trusted publishing 配置见下文。
+trusted publishing 已接管，`CARGO_REGISTRY_TOKEN` secret 已删除。3.2.0 与
+3.3.0 均由 release-plz 通过 GitHub OIDC 自动发布，没有重新引入长期 token。
+Xet 作为 `shaul-hub/xet` 与 `shaul/xet` 的可选 feature 发布，没有新增顶层
+crate。`shaul-hls` / `shaul-dash` 的 trusted publishing 配置见下文。
 
 ## 流程
 
@@ -76,8 +77,9 @@ crates.io 已为两者配置 trusted publisher：
 2. bootstrap token 已撤销；
 3. 仓库 secret `CARGO_REGISTRY_TOKEN` 已删除。
 
-3.1.0 的 release job 日志确认 `CARGO_REGISTRY_TOKEN is unset; using crates.io
-trusted publishing.`。以后新增 crate 仍需要重复本节的 bootstrap 流程。
+3.1.0–3.3.0 的 release job 日志均确认 `CARGO_REGISTRY_TOKEN is unset; using
+crates.io trusted publishing.`。以后新增 crate 仍需要重复本节的 bootstrap
+流程。
 
 #### 本地 bootstrap（不配置 GitHub secret 的替代方案）
 
@@ -163,8 +165,9 @@ Release；该版本由 v1.3.0 取代。
 每个发布 crate 都包含 `LICENSE`（项目自身的 Apache-2.0 文本）和 `NOTICE`
 （第三方依赖 notices）。`NOTICE` 由 `cargo-about` 按该 crate 的
 `--all-features` 依赖图生成，`LICENSE` 从仓库根目录复制。CI 的
-`third-party notices` job 会重新生成并检查两者差异；依赖或根许可证变化后
-重新运行：
+`third-party notices` job 会重新生成并检查两者差异；依赖、根许可证或
+workspace 版本变化后重新运行。release PR 升版本后必须在 release 分支重新
+生成并推送，否则该 check 会失败：
 
 ```console
 $ ./scripts/generate-third-party-licenses.sh
