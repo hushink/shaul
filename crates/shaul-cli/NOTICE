@@ -660,16 +660,16 @@ Apache License 2.0
 ================================================================================
 
 Used by:
-- shaul 4.0.0 - https://github.com/hushink/shaul
-- shaul-bt 4.0.0 - https://github.com/hushink/shaul
-- shaul-cli 4.0.0 - https://github.com/hushink/shaul
-- shaul-core 4.0.0 - https://github.com/hushink/shaul
-- shaul-dash 4.0.0 - https://github.com/hushink/shaul
-- shaul-ed2k 4.0.0 - https://github.com/hushink/shaul
-- shaul-ftp 4.0.0 - https://github.com/hushink/shaul
-- shaul-hls 4.0.0 - https://github.com/hushink/shaul
-- shaul-http 4.0.0 - https://github.com/hushink/shaul
-- shaul-hub 4.0.0 - https://github.com/hushink/shaul
+- shaul 4.0.1 - https://github.com/hushink/shaul
+- shaul-bt 4.0.1 - https://github.com/hushink/shaul
+- shaul-cli 4.0.1 - https://github.com/hushink/shaul
+- shaul-core 4.0.1 - https://github.com/hushink/shaul
+- shaul-dash 4.0.1 - https://github.com/hushink/shaul
+- shaul-ed2k 4.0.1 - https://github.com/hushink/shaul
+- shaul-ftp 4.0.1 - https://github.com/hushink/shaul
+- shaul-hls 4.0.1 - https://github.com/hushink/shaul
+- shaul-http 4.0.1 - https://github.com/hushink/shaul
+- shaul-hub 4.0.1 - https://github.com/hushink/shaul
 - chardetng 1.0.0 - https://github.com/hsivonen/chardetng
 - encode_unicode 1.0.0 - https://github.com/tormol/encode_unicode
 - encoding_rs 0.8.44 - https://github.com/hsivonen/encoding_rs
