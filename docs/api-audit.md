@@ -303,15 +303,18 @@ sidecar 的**语义**仍受保护：`TASK_SCHEMA_VERSION = 1`、`TaskResume.vers
    `rename` 语义与 Unix 不同。跨平台 CI 必须覆盖 Linux/Windows/macOS。
 7. **BT 行为**：leech-only，完成后暂停，不做种。改变这一行为属于 major。
 
-## 6. 1.0 发布前检查清单
+## 6. 发布前检查清单
 
-- [ ] `cargo fmt --all --check`
-- [ ] `cargo clippy --workspace --all-targets --all-features -- -D warnings`
-- [ ] `cargo test --workspace --all-features`
-- [ ] `cargo check --workspace --no-default-features`
-- [ ] `cargo check -p shaul --features bt`
-- [ ] `cargo doc --workspace --no-deps`（`RUSTDOCFLAGS="-D warnings"`）
-- [ ] MSRV 1.95 job 通过
-- [ ] Linux/Windows/macOS CI 矩阵通过
-- [ ] README 中英文示例与 `cargo test --doc` 一致
-- [ ] 发布前再次确认：**未得到用户明确指令，不发布 crates.io、不创建远端仓库**
+- [x] `cargo fmt --all --check`
+- [x] `cargo clippy --workspace --all-targets --all-features -- -D warnings`
+- [x] `cargo test --workspace --all-features`
+- [x] `cargo check --workspace --no-default-features`
+- [x] `cargo check -p shaul --features bt`
+- [x] `cargo doc --workspace --no-deps`（`RUSTDOCFLAGS="-D warnings"`）
+- [x] MSRV 1.95 job 通过
+- [x] Linux/Windows/macOS CI 矩阵通过
+- [x] README 中英文示例与 `cargo test --doc` 一致
+- [x] 发布前再次确认：**未得到用户明确指令，不发布 crates.io、不创建远端仓库**
+
+以上检查在 1.0 发布时完成，并由 CI 持续覆盖；除发布动作本身外不需要每次手工
+重复。

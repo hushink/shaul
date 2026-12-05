@@ -1,10 +1,13 @@
-# shaul 1.x 路线图
+# shaul 路线图
 
-- 更新日期：2026-12-03
-- 基线：1.4.0（运维闭环、通用内容缓存与可选 Xet 已发布）
-- 下一开发线：1.5 流媒体加固（交替音轨/转封装）；DASH 专属后续见
+- 更新日期：2026-12-05
+- 基线：3.3.0（HTTP 工作窃取分段、学习型每主机连接上限、探测携带首个数据
+  切片）
+- 已完成线：1.5 流媒体加固（交替音轨/转封装）与 DASH 多 Period/直播均已
+  交付；本地 Xet CAS fixture 已补齐。DASH 专属后续见
   [shaul-dash README](../crates/shaul-dash/README.zh-CN.md#todo--future-work)。
-  1.3 仍有本地 Xet CAS fixture。
+- 下一开发线：FTP 多连接、HTTP Digest/NTLM、TaskHandle 运行中控制等；HTTP
+  侧已吸收 Prism 的工作窃取、自适应请求与学习型主机上限。
 - 目标：在不破坏 1.0 兼容性的前提下，把 shaul 从“能下载”推进到“可长期运行、可嵌入、可扩展”的生产级下载引擎。
 
 ## 原则
@@ -23,8 +26,8 @@
 | **1.1** | 生产化基础 | 代理、限速、可替换解压器、BlockingEngine 生命周期、批量输入文件 | 已发布 2026-11-19 |
 | **1.2** | 吞吐与多源 | FTP 后端、多文件并发、全局/单主机连接预算、单主机限速、镜像回退、任务优先级 | 已随 1.1.0/1.2.0 交付 |
 | **1.2.0** | 运维闭环与缓存 | 内容寻址缓存、`doctor`/`stats`/`clean`、缓存/队列/连接指标、可选 Xet | 已发布；1.2.1 补 CLI 实时进度 |
-| **1.3** | Hub 差异化 | 可选 Xet 后端、缓存维护、CAS 增量维护 | Xet 已实现，fixture 待补 |
-| **1.3+** | HTTP 方法与队列 | 非 GET 请求、单请求语义、CLI 批量 pause/resume/cancel/list 过滤 | 已实现，待发布 |
+| **1.3** | Hub 差异化 | 可选 Xet 后端、缓存维护、CAS 增量维护 | Xet 已实现，本地 CAS fixture 已补 |
+| **1.3+** | HTTP 方法与队列 | 非 GET 请求、单请求语义、CLI 批量 pause/resume/cancel/list 过滤 | 已发布 |
 | **1.4** | 运维与观测 | OpenTelemetry / Prometheus 适配、残留 `.part` 扫描、磁盘预检 | 已实现（适配文档为主） |
 | **1.5** | 流媒体 | 可选 HLS 与 DASH 后端（点播、AES-128、BYTERANGE、分片续传、HLS/DASH 有界直播、静态/动态多 Period） | 已实现；交替音轨/转封装已补齐 |
 
@@ -242,7 +245,7 @@ pub struct ExtractorFinalizer { /* registry */ }
 - [x] 本地 mock e2e：POST 单次发送、303/307 语义、非幂等不重试、幂等重试。
 - [x] 设计记录见 [ADR 0012](adr/0012-http-request-methods.md)。
 
-### 队列批量操作（已实现，待发布）
+### 队列批量操作（已发布）
 
 - [x] `pause` / `resume` / `cancel` 支持多个 id 和 `--all`。
 - [x] `--all` 默认过滤：pause/cancel = pending+running+paused；
