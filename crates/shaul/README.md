@@ -22,11 +22,11 @@ pipeline from [`shaul-core`](https://crates.io/crates/shaul-core),
 
 ```toml
 [dependencies]
-shaul = "1.2"
+shaul = "5.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 # Optional protocol support:
-# shaul = { version = "1.4", features = ["bt", "dash", "ftp", "hls", "xet"] }
+# shaul = { version = "5.0", features = ["bt", "dash", "ftp", "hls", "xet"] }
 ```
 
 | Feature | Adds |

@@ -34,7 +34,7 @@
 
 ```toml
 [dependencies]
-shaul = { version = "1.2", features = ["bt"] }
+shaul = { version = "5.0", features = ["bt"] }
 ```
 
 也可以直接嵌入 `shaul-bt`：`TorrentParser` 解析 torrent 输入，`BtBackend`

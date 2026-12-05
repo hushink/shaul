@@ -57,10 +57,10 @@
 
 ```toml
 [dependencies]
-shaul-hub = "1.2"
+shaul-hub = "5.0"
 
 # 可选的 Hugging Face Xet 支持：
-# shaul-hub = { version = "1.2", features = ["xet"] }
+# shaul-hub = { version = "5.0", features = ["xet"] }
 ```
 
 Hub 下载总是写入一个目录（`--dir`）；单文件 `--output` 路径会被拒绝，因为

@@ -19,7 +19,7 @@ Most applications should depend on the `shaul` facade with the `dash` feature:
 
 ```toml
 [dependencies]
-shaul = { version = "1.2", features = ["dash"] }
+shaul = { version = "5.0", features = ["dash"] }
 ```
 
 ```console

@@ -34,7 +34,7 @@ The usual entry point is the `shaul` facade with the `bt` feature:
 
 ```toml
 [dependencies]
-shaul = { version = "1.2", features = ["bt"] }
+shaul = { version = "5.0", features = ["bt"] }
 ```
 
 `shaul-bt` can also be embedded directly: `TorrentParser` parses torrent

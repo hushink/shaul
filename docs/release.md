@@ -2,10 +2,10 @@
 
 发布由 `.github/workflows/release-plz.yml` 驱动，配置在 `release-plz.toml`。
 
-当前状态：3.3.0 已发布（2026-12-05）；十个 crate 已在 crates.io 可见。
+当前状态：5.0.0 已发布（2026-12-05）；十个 crate 已在 crates.io 可见。
 `shaul-ed2k` 3.0.0 已通过一次性 bootstrap token 完成首次发布；3.1.0 起
-trusted publishing 已接管，`CARGO_REGISTRY_TOKEN` secret 已删除。3.2.0 与
-3.3.0 均由 release-plz 通过 GitHub OIDC 自动发布，没有重新引入长期 token。
+trusted publishing 已接管，`CARGO_REGISTRY_TOKEN` secret 已删除。3.2.0 起
+均由 release-plz 通过 GitHub OIDC 自动发布，没有重新引入长期 token。
 Xet 作为 `shaul-hub/xet` 与 `shaul/xet` 的可选 feature 发布，没有新增顶层
 crate。`shaul-hls` / `shaul-dash` 的 trusted publishing 配置见下文。
 
