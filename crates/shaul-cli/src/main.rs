@@ -16,7 +16,6 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use clap::{CommandFactory, Parser};
 use shaul::{
     Config, DownloadEngine, DownloadRuntime, Error, Link, Result, TaskId, TaskState,
     is_cross_origin_safe_header,
@@ -35,13 +34,38 @@ use support::{
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
-    let cli = Cli::parse();
-    init_logging(cli.verbose);
-    match run(cli).await {
-        Ok(()) => std::process::ExitCode::SUCCESS,
+    let mut argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if argv.get(1).is_some_and(|arg| arg == "completions") {
+        argv[1] = std::ffi::OsString::from("completion");
+    }
+    args::command()
+        .silence_errors()
+        .run_async_from(argv)
+        .await
+        .into()
+}
+
+/// Runs one parsed command invocation.
+pub(crate) fn run_action<'a>(ctx: &'a zora::Ctx<'a>) -> zora::BoxFuture<'a, zora::Result<()>> {
+    zora::boxed_future(async move { run_cli(ctx).await })
+}
+
+async fn run_cli(ctx: &zora::Ctx<'_>) -> zora::Result<()> {
+    let cli = match args::cli_from(ctx.path, ctx.matches) {
+        Ok(cli) => cli,
         Err(error) => {
             eprintln!("error: {}", redact_message(&error.to_string()));
-            std::process::ExitCode::FAILURE
+            return Err(error);
+        }
+    };
+    init_logging(cli.verbose);
+    match run(cli).await {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            eprintln!("error: {}", redact_message(&error.to_string()));
+            Err(zora::Error::Runtime(zora::RuntimeError::from(
+                error.to_string(),
+            )))
         }
     }
 }
@@ -99,11 +123,6 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Doctor => maintenance::command_doctor(&config, &config_path, json).await,
         Commands::Stats => maintenance::command_stats(&config, json).await,
         Commands::Clean(args) => maintenance::command_clean(&config, args, json).await,
-        Commands::Completions { shell } => {
-            let mut command = Cli::command();
-            clap_complete::generate(shell, &mut command, "shaul", &mut std::io::stdout());
-            Ok(())
-        }
     }
 }
 

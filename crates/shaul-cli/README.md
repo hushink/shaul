@@ -93,7 +93,7 @@ $ shaul doctor
 $ shaul stats
 $ shaul clean --finished --cache
 $ shaul config init|show|get|set|edit|path
-$ shaul completions bash
+$ shaul completion bash
 ```
 
 Common flags: `--dir`, `--output`, `--checksum`, `--verify/--no-verify`,

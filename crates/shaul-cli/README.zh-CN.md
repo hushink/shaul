@@ -91,7 +91,7 @@ $ shaul doctor
 $ shaul stats
 $ shaul clean --finished --cache
 $ shaul config init|show|get|set|edit|path
-$ shaul completions bash
+$ shaul completion bash
 ```
 
 常用参数：`--dir`、`--output`、`--checksum`、`--verify/--no-verify`、
