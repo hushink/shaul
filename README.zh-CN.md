@@ -235,9 +235,11 @@ DASH 链接用 `--include`/`--exclude` 选择变体或 Representation。
   按 `#EXT-X-TARGETDURATION` 轮询，只记录新的 media sequence，达到上限或出现
   `#EXT-X-ENDLIST` 时停止。新分片按 `--connections` 并发下载。直播录制不支持
   续传。
-- 低延迟 playlist 会按顺序录制 `#EXT-X-PART`，并按
-  `#EXT-X-PART-INF:PART-TARGET` 轮询；完整分片到达时若 part 未录完会回滚该
-  分片的 part，保证输出无缺口、无重复。`#EXT-X-PRELOAD-HINT` 会被忽略。
+- 低延迟 playlist 会按顺序录制 `#EXT-X-PART`，按
+  `#EXT-X-PART-INF:PART-TARGET` 轮询，并在服务器声明
+  `CAN-BLOCK-RELOAD=YES` 时使用 `_HLS_msn`/`_HLS_part` blocking 请求。完整
+  分片到达时若 part 未录完会回滚该分片的 part，保证输出无缺口、无重复。
+  `#EXT-X-PRELOAD-HINT` 会被忽略。
 - 支持 TS，以及带单个 `#EXT-X-MAP` 的 fMP4。暂不支持 SAMPLE-AES。
 
 ### DASH

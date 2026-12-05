@@ -247,10 +247,11 @@ HTTPS URLs also accept `/tree/<rev>`, `/blob/<rev>/<path>` and
   new media sequence numbers, and stops at the limit or `#EXT-X-ENDLIST`.
   New segments are downloaded concurrently up to `--connections`. Live captures
   are not resumable.
-- Low-latency playlists record `#EXT-X-PART` parts in order and poll at
-  `#EXT-X-PART-INF:PART-TARGET`; incomplete parts are rolled back when the
-  completed segment arrives so the output has no gaps or duplicates.
-  `#EXT-X-PRELOAD-HINT` is ignored.
+- Low-latency playlists record `#EXT-X-PART` parts in order, poll at
+  `#EXT-X-PART-INF:PART-TARGET` and use `_HLS_msn`/`_HLS_part` blocking
+  requests when the server advertises `CAN-BLOCK-RELOAD=YES`. Incomplete parts
+  are rolled back when the completed segment arrives so the output has no gaps
+  or duplicates. `#EXT-X-PRELOAD-HINT` is ignored.
 - TS output and fMP4 playlists with a single `#EXT-X-MAP`. SAMPLE-AES is not
   supported yet.
 

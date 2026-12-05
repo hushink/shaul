@@ -94,6 +94,8 @@ pub struct MediaPlaylist {
     pub playlist_type: Option<String>,
     /// `#EXT-X-PART-INF:PART-TARGET` in seconds, when present.
     pub part_target: Option<f64>,
+    /// Whether `#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES` was declared.
+    pub can_block_reload: bool,
     /// Low-latency parts for the segment after the last complete segment.
     pub parts: Vec<Part>,
     /// Media sequence number the parts belong to.
@@ -306,6 +308,13 @@ impl Playlist {
                 })?);
                 continue;
             }
+            if let Some(value) = line.strip_prefix("#EXT-X-SERVER-CONTROL:") {
+                let attributes = parse_attributes(value);
+                media.can_block_reload = attributes
+                    .get("CAN-BLOCK-RELOAD")
+                    .is_some_and(|value| value == "YES");
+                continue;
+            }
             if let Some(value) = line.strip_prefix("#EXT-X-PART-INF:") {
                 let attributes = parse_attributes(value);
                 if let Some(target) = attributes.get("PART-TARGET") {
@@ -468,6 +477,7 @@ impl Playlist {
             target_duration: media.target_duration,
             playlist_type: media.playlist_type,
             part_target: media.part_target,
+            can_block_reload: media.can_block_reload,
             parts: media.parts,
             parts_sequence: media.media_sequence + segments_count,
 
@@ -488,6 +498,7 @@ struct MediaState {
     target_duration: Option<u64>,
     playlist_type: Option<String>,
     part_target: Option<f64>,
+    can_block_reload: bool,
     parts: Vec<Part>,
     current_key: Option<Key>,
     encryption: Encryption,
@@ -915,6 +926,7 @@ https://cdn.example.com/seg-001.ts
         let text = r#"#EXTM3U
 #EXT-X-VERSION:9
 #EXT-X-TARGETDURATION:4
+#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES,PART-HOLD-BACK=3.0
 #EXT-X-PART-INF:PART-TARGET=1.0
 #EXT-X-MEDIA-SEQUENCE:10
 #EXTINF:4.0,
@@ -928,6 +940,7 @@ seg10.ts
             panic!("expected a media playlist");
         };
         assert_eq!(media.part_target, Some(1.0));
+        assert!(media.can_block_reload);
         assert_eq!(media.parts_sequence, 11);
         assert_eq!(media.parts.len(), 3);
         assert_eq!(

@@ -1536,10 +1536,28 @@ impl HlsBackend {
                 _ = tokio::time::sleep(target) => {}
             }
 
-            let (text, next_url) = self
+            let blocking = media.can_block_reload;
+            let request_url = if blocking {
+                blocking_target(&media, &seen_parts, last_sequence)
+                    .map(|(msn, part)| with_blocking_params(&media_url, msn, part))
+                    .unwrap_or_else(|| without_blocking_params(&media_url))
+            } else {
+                media_url.clone()
+            };
+            let fetched = self
                 .client
-                .fetch_text(&media_url, &playlist_request, &request.cancel)
-                .await?;
+                .fetch_text(&request_url, &playlist_request, &request.cancel)
+                .await;
+            let (text, next_url) = match fetched {
+                Ok(value) => value,
+                Err(_) if blocking => {
+                    self.client
+                        .fetch_text(&media_url, &playlist_request, &request.cancel)
+                        .await?
+                }
+                Err(error) => return Err(error),
+            };
+            let next_url = without_blocking_params(&next_url);
             let Playlist::Media(next) = Playlist::parse(&next_url, &text)? else {
                 return Err(Error::Backend(
                     "live HLS URL stopped returning a media playlist".to_string(),
@@ -1808,6 +1826,59 @@ fn live_poll_interval(media: &MediaPlaylist) -> Duration {
     Duration::from_secs(media.target_duration.unwrap_or(1).max(1))
 }
 
+/// Next `(_HLS_msn, _HLS_part)` the recorder is waiting for.
+fn blocking_target(
+    media: &MediaPlaylist,
+    seen_parts: &HashSet<Url>,
+    last_sequence: Option<u64>,
+) -> Option<(u64, Option<usize>)> {
+    if !media.parts.is_empty() {
+        if let Some((index, _)) = media
+            .parts
+            .iter()
+            .enumerate()
+            .find(|(_, part)| !part.gap && !seen_parts.contains(&part.uri))
+        {
+            return Some((media.parts_sequence, Some(index)));
+        }
+        // All listed parts are recorded; block until the next part appears or
+        // the completed segment replaces them.
+        return Some((media.parts_sequence, Some(media.parts.len())));
+    }
+    let next = last_sequence
+        .map(|last| last.saturating_add(1))
+        .unwrap_or(media.media_sequence);
+    Some((next, None))
+}
+
+/// Adds blocking-reload hints to a media playlist URL.
+fn with_blocking_params(base: &Url, msn: u64, part: Option<usize>) -> Url {
+    let mut url = base.clone();
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("_HLS_msn", &msn.to_string());
+        if let Some(part) = part {
+            pairs.append_pair("_HLS_part", &part.to_string());
+        }
+    }
+    url
+}
+
+/// Removes blocking-reload hints while keeping unrelated query parameters.
+fn without_blocking_params(url: &Url) -> Url {
+    let retained: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(name, _)| name != "_HLS_msn" && name != "_HLS_part")
+        .map(|(name, value)| (name.into_owned(), value.into_owned()))
+        .collect();
+    let mut clean = url.clone();
+    clean.set_query(None);
+    if !retained.is_empty() {
+        clean.query_pairs_mut().extend_pairs(retained);
+    }
+    clean
+}
+
 /// One recorded low-latency part, kept so an incomplete sequence can be
 /// rolled back if the completed segment arrives.
 struct RecordedPart {
@@ -2039,6 +2110,57 @@ mod tests {
             key: None,
             sequence,
         }
+    }
+
+    #[test]
+    fn blocking_reload_urls_round_trip() {
+        let base = Url::parse("https://example.com/live.m3u8?token=x").unwrap();
+        let with = with_blocking_params(&base, 42, Some(3));
+        let pairs: HashMap<_, _> = with.query_pairs().into_owned().collect();
+        assert_eq!(pairs.get("_HLS_msn").map(String::as_str), Some("42"));
+        assert_eq!(pairs.get("_HLS_part").map(String::as_str), Some("3"));
+        assert_eq!(pairs.get("token").map(String::as_str), Some("x"));
+
+        let clean = without_blocking_params(&with);
+        assert_eq!(clean.as_str(), "https://example.com/live.m3u8?token=x");
+    }
+
+    #[test]
+    fn blocking_target_prefers_unrecorded_parts() {
+        let text = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n\
+            #EXT-X-PART-INF:PART-TARGET=0.5\n#EXT-X-MEDIA-SEQUENCE:0\n\
+            #EXTINF:2.0,\nv0.ts\n\
+            #EXT-X-PART:DURATION=0.5,URI=\"p1.0.ts\"\n\
+            #EXT-X-PART:DURATION=0.5,URI=\"p1.1.ts\"\n";
+        let Playlist::Media(media) =
+            Playlist::parse(&Url::parse("https://example.com/live.m3u8").unwrap(), text).unwrap()
+        else {
+            panic!("expected a media playlist");
+        };
+
+        assert_eq!(
+            blocking_target(&media, &HashSet::new(), Some(0)),
+            Some((1, Some(0)))
+        );
+        let mut seen = HashSet::new();
+        seen.insert(media.parts[0].uri.clone());
+        assert_eq!(blocking_target(&media, &seen, Some(0)), Some((1, Some(1))));
+        let seen: HashSet<Url> = media.parts.iter().map(|part| part.uri.clone()).collect();
+        assert_eq!(blocking_target(&media, &seen, Some(0)), Some((1, Some(2))));
+
+        let no_parts = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:5\n\
+            #EXTINF:2.0,\nv5.ts\n";
+        let Playlist::Media(media) = Playlist::parse(
+            &Url::parse("https://example.com/live.m3u8").unwrap(),
+            no_parts,
+        )
+        .unwrap() else {
+            panic!("expected a media playlist");
+        };
+        assert_eq!(
+            blocking_target(&media, &HashSet::new(), Some(5)),
+            Some((6, None))
+        );
     }
 
     #[test]
@@ -2402,11 +2524,13 @@ mod tests {
     }
 
     const LL_FIRST: &str = "#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:2\n\
+        #EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES\n\
         #EXT-X-PART-INF:PART-TARGET=0.05\n#EXT-X-MEDIA-SEQUENCE:0\n\
         #EXTINF:2.0,\nv0.ts\n\
         #EXT-X-PART:DURATION=1.0,URI=\"p1.0.ts\"\n\
         #EXT-X-PART:DURATION=1.0,URI=\"p1.1.ts\"\n";
     const LL_SECOND: &str = "#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:2\n\
+        #EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES\n\
         #EXT-X-PART-INF:PART-TARGET=0.05\n#EXT-X-MEDIA-SEQUENCE:0\n\
         #EXTINF:2.0,\nv0.ts\n#EXTINF:2.0,\nv1.ts\n\
         #EXT-X-PART:DURATION=1.0,URI=\"p2.0.ts\"\n#EXT-X-ENDLIST\n";
@@ -2443,7 +2567,8 @@ mod tests {
                     let mut buf = vec![0_u8; 4096];
                     let read = stream.read(&mut buf).await.unwrap_or(0);
                     let request = String::from_utf8_lossy(&buf[..read]);
-                    let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let target = request.split_whitespace().nth(1).unwrap_or("/");
+                    let path = target.split('?').next().unwrap_or("/").to_string();
                     let body: Vec<u8> = match path.as_str() {
                         "/video.m3u8" => {
                             let fetch = video_fetches.fetch_add(1, Ordering::SeqCst);
@@ -2499,21 +2624,30 @@ mod tests {
     async fn spawn_ll_hls_server(
         first: &'static str,
         second: &'static str,
-    ) -> (String, tokio::task::JoinHandle<()>) {
+    ) -> (
+        String,
+        tokio::task::JoinHandle<()>,
+        Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let fetches = Arc::new(AtomicU64::new(0));
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = requests.clone();
         let handle = tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
                 let fetches = fetches.clone();
+                let requests = recorded.clone();
                 tokio::spawn(async move {
                     let mut buf = vec![0_u8; 4096];
                     let read = stream.read(&mut buf).await.unwrap_or(0);
                     let request = String::from_utf8_lossy(&buf[..read]);
-                    let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let target = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    requests.lock().unwrap().push(target.clone());
+                    let path = target.split('?').next().unwrap_or("/").to_string();
                     let body: Vec<u8> = match path.as_str() {
                         "/live.m3u8" => {
                             let fetch = fetches.fetch_add(1, Ordering::SeqCst);
@@ -2546,15 +2680,15 @@ mod tests {
                 });
             }
         });
-        (origin, handle)
+        (origin, handle, requests)
     }
 
     async fn record_ll_hls(
         first: &'static str,
         second: &'static str,
         task_options: TaskOptions,
-    ) -> Vec<u8> {
-        let (origin, server) = spawn_ll_hls_server(first, second).await;
+    ) -> (Vec<u8>, Vec<String>) {
+        let (origin, server, requests) = spawn_ll_hls_server(first, second).await;
         let destination = tempfile::tempdir().unwrap();
         let core = CoreConfig::default();
         let backend = HlsBackend::new(
@@ -2598,12 +2732,13 @@ mod tests {
         let DownloadOutcome::Completed(files) = outcome else {
             panic!("expected a completed download");
         };
-        std::fs::read(&files[0].path).unwrap()
+        let requests = requests.lock().unwrap().clone();
+        (std::fs::read(&files[0].path).unwrap(), requests)
     }
 
     #[tokio::test]
     async fn records_low_latency_parts_and_skips_covered_segments() {
-        let bytes = record_ll_hls(
+        let (bytes, requests) = record_ll_hls(
             LL_FIRST,
             LL_SECOND,
             TaskOptions {
@@ -2613,11 +2748,17 @@ mod tests {
         )
         .await;
         assert_eq!(bytes, b"V0P1.0P1.1P2.0");
+        assert!(
+            requests
+                .iter()
+                .any(|path| path.contains("_HLS_msn=1") && path.contains("_HLS_part=2")),
+            "blocking reload hints were not sent: {requests:?}"
+        );
     }
 
     #[tokio::test]
     async fn falls_back_to_the_completed_segment_when_parts_are_incomplete() {
-        let bytes = record_ll_hls(
+        let (bytes, _requests) = record_ll_hls(
             LL_PARTIAL_FIRST,
             LL_PARTIAL_SECOND,
             TaskOptions {

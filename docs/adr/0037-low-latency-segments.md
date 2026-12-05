@@ -27,17 +27,22 @@ shaul 是文件下载器，不负责播放。需要判断“块级”支持对�
     窗口跳跃），回滚该 sequence 已录 part 并下载完整分片，保证最终字节完整；
   - 轮询间隔优先使用 `PART-TARGET`（限制在 0.05–60 秒），否则沿用
     `TARGETDURATION`；
-  - `#EXT-X-PRELOAD-HINT` 只忽略而不下载（part 尚未生成）；不发送 blocking
-    reload 参数，也不处理 `#EXT-X-SKIP` delta updates；
-  - 交替音轨使用同一套 part 录制/回滚逻辑，音视频窗口保持一致。
+  - 解析 `#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES`。支持时，下一次媒体
+    playlist 请求携带 `_HLS_msn`/`_HLS_part`：指向下一个未录制的 part；若当前
+    playlist 的 part 已全部录制，则请求下一个 part 索引（服务端用完整分片替代
+    时同样会满足）。blocking 请求失败时回退为普通请求；
+  - `#EXT-X-PRELOAD-HINT` 只忽略而不下载（part 尚未生成）；不处理
+    `#EXT-X-SKIP` delta updates；
+  - 交替音轨使用同一套 part 录制/回滚逻辑；音频 playlist 的刷新暂不携带
+    blocking 参数（视频请求会推进整体录制）。
 - DASH 不实现 chunk 级调度或 part 级拼接；若后续需要更低的首字节延迟或
   chunk 级语义，应单独设计状态机并补充 fixture。
 
 ## Consequences
 
 - HLS 直播录制可获得 part 级延迟；完整分片回退保证最终文件不含缺口或重复。
-- 不引入 PRELOAD-HINT 竞态、blocking reload 超时和 SKIP 合并的复杂度；
-  延迟下限由 `PART-TARGET` 轮询间隔决定。
+- 支持 blocking reload 的服务端可减少空轮询；不支持时仍按 `PART-TARGET`
+  轮询。不引入 PRELOAD-HINT 竞态或 SKIP 合并的复杂度。
 - DASH 服务器若不支持提前请求，仍按普通分片工作；chunk 级调度仍不存在。
 - 需要“边播边下”或对视频/音频都做 part 级同步的用户应使用播放器或独立
   工具。
