@@ -17,8 +17,7 @@ shaul-http = { version = "4.0.1", path = "crates/shaul-http" }
 base64 = "0.23"
 bytes = "1"
 cbc = { version = "0.2", features = ["alloc", "block-padding"] }
-clap = { version = "4.6", features = ["derive", "env", "wrap_help"] }
-clap_complete = "4.6"
+zora = { version = "0.2.17", features = ["async"] }
 digest = "0.11"
 directories = "6"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

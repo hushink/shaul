@@ -20,8 +20,7 @@ path = "src/main.rs"
 doc = false
 
 [dependencies]
-clap.workspace = true
-clap_complete.workspace = true
+zora.workspace = true
 directories.workspace = true
 fs4.workspace = true
 futures-util.workspace = true
