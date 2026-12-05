@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.4.0](https://github.com/hushink/shaul/compare/shaul-v3.3.0...shaul-v3.4.0) - 2026-12-05
+
+### Added
+
+- *(ftp)* download large files over parallel connections
+
 ## [3.3.0](https://github.com/hushink/shaul/compare/shaul-v3.2.0...shaul-v3.3.0) - 2026-12-05
 
 ### Added
