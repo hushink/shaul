@@ -56,6 +56,8 @@ pub struct RequestRecord {
     pub range: Option<String>,
     /// Raw `If-Range` header, when present.
     pub if_range: Option<String>,
+    /// Raw `Authorization` header, when present.
+    pub authorization: Option<String>,
     /// Response status; 0 when the connection was reset without a response.
     pub status: u16,
     /// Body bytes actually written.
@@ -436,6 +438,7 @@ async fn handle_request(
         path: request.path.clone(),
         range: request.headers.get("range").cloned(),
         if_range: request.headers.get("if-range").cloned(),
+        authorization: request.headers.get("authorization").cloned(),
         status: 0,
         bytes_sent: 0,
         started_at,
@@ -498,6 +501,23 @@ async fn serve(
         let _ = stream.write_all(head.as_bytes()).await;
         record.duration = started.elapsed();
         return (record, true);
+    }
+
+    if let Some(digest) = &route.route.digest {
+        let authorized = request
+            .headers
+            .get("authorization")
+            .is_some_and(|value| value.to_ascii_lowercase().starts_with("digest "));
+        if !authorized {
+            record.status = 401;
+            let head = format!(
+                "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"{}\", nonce=\"{}\", qop=\"auth\", algorithm=MD5, opaque=\"shaul-test\"\r\nContent-Length: 0\r\n\r\n",
+                digest.realm, digest.nonce
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            record.duration = started.elapsed();
+            return (record, true);
+        }
     }
 
     let total = route.route.len;

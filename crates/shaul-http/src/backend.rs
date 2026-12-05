@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::budget::{ConnectionBudget, ConnectionPermit};
+use crate::digest::{Challenge, DigestAuth};
 use crate::filename::parse_content_disposition;
 use crate::rate::{RateLimiter, RateLimiters};
 use crate::work::{Piece, SegmentTable, SliceSizer, Work};
@@ -80,6 +81,7 @@ struct HttpRuntime {
     host_rates: StdMutex<HashMap<String, Arc<RateLimiter>>>,
     task_rates: TaskRates,
     active_connections: Arc<AtomicU64>,
+    digest: StdMutex<HashMap<String, Arc<DigestAuth>>>,
 }
 
 impl HttpRuntime {
@@ -124,8 +126,74 @@ impl HttpRuntime {
             host_rates: StdMutex::new(HashMap::new()),
             task_rates: Arc::new(StdMutex::new(HashMap::new())),
             active_connections: Arc::new(AtomicU64::new(0)),
+            digest: StdMutex::new(HashMap::new()),
         })
     }
+
+    fn store_digest(&self, url: &Url, auth: Arc<DigestAuth>) {
+        let Some(key) = digest_key(url, auth.username()) else {
+            return;
+        };
+        self.digest
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key, auth);
+    }
+
+    fn digest_authorization(
+        &self,
+        url: &Url,
+        method: &Method,
+        request: &shaul_core::RequestOptions,
+    ) -> Option<String> {
+        let username = match &request.auth {
+            Some(shaul_core::Auth::Basic { username, .. }) => {
+                shaul_core::expand_env(username).ok()?
+            }
+            _ => return None,
+        };
+        let key = digest_key(url, &username)?;
+        let auth = self
+            .digest
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key)
+            .cloned()?;
+        if auth.username() != username {
+            return None;
+        }
+        Some(auth.authorization(method, &digest_uri(url)))
+    }
+}
+
+fn digest_auth_for(request: &DownloadRequest, response: &Response) -> Option<Arc<DigestAuth>> {
+    let (username, password) = match &request.options.request.auth {
+        Some(shaul_core::Auth::Basic { username, password }) => (
+            shaul_core::expand_env(username).ok()?,
+            shaul_core::expand_env(password).ok()?,
+        ),
+        _ => return None,
+    };
+    let challenge = Challenge::from_headers(response.headers())?;
+    Some(Arc::new(DigestAuth::new(challenge, username, password)))
+}
+
+fn digest_key(url: &Url, username: &str) -> Option<String> {
+    let host = url.host_str()?;
+    Some(format!(
+        "{}:{}|{username}",
+        host,
+        url.port_or_known_default().unwrap_or_default()
+    ))
+}
+
+fn digest_uri(url: &Url) -> String {
+    let mut uri = url.path().to_string();
+    if let Some(query) = url.query() {
+        uri.push('?');
+        uri.push_str(query);
+    }
+    uri
 }
 
 impl HttpBackend {
@@ -1161,6 +1229,7 @@ impl HttpBackend {
             0
         };
         let mut attempt = 0u32;
+        let mut digest_attempted = false;
         loop {
             let range = if single_shot {
                 None
@@ -1193,6 +1262,15 @@ impl HttpBackend {
                 Ok((response, captured, final_url, permit)) => {
                     let status = response.status();
                     let retry_after = retry_after(response.headers());
+                    if status == StatusCode::UNAUTHORIZED
+                        && !single_shot
+                        && !digest_attempted
+                        && let Some(auth) = digest_auth_for(request, &response)
+                    {
+                        self.runtime()?.store_digest(&final_url, auth);
+                        digest_attempted = true;
+                        continue;
+                    }
                     if status.is_server_error()
                         || status == StatusCode::REQUEST_TIMEOUT
                         || status == StatusCode::TOO_MANY_REQUESTS
@@ -1353,6 +1431,19 @@ impl HttpBackend {
         let runtime = self.runtime()?;
 
         for _ in 0..MAX_REDIRECTS {
+            let existing_authorization = headers
+                .get(AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            let may_replace = existing_authorization
+                .as_deref()
+                .is_none_or(|value| value.starts_with("Basic "));
+            if may_replace
+                && let Some(value) =
+                    runtime.digest_authorization(&current, &method, &options.request)
+            {
+                insert_header(&mut headers, "authorization", &value)?;
+            }
             let permit = runtime
                 .budget
                 .acquire(current.host_str().unwrap_or_default(), cancel)

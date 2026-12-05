@@ -2,6 +2,13 @@
 
 use crate::fault::Fault;
 
+/// Digest challenge published by a route.
+#[derive(Clone, Debug)]
+pub(crate) struct DigestConfig {
+    pub(crate) realm: String,
+    pub(crate) nonce: String,
+}
+
 /// Description of one path served by [`TestServer`](crate::TestServer).
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -14,6 +21,7 @@ pub struct Route {
     pub(crate) last_modified: Option<String>,
     pub(crate) range_support: bool,
     pub(crate) faults: Vec<Fault>,
+    pub(crate) digest: Option<DigestConfig>,
 }
 
 impl Route {
@@ -28,7 +36,19 @@ impl Route {
             last_modified: None,
             range_support: true,
             faults: Vec::new(),
+            digest: None,
         }
+    }
+
+    /// Challenges requests with a Digest `WWW-Authenticate` header unless they
+    /// already carry an `Authorization: Digest ...` credential.
+    #[must_use]
+    pub fn require_digest(mut self, realm: impl Into<String>, nonce: impl Into<String>) -> Self {
+        self.digest = Some(DigestConfig {
+            realm: realm.into(),
+            nonce: nonce.into(),
+        });
+        self
     }
 
     /// Selects the content seed.

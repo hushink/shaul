@@ -23,7 +23,9 @@
   不续传、不使用镜像
 - 通过 `HttpBackend::download_range` 下载精确字节区间；服务器忽略 `Range`
   时回退到完整对象
-- 自定义请求头，以及 bearer、basic 或 header 认证
+- 自定义请求头，以及 bearer、basic 或 header 认证；收到 `401` 挑战后支持
+  HTTP Digest（`MD5`、`MD5-sess`、`SHA-256`、`SHA-256-sess`、`qop=auth`），
+  不支持 NTLM
 - HTTP/HTTPS/SOCKS5 代理、全局/单主机/单任务限速与活动请求预算
 - SHA-256/SHA-512/SHA-1/MD5 校验，以及 `Digest` 与 `Content-MD5`
 - 已知校验值和大小的情况下，可选命中内容寻址缓存

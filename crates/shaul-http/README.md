@@ -26,7 +26,9 @@ multi-protocol download engine.
   without segmentation, resume or mirrors
 - Exact byte-range downloads via `HttpBackend::download_range`, with a
   full-object fallback when a server ignores `Range`
-- Custom headers and bearer, basic or header authentication
+- Custom headers and bearer, basic or header authentication, plus HTTP Digest
+  (`MD5`, `MD5-sess`, `SHA-256`, `SHA-256-sess`, `qop=auth`) after a `401`
+  challenge; NTLM is not supported
 - HTTP/HTTPS/SOCKS5 proxy, global/per-host/per-task bandwidth limits and
   active request budgets
 - SHA-256/SHA-512/SHA-1/MD5 checksums, `Digest` and `Content-MD5`

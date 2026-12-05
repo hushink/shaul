@@ -396,6 +396,41 @@ async fn serves_multiple_requests_over_one_connection() {
 }
 
 #[tokio::test]
+async fn challenges_digest_then_accepts_credentials() {
+    let server = TestServer::builder()
+        .route(Route::new("/f", 64).require_digest("shaul", "nonce-1"))
+        .start()
+        .await
+        .unwrap();
+    let challenged = send(&server, &get("/f")).await;
+    assert_eq!(challenged.status, 401);
+    assert!(challenged.headers["www-authenticate"].starts_with("Digest "));
+    assert!(challenged.headers["www-authenticate"].contains("realm=\"shaul\""));
+    let authorized = send(
+        &server,
+        &get_with(
+            "/f",
+            &[("Authorization", "Digest username=\"u\", response=\"x\"")],
+        ),
+    )
+    .await;
+    assert_eq!(authorized.status, 200);
+    assert_eq!(authorized.body, pattern(64, 0));
+
+    let stats = server.stats();
+    assert_eq!(stats.requests[0].status, 401);
+    assert_eq!(stats.requests[0].authorization, None);
+    assert!(
+        stats.requests[1]
+            .authorization
+            .as_deref()
+            .unwrap()
+            .starts_with("Digest ")
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn records_ranges_and_waits_for_requests() {
     let server = TestServer::builder()
         .file("/f", 8192)
