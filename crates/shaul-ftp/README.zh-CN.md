@@ -7,10 +7,12 @@
 
 [shaul](https://crates.io/crates/shaul) 的 FTP 后端。
 
-该 crate 提供可选的 `ftp://` parser，以及单流、可续传的 FTP backend；以 `/`
-结尾的 URL 会递归下载目录。它使用
+该 crate 提供可选的 `ftp://` / `ftps://` / `ftpsi://` parser，以及可续传的
+FTP backend；以 `/` 结尾的 URL 会递归下载目录。它使用
 [`suppaftp`](https://crates.io/crates/suppaftp)，并在服务器支持时使用
-`SIZE`、`MDTM` 与 `REST`。FTP 没有 Range 请求，因此下载不分片。
+`SIZE`、`MDTM` 与 `REST`。FTP 没有 Range 请求，但服务器通过 `FEAT` 广告
+`REST STREAM` 时，大文件会按 `connections` 拆分到多个控制/数据连接；小文件
+与不支持 REST 的服务器仍走单流。
 
 ## 用法
 
@@ -31,8 +33,10 @@ $ shaul download ftp://user:password@example.com/pub/file.bin --dir ./downloads
 ## 说明
 
 - 认证使用 URL userinfo 或 `--basic` 提供的 Basic 凭据。
-- 续传使用 `REST` 加 `SIZE`/`MDTM`；若服务器拒绝 `REST`，shaul 会重新连接
-  并从零开始。
+- 续传使用 `REST` 加 `SIZE`/`MDTM`，并记录已完成的字节区间。若服务器广告
+  `REST STREAM` 后仍拒绝重启，shaul 会重新连接并以单流从零开始。
+- 大文件下载为每个 worker 建立独立的控制/数据连接，并逐块记录完成区间；
+  取消后的多连接任务只续传缺失的 chunk。
 - 已知校验值和文件大小时，FTP 传输也会参与可选的内容寻址缓存。
 - 全局与单任务限速会作用于 FTP 数据流。
 - `ftps://` 启用显式 FTPS（`AUTH TLS`），`ftpsi://` 启用隐式 FTPS（从第一个

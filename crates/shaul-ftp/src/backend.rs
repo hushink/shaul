@@ -1,9 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -12,13 +12,14 @@ use shaul_core::rate::RateLimiter;
 use shaul_core::{
     Auth, BackendCapabilities, ByteRange, ConfigCell, ContentCache, CoreConfig, DownloadBackend,
     DownloadOutcome, DownloadRequest, Error, EventKind, EventSink, FileOutcome, FileResume,
-    Resource, ResourceFile, ResourceKind, Result, TaskResume, Validator, VerifyMode, metrics,
-    part_path, sanitize_file_name,
+    Resource, ResourceFile, ResourceKind, Result, TaskResume, Validator, VerifyMode, merge_ranges,
+    metrics, missing_ranges, part_path, sanitize_file_name, split_range,
 };
 use suppaftp::tokio::{AsyncRustlsConnector, AsyncRustlsFtpStream};
 use suppaftp::types::FileType;
 use suppaftp::{FtpError, Status};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
+use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -31,9 +32,24 @@ const MAX_DIRECTORY_DEPTH: usize = 8;
 /// Maximum number of files accepted from one FTP directory download.
 const MAX_DIRECTORY_FILES: usize = 10_000;
 
-/// Single-stream, resumable FTP backend.
+/// Resumable FTP backend with optional multi-connection range transfers.
 pub struct FtpBackend {
     config: ConfigCell<CoreConfig>,
+}
+
+enum SegmentedFtpOutcome {
+    /// The file was downloaded and finalized by the segmented path.
+    Completed(DownloadOutcome),
+    /// REST was advertised but failed; the caller must restart from zero.
+    FallbackFromZero,
+    /// The segmented path did not start; the caller continues unchanged.
+    FallbackUnchanged,
+}
+
+enum SegmentError {
+    RestUnsupported,
+    Cancelled,
+    Fatal(Error),
 }
 
 impl FtpBackend {
@@ -121,6 +137,370 @@ impl FtpBackend {
         }
         Ok(DownloadOutcome::Completed(files))
     }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn transfer_segmented(
+        &self,
+        request: &DownloadRequest,
+        remote_path: &str,
+        secure: bool,
+        implicit: bool,
+        host: &str,
+        port: u16,
+        final_path: &Path,
+        part: &Path,
+        key: &str,
+        checksum: Option<shaul_core::Checksum>,
+        validator: Validator,
+        total: u64,
+        completed: Vec<ByteRange>,
+        task_resume: &mut TaskResume,
+        rate_bps: Option<u64>,
+    ) -> Result<SegmentedFtpOutcome> {
+        let chunk_size = effective_segment_size(
+            total,
+            request.options.segment_size,
+            request.options.connections,
+        );
+        let mut chunks = Vec::new();
+        for range in missing_ranges(total, &completed) {
+            chunks.extend(split_range(range, chunk_size));
+        }
+        if chunks.len() < 2 {
+            return Ok(SegmentedFtpOutcome::FallbackUnchanged);
+        }
+
+        let relative = relative_path(&request.destination, final_path);
+        let mut file_resume = FileResume {
+            url: key.to_string(),
+            final_path: manifest_path(&request.destination, final_path),
+            part_path: manifest_path(&request.destination, part),
+            validator,
+            total_size: Some(total),
+            segment_size: chunk_size,
+            completed,
+            checksum,
+            metadata: BTreeMap::new(),
+            updated_at_ms: 0,
+        };
+        file_resume.normalize();
+
+        if file_resume.completed.is_empty() {
+            remove_if_exists(part).await?;
+            tokio::fs::write(part, []).await?;
+        }
+        let handle = tokio::fs::OpenOptions::new().write(true).open(part).await?;
+        handle.set_len(total).await?;
+        handle.sync_all().await?;
+        drop(handle);
+
+        task_resume
+            .files
+            .insert(key.to_string(), file_resume.clone());
+        request.checkpoint.save(task_resume).await?;
+
+        let progress = Arc::new(AtomicU64::new(file_resume.completed_bytes()));
+        request.events.emit(EventKind::FileStarted {
+            task_id: request.task_id,
+            file: relative.clone(),
+            total_bytes: Some(total),
+        });
+        let progress_stop = CancellationToken::new();
+        let _progress_guard = ProgressGuard(progress_stop.clone());
+        let reporter = spawn_progress_reporter(
+            request.events.clone(),
+            request.task_id,
+            relative,
+            Some(total),
+            progress.clone(),
+            progress_stop.clone(),
+        );
+
+        let queue = Arc::new(StdMutex::new(VecDeque::from(chunks)));
+        let state = Arc::new(AsyncMutex::new(task_resume.clone()));
+        let checkpoint_lock = Arc::new(AsyncMutex::new(()));
+        let rest_failed = Arc::new(AtomicBool::new(false));
+        let child_cancel = request.cancel.child_token();
+        let rate = rate_bps.map(|bps| Arc::new(RateLimiter::new(bps)));
+        let ca_certificate = self.ca_certificate();
+        let workers = request
+            .options
+            .connections
+            .max(1)
+            .min(queue.lock().map(|queue| queue.len()).unwrap_or(1));
+
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..workers {
+            set.spawn(segmented_ftp_worker(
+                request.clone(),
+                remote_path.to_string(),
+                secure,
+                implicit,
+                host.to_string(),
+                port,
+                part.to_path_buf(),
+                key.to_string(),
+                queue.clone(),
+                state.clone(),
+                checkpoint_lock.clone(),
+                progress.clone(),
+                child_cancel.clone(),
+                rate.clone(),
+                rest_failed.clone(),
+                ca_certificate.clone(),
+            ));
+        }
+
+        let mut first_error = None;
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok(Ok(())) => {}
+                Ok(Err(SegmentError::Cancelled)) => {}
+                Ok(Err(SegmentError::RestUnsupported)) => {
+                    rest_failed.store(true, Ordering::SeqCst);
+                    child_cancel.cancel();
+                }
+                Ok(Err(SegmentError::Fatal(error))) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                    child_cancel.cancel();
+                }
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error =
+                            Some(Error::Other(format!("FTP segment worker failed: {error}")));
+                    }
+                    child_cancel.cancel();
+                }
+            }
+        }
+        progress_stop.cancel();
+        let _ = reporter.await;
+        *task_resume = state.lock().await.clone();
+
+        if rest_failed.load(Ordering::SeqCst) {
+            remove_if_exists(part).await?;
+            tokio::fs::write(part, []).await?;
+            task_resume.files.remove(key);
+            request.checkpoint.save(task_resume).await?;
+            return Ok(SegmentedFtpOutcome::FallbackFromZero);
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        if request.cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+
+        let completed_now = task_resume
+            .files
+            .get(key)
+            .map(FileResume::completed_bytes)
+            .unwrap_or(0);
+        if completed_now < total {
+            return Err(Error::Backend(format!(
+                "FTP transfer ended at {completed_now} of {total} bytes"
+            )));
+        }
+        let handle = tokio::fs::OpenOptions::new().write(true).open(part).await?;
+        handle.sync_all().await?;
+        drop(handle);
+        ensure_parent(final_path).await?;
+        remove_if_exists(final_path).await?;
+        tokio::fs::rename(part, final_path).await?;
+        let actual_size = tokio::fs::metadata(final_path).await?.len();
+        file_resume.completed = if actual_size > 0 {
+            vec![ByteRange::new(0, actual_size)?]
+        } else {
+            Vec::new()
+        };
+        file_resume.total_size = Some(actual_size);
+        file_resume.normalize();
+        task_resume
+            .files
+            .insert(key.to_string(), file_resume.clone());
+        request.checkpoint.save(task_resume).await?;
+        let relative = relative_path(&request.destination, final_path);
+        request.events.emit(EventKind::Progress {
+            task_id: request.task_id,
+            file: relative.clone(),
+            downloaded_bytes: actual_size,
+            total_bytes: Some(actual_size),
+        });
+        Ok(SegmentedFtpOutcome::Completed(DownloadOutcome::Completed(
+            vec![FileOutcome::new(
+                final_path.to_path_buf(),
+                relative,
+                actual_size,
+                file_resume.checksum.clone(),
+                false,
+            )],
+        )))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn segmented_ftp_worker(
+    request: DownloadRequest,
+    remote_path: String,
+    secure: bool,
+    implicit: bool,
+    host: String,
+    port: u16,
+    part: PathBuf,
+    key: String,
+    queue: Arc<StdMutex<VecDeque<ByteRange>>>,
+    state: Arc<AsyncMutex<TaskResume>>,
+    checkpoint_lock: Arc<AsyncMutex<()>>,
+    progress: Arc<AtomicU64>,
+    cancel: CancellationToken,
+    rate: Option<Arc<RateLimiter>>,
+    rest_failed: Arc<AtomicBool>,
+    ca_certificate: Option<PathBuf>,
+) -> std::result::Result<(), SegmentError> {
+    let mut part_file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(&part)
+        .await
+        .map_err(|error| SegmentError::Fatal(Error::Io(error)))?;
+    loop {
+        if cancel.is_cancelled() || rest_failed.load(Ordering::SeqCst) {
+            break;
+        }
+        let chunk = {
+            let mut queue = queue.lock().map_err(|_| {
+                SegmentError::Fatal(Error::Other("FTP work queue poisoned".to_string()))
+            })?;
+            queue.pop_front()
+        };
+        let Some(chunk) = chunk else {
+            break;
+        };
+        let start = usize::try_from(chunk.start).map_err(|_| {
+            SegmentError::Fatal(Error::Backend("FTP offset is too large".to_string()))
+        })?;
+        let mut stream = connect_stream(
+            &request,
+            ca_certificate.as_deref(),
+            secure,
+            implicit,
+            &host,
+            port,
+        )
+        .await
+        .map_err(SegmentError::Fatal)?;
+        login_stream(&request, &mut stream)
+            .await
+            .map_err(SegmentError::Fatal)?;
+        if start > 0 {
+            stream
+                .resume_transfer(start)
+                .await
+                .map_err(|error| SegmentError::Fatal(ftp_error(error)))?;
+        }
+        let transfer =
+            tokio::time::timeout(request.options.timeout, stream.retr_as_stream(&remote_path))
+                .await;
+        let mut transfer = match transfer {
+            Ok(Ok(transfer)) => transfer,
+            Ok(Err(error)) => {
+                if start > 0 {
+                    rest_failed.store(true, Ordering::SeqCst);
+                    cancel.cancel();
+                    return Err(SegmentError::RestUnsupported);
+                }
+                return Err(SegmentError::Fatal(ftp_error(error)));
+            }
+            Err(_) => {
+                return Err(SegmentError::Fatal(Error::Backend(
+                    "FTP RETR timed out".to_string(),
+                )));
+            }
+        };
+        part_file
+            .seek(SeekFrom::Start(chunk.start))
+            .await
+            .map_err(|error| SegmentError::Fatal(Error::Io(error)))?;
+        let mut remaining = chunk.len();
+        let mut buffer = vec![0u8; READ_BUFFER_SIZE];
+        while remaining > 0 {
+            let want = remaining.min(buffer.len() as u64) as usize;
+            let read = tokio::select! {
+                _ = cancel.cancelled() => return Err(SegmentError::Cancelled),
+                result = tokio::time::timeout(
+                    request.options.timeout,
+                    transfer.read(&mut buffer[..want]),
+                ) => match result {
+                    Ok(result) => result.map_err(|error| {
+                        SegmentError::Fatal(Error::Backend(format!("FTP read: {error}")))
+                    })?,
+                    Err(_) => {
+                        return Err(SegmentError::Fatal(Error::Backend(
+                            "FTP read timed out".to_string(),
+                        )));
+                    }
+                },
+            };
+            if read == 0 {
+                return Err(SegmentError::Fatal(Error::Backend(
+                    "FTP range ended before the requested offset was reached".to_string(),
+                )));
+            }
+            if let Some(rate) = &rate {
+                rate.throttle(read as u64, &cancel)
+                    .await
+                    .map_err(SegmentError::Fatal)?;
+            }
+            part_file
+                .write_all(&buffer[..read])
+                .await
+                .map_err(|error| SegmentError::Fatal(Error::Io(error)))?;
+            progress.fetch_add(read as u64, Ordering::Relaxed);
+            remaining -= read as u64;
+        }
+        // The range is complete. Drop both connections instead of waiting for
+        // the transfer-complete reply: servers answer 226 when the range ended
+        // at EOF and 426 when the client intentionally stopped early.
+        drop(transfer);
+        drop(stream);
+        part_file
+            .sync_all()
+            .await
+            .map_err(|error| SegmentError::Fatal(Error::Io(error)))?;
+        let snapshot = {
+            let _guard = checkpoint_lock.lock().await;
+            let mut state = state.lock().await;
+            if let Some(entry) = state.files.get_mut(&key) {
+                entry.completed.push(chunk);
+                entry.normalize();
+            }
+            state.clone()
+        };
+        request
+            .checkpoint
+            .save(&snapshot)
+            .await
+            .map_err(SegmentError::Fatal)?;
+    }
+    Ok(())
+}
+
+fn contiguous_end(completed: &[ByteRange]) -> u64 {
+    let merged = merge_ranges(completed.to_vec());
+    if merged.len() == 1 && merged[0].start == 0 {
+        merged[0].end
+    } else {
+        0
+    }
+}
+
+fn effective_segment_size(total: u64, requested: u64, connections: usize) -> u64 {
+    const MIN: u64 = 64 * 1024;
+    let requested = requested.max(MIN);
+    let fanout = (connections.max(1) as u64).saturating_mul(4);
+    let target = total / fanout.max(1);
+    requested.min(target.max(MIN))
 }
 
 struct RemoteFile {
@@ -504,19 +884,77 @@ impl DownloadBackend for FtpBackend {
             .ok()
             .map(|metadata| metadata.len())
             .unwrap_or(0);
-        let mut offset = if resume_valid {
-            let completed = stored
+        let stored_completed = if resume_valid {
+            stored
                 .as_ref()
-                .map(FileResume::completed_bytes)
-                .unwrap_or_default();
-            completed.min(existing_len).min(total.unwrap_or(u64::MAX))
+                .map(|stored| stored.completed.clone())
+                .unwrap_or_default()
         } else {
-            0
+            Vec::new()
         };
-        if let Some(total) = total
-            && offset > total
+        let mut offset = contiguous_end(&stored_completed)
+            .min(existing_len)
+            .min(total.unwrap_or(u64::MAX));
+
+        if request.options.connections > 1
+            && let Some(total) = total
+            && total > 0
         {
-            offset = total;
+            let completed = if resume_valid {
+                let ranges = stored
+                    .as_ref()
+                    .map(|stored| stored.completed.clone())
+                    .unwrap_or_default();
+                shaul_core::range::clamp_to_len(&ranges, existing_len.min(total))
+            } else {
+                Vec::new()
+            };
+            let chunk_size = effective_segment_size(
+                total,
+                request.options.segment_size,
+                request.options.connections,
+            );
+            let chunk_count: usize = missing_ranges(total, &completed)
+                .into_iter()
+                .map(|range| split_range(range, chunk_size).len())
+                .sum();
+            let rest_supported = chunk_count >= 2
+                && matches!(
+                    tokio::time::timeout(request.options.timeout, stream.feat()).await,
+                    Ok(Ok(features)) if features.contains_key("REST")
+                );
+            if rest_supported {
+                match self
+                    .transfer_segmented(
+                        &request,
+                        &remote_path,
+                        secure,
+                        implicit,
+                        &host,
+                        port,
+                        &final_path,
+                        &part,
+                        &key,
+                        checksum.clone(),
+                        validator.clone(),
+                        total,
+                        completed,
+                        &mut task_resume,
+                        request.options.rate_limit_bps(),
+                    )
+                    .await?
+                {
+                    SegmentedFtpOutcome::Completed(outcome) => return Ok(outcome),
+                    SegmentedFtpOutcome::FallbackFromZero => {
+                        warning(
+                            &request,
+                            "FTP server advertised REST but rejected it; restarting with a single stream",
+                        );
+                        offset = 0;
+                    }
+                    SegmentedFtpOutcome::FallbackUnchanged => {}
+                }
+            }
         }
 
         if offset == 0 {
@@ -1116,6 +1554,18 @@ mod tests {
         }
     }
 
+    struct RecordingCheckpoint {
+        resume: std::sync::Mutex<TaskResume>,
+    }
+
+    #[async_trait]
+    impl ResumeCheckpoint for RecordingCheckpoint {
+        async fn save(&self, resume: &TaskResume) -> shaul_core::Result<()> {
+            *self.resume.lock().unwrap() = resume.clone();
+            Ok(())
+        }
+    }
+
     async fn read_command<R: AsyncBufReadExt + Unpin>(control: &mut R) -> String {
         let mut line = String::new();
         control.read_line(&mut line).await.unwrap();
@@ -1647,5 +2097,499 @@ mod tests {
             b"data"
         );
         server.await.unwrap();
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RestMode {
+        /// FEAT advertises REST STREAM and the offset is honored.
+        Supported,
+        /// FEAT does not advertise REST, so shaul must stay on one stream.
+        NotAdvertised,
+        /// FEAT advertises REST but REST commands are rejected.
+        Rejected,
+    }
+
+    struct RangeServerStats {
+        active: std::sync::atomic::AtomicUsize,
+        max_active: std::sync::atomic::AtomicUsize,
+        rest_offsets: std::sync::Mutex<Vec<u64>>,
+    }
+
+    impl RangeServerStats {
+        fn new() -> Self {
+            Self {
+                active: std::sync::atomic::AtomicUsize::new(0),
+                max_active: std::sync::atomic::AtomicUsize::new(0),
+                rest_offsets: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    async fn spawn_range_server(
+        body: Vec<u8>,
+        rest_mode: RestMode,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<RangeServerStats>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let stats = Arc::new(RangeServerStats::new());
+        let body = Arc::new(body);
+        let handle = tokio::spawn({
+            let stats = Arc::clone(&stats);
+            async move {
+                loop {
+                    let Ok((socket, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let body = Arc::clone(&body);
+                    let stats = Arc::clone(&stats);
+                    tokio::spawn(async move {
+                        serve_range_connection(socket, body, stats, rest_mode).await;
+                    });
+                }
+            }
+        });
+        (address, stats, handle)
+    }
+
+    async fn serve_range_connection(
+        mut socket: TcpStream,
+        body: Arc<Vec<u8>>,
+        stats: Arc<RangeServerStats>,
+        rest_mode: RestMode,
+    ) {
+        let _ = socket.write_all(b"220 shaul-test ready\r\n").await;
+        let mut control = BufReader::new(socket);
+        let mut data_listener = None;
+        let mut restart = 0_usize;
+        loop {
+            let command = read_command(&mut control).await;
+            if command.is_empty() {
+                break;
+            }
+            let upper = command.to_uppercase();
+            if upper.starts_with("USER ") {
+                reply_range(&mut control, "331 password required").await;
+            } else if upper.starts_with("PASS ") {
+                reply_range(&mut control, "230 logged in").await;
+            } else if upper == "TYPE I" {
+                reply_range(&mut control, "200 binary").await;
+            } else if upper == "FEAT" {
+                if rest_mode == RestMode::NotAdvertised {
+                    reply_range(&mut control, "211-Features:\r\n SIZE\r\n MDTM\r\n211 END").await;
+                } else {
+                    reply_range(
+                        &mut control,
+                        "211-Features:\r\n REST STREAM\r\n SIZE\r\n MDTM\r\n211 END",
+                    )
+                    .await;
+                }
+            } else if upper.starts_with("SIZE ") {
+                reply_range(&mut control, &format!("213 {}", body.len())).await;
+            } else if upper.starts_with("MDTM ") {
+                reply_range(&mut control, "213 20240101000000").await;
+            } else if upper.starts_with("PASV") {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                reply_range(
+                    &mut control,
+                    &format!(
+                        "227 Entering Passive Mode (127,0,0,1,{},{})",
+                        port / 256,
+                        port % 256
+                    ),
+                )
+                .await;
+                data_listener = Some(listener);
+            } else if upper.starts_with("REST ") {
+                if rest_mode == RestMode::Supported {
+                    restart = command[5..].trim().parse().unwrap_or(0);
+                    stats.rest_offsets.lock().unwrap().push(restart as u64);
+                    reply_range(&mut control, "350 restart accepted").await;
+                } else {
+                    reply_range(&mut control, "502 REST not supported").await;
+                }
+            } else if upper.starts_with("RETR ") {
+                let start = if rest_mode == RestMode::Supported {
+                    std::mem::take(&mut restart)
+                } else {
+                    0
+                };
+                let active = stats
+                    .active
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                stats
+                    .max_active
+                    .fetch_max(active, std::sync::atomic::Ordering::SeqCst);
+                let listener = data_listener.take().expect("PASV before RETR");
+                reply_range(&mut control, "150 opening data connection").await;
+                let Ok((mut data, _)) = listener.accept().await else {
+                    stats
+                        .active
+                        .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    break;
+                };
+                // Give parallel workers a chance to overlap before the body
+                // is pushed, so the test can observe real concurrency.
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                let slice = &body[start.min(body.len())..];
+                let _ = data.write_all(slice).await;
+                let _ = data.shutdown().await;
+                stats
+                    .active
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                reply_range(&mut control, "226 transfer complete").await;
+            } else if upper.starts_with("QUIT") {
+                reply_range(&mut control, "221 bye").await;
+                break;
+            } else {
+                reply_range(&mut control, "502 not implemented").await;
+            }
+        }
+    }
+
+    async fn reply_range<W: AsyncWriteExt + Unpin>(control: &mut W, line: &str) {
+        let line = format!("{line}\r\n");
+        let _ = control.write_all(line.as_bytes()).await;
+        let _ = control.flush().await;
+    }
+
+    fn patterned_body(len: usize) -> Vec<u8> {
+        (0..len).map(|index| (index % 251) as u8).collect()
+    }
+
+    async fn run_range_download(
+        body: Vec<u8>,
+        rest_mode: RestMode,
+        connections: usize,
+        segment_size: u64,
+    ) -> (Vec<u8>, Arc<RangeServerStats>) {
+        use std::sync::atomic::Ordering;
+
+        let (address, stats, server) = spawn_range_server(body.clone(), rest_mode).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = CoreConfig::default();
+        core.download.segment_size = segment_size;
+        let options = core
+            .resolve(
+                dir.path(),
+                &TaskOptions {
+                    connections: Some(connections),
+                    ..TaskOptions::default()
+                },
+            )
+            .unwrap();
+        let url = format!("ftp://127.0.0.1:{}/file.bin", address.port());
+        let file = ResourceFile {
+            path: "file.bin".to_string(),
+            url: url.parse().unwrap(),
+            size: None,
+            checksum: None,
+            headers: Vec::new(),
+            metadata: BTreeMap::new(),
+            use_response_filename: false,
+        };
+        let resource = Resource {
+            kind: ResourceKind::Custom {
+                protocol: FTP_PROTOCOL.to_string(),
+            },
+            name: "file.bin".to_string(),
+            files: vec![file],
+            request: RequestOptions::default(),
+            checksum: None,
+            revision: None,
+            metadata: BTreeMap::new(),
+        };
+        let request = DownloadRequest {
+            task_id: TaskId::nil(),
+            resource,
+            destination: dir.path().to_path_buf(),
+            options,
+            resume: None,
+            cancel: CancellationToken::new(),
+            events: EventSink::default(),
+            checkpoint: Arc::new(NoopCheckpoint),
+        };
+
+        let outcome = FtpBackend::new().download(request).await.unwrap();
+        let DownloadOutcome::Completed(files) = outcome else {
+            panic!("expected a completed download");
+        };
+        let contents = std::fs::read(&files[0].path).unwrap();
+        let max_active = stats.max_active.load(Ordering::SeqCst);
+        assert!(
+            max_active <= connections,
+            "server saw {max_active} transfers"
+        );
+        server.abort();
+        (contents, stats)
+    }
+
+    #[tokio::test]
+    async fn downloads_a_large_file_over_multiple_connections() {
+        use std::sync::atomic::Ordering;
+
+        let body = patterned_body(2 * 1024 * 1024);
+        let (contents, stats) =
+            run_range_download(body.clone(), RestMode::Supported, 4, 256 * 1024).await;
+        assert_eq!(contents, body);
+        assert!(
+            stats.max_active.load(Ordering::SeqCst) >= 2,
+            "large FTP downloads must use more than one data connection"
+        );
+        let chunk_size = effective_segment_size(body.len() as u64, 256 * 1024, 4);
+        let expected =
+            split_range(ByteRange::new(0, body.len() as u64).unwrap(), chunk_size).len() - 1;
+        let offsets = stats.rest_offsets.lock().unwrap().clone();
+        assert_eq!(
+            offsets.len(),
+            expected,
+            "each non-zero chunk must start with one REST command"
+        );
+        let mut unique = offsets.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), offsets.len(), "chunks must not be duplicated");
+        assert!(
+            offsets
+                .iter()
+                .all(|offset| *offset > 0 && *offset < body.len() as u64)
+        );
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_a_single_stream_without_rest_support() {
+        use std::sync::atomic::Ordering;
+
+        let body = patterned_body(2 * 1024 * 1024);
+        let (contents, stats) =
+            run_range_download(body.clone(), RestMode::NotAdvertised, 4, 256 * 1024).await;
+        assert_eq!(contents, body);
+        assert_eq!(
+            stats.max_active.load(Ordering::SeqCst),
+            1,
+            "a server without REST support must stay on one stream"
+        );
+    }
+
+    #[tokio::test]
+    async fn restarts_from_zero_when_the_server_rejects_rest() {
+        let body = patterned_body(2 * 1024 * 1024);
+        let (contents, _stats) =
+            run_range_download(body.clone(), RestMode::Rejected, 4, 256 * 1024).await;
+        assert_eq!(contents, body);
+    }
+
+    #[tokio::test]
+    async fn resumes_only_missing_ranges_over_multiple_connections() {
+        use std::sync::atomic::Ordering;
+
+        const TOTAL: usize = 2 * 1024 * 1024;
+        const PREFIX: usize = 512 * 1024;
+        const CHUNK: u64 = 128 * 1024;
+
+        let body = patterned_body(TOTAL);
+        let (address, stats, server) = spawn_range_server(body.clone(), RestMode::Supported).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = CoreConfig::default();
+        core.download.segment_size = 256 * 1024;
+        let options = core
+            .resolve(
+                dir.path(),
+                &TaskOptions {
+                    connections: Some(4),
+                    ..TaskOptions::default()
+                },
+            )
+            .unwrap();
+        let url = format!("ftp://127.0.0.1:{}/file.bin", address.port());
+        let part = part_path(&dir.path().join("file.bin"));
+        std::fs::write(&part, &body[..PREFIX]).unwrap();
+        let handle = std::fs::OpenOptions::new().write(true).open(&part).unwrap();
+        handle.set_len(TOTAL as u64).unwrap();
+        drop(handle);
+
+        let mut resume = TaskResume::default();
+        resume.files.insert(
+            url.clone(),
+            FileResume {
+                url: url.clone(),
+                final_path: "file.bin".to_string(),
+                part_path: "file.bin.shaul.part".to_string(),
+                validator: Validator {
+                    etag: None,
+                    last_modified: None,
+                    size: Some(TOTAL as u64),
+                },
+                total_size: Some(TOTAL as u64),
+                segment_size: 256 * 1024,
+                completed: vec![ByteRange::new(0, PREFIX as u64).unwrap()],
+                checksum: None,
+                metadata: BTreeMap::new(),
+                updated_at_ms: 0,
+            },
+        );
+
+        let file = ResourceFile {
+            path: "file.bin".to_string(),
+            url: url.parse().unwrap(),
+            size: None,
+            checksum: None,
+            headers: Vec::new(),
+            metadata: BTreeMap::new(),
+            use_response_filename: false,
+        };
+        let resource = Resource {
+            kind: ResourceKind::Custom {
+                protocol: FTP_PROTOCOL.to_string(),
+            },
+            name: "file.bin".to_string(),
+            files: vec![file],
+            request: RequestOptions::default(),
+            checksum: None,
+            revision: None,
+            metadata: BTreeMap::new(),
+        };
+        let request = DownloadRequest {
+            task_id: TaskId::nil(),
+            resource,
+            destination: dir.path().to_path_buf(),
+            options,
+            resume: Some(resume),
+            cancel: CancellationToken::new(),
+            events: EventSink::default(),
+            checkpoint: Arc::new(NoopCheckpoint),
+        };
+
+        let outcome = FtpBackend::new().download(request).await.unwrap();
+        let DownloadOutcome::Completed(files) = outcome else {
+            panic!("expected a completed resume");
+        };
+        assert_eq!(std::fs::read(&files[0].path).unwrap(), body);
+
+        let offsets = stats.rest_offsets.lock().unwrap().clone();
+        assert_eq!(
+            offsets.len(),
+            ((TOTAL - PREFIX) as u64 / CHUNK) as usize,
+            "only the missing chunks should be requested"
+        );
+        assert!(
+            offsets.iter().all(|offset| *offset >= PREFIX as u64),
+            "completed bytes must not be fetched again"
+        );
+        let mut unique = offsets.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), offsets.len(), "chunks must not be duplicated");
+        assert!(stats.max_active.load(Ordering::SeqCst) >= 2);
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancellation_keeps_completed_chunks() {
+        const TOTAL: usize = 4 * 1024 * 1024;
+        let body = patterned_body(TOTAL);
+        let (address, _stats, server) = spawn_range_server(body, RestMode::Supported).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = CoreConfig::default();
+        core.download.segment_size = 512 * 1024;
+        let options = core
+            .resolve(
+                dir.path(),
+                &TaskOptions {
+                    connections: Some(4),
+                    ..TaskOptions::default()
+                },
+            )
+            .unwrap();
+        let url = format!("ftp://127.0.0.1:{}/file.bin", address.port());
+        let file = ResourceFile {
+            path: "file.bin".to_string(),
+            url: url.parse().unwrap(),
+            size: None,
+            checksum: None,
+            headers: Vec::new(),
+            metadata: BTreeMap::new(),
+            use_response_filename: false,
+        };
+        let resource = Resource {
+            kind: ResourceKind::Custom {
+                protocol: FTP_PROTOCOL.to_string(),
+            },
+            name: "file.bin".to_string(),
+            files: vec![file],
+            request: RequestOptions::default(),
+            checksum: None,
+            revision: None,
+            metadata: BTreeMap::new(),
+        };
+        let checkpoint = Arc::new(RecordingCheckpoint {
+            resume: std::sync::Mutex::new(TaskResume::default()),
+        });
+        let cancel = CancellationToken::new();
+        let request = DownloadRequest {
+            task_id: TaskId::nil(),
+            resource,
+            destination: dir.path().to_path_buf(),
+            options,
+            resume: None,
+            cancel: cancel.clone(),
+            events: EventSink::default(),
+            checkpoint: checkpoint.clone(),
+        };
+        let handle = tokio::spawn(async move { FtpBackend::new().download(request).await });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let completed: u64 = checkpoint
+                .resume
+                .lock()
+                .unwrap()
+                .files
+                .values()
+                .map(FileResume::completed_bytes)
+                .sum();
+            if completed > 0 || tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        cancel.cancel();
+        let error = handle
+            .await
+            .unwrap()
+            .expect_err("cancel must stop the download");
+        assert!(error.is_cancelled(), "unexpected error: {error}");
+        let completed: u64 = checkpoint
+            .resume
+            .lock()
+            .unwrap()
+            .files
+            .values()
+            .map(FileResume::completed_bytes)
+            .sum();
+        assert!(
+            completed > 0 && completed < TOTAL as u64,
+            "expected partial chunk progress, got {completed} of {TOTAL}"
+        );
+        let part = part_path(&dir.path().join("file.bin"));
+        assert!(part.exists(), "the part file must remain for resume");
+        assert_eq!(std::fs::metadata(&part).unwrap().len(), TOTAL as u64);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn respects_the_configured_connection_count() {
+        use std::sync::atomic::Ordering;
+
+        let body = patterned_body(4 * 1024 * 1024);
+        let (contents, stats) =
+            run_range_download(body.clone(), RestMode::Supported, 2, 512 * 1024).await;
+        assert_eq!(contents, body);
+        assert!(stats.max_active.load(Ordering::SeqCst) <= 2);
     }
 }

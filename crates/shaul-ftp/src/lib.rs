@@ -6,13 +6,15 @@
 //! [`FtpBackend`] transfers it with `suppaftp`. `ftps://` upgrades both the
 //! control and data connections with `AUTH TLS`; `ftpsi://` starts TLS
 //! immediately and negotiates `PBSZ 0`/`PROT P` for the data connection. FTP
-//! has no Range requests, so the backend is single-stream; it uses `SIZE`,
-//! `MDTM` and `REST` for conservative resume when the server supports them.
+//! has no Range requests, but when the server advertises `REST STREAM` the
+//! backend splits large files across parallel control/data connections; small
+//! files and servers without REST stay on one stream. `SIZE`, `MDTM` and
+//! `REST` provide conservative resume.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-/// Single-stream FTP download backend.
+/// Resumable FTP download backend with optional multi-connection ranges.
 pub mod backend;
 /// Parser for `ftp://`, `ftps://` and `ftpsi://` links.
 pub mod parser;

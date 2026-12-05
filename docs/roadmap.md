@@ -6,8 +6,8 @@
 - 已完成线：1.5 流媒体加固（交替音轨/转封装）与 DASH 多 Period/直播均已
   交付；本地 Xet CAS fixture 已补齐。DASH 专属后续见
   [shaul-dash README](../crates/shaul-dash/README.zh-CN.md#todo--future-work)。
-- 下一开发线：FTP 多连接、HTTP Digest/NTLM、TaskHandle 运行中控制等；HTTP
-  侧已吸收 Prism 的工作窃取、自适应请求与学习型主机上限。
+- 下一开发线：HTTP Digest/NTLM、TaskHandle 运行中控制等；HTTP 侧已吸收
+  Prism 的工作窃取、自适应请求与学习型主机上限。
 - 目标：在不破坏 1.0 兼容性的前提下，把 shaul 从“能下载”推进到“可长期运行、可嵌入、可扩展”的生产级下载引擎。
 
 ## 原则
@@ -195,6 +195,9 @@ pub struct ExtractorFinalizer { /* registry */ }
   [ADR 0023](adr/0023-http-adaptive-host-limits.md)。
 - [x] 新下载的探测请求直接携带首个 64 KiB 数据切片。设计见
   [ADR 0024](adr/0024-http-probe-as-data.md)。
+- [x] FTP 多连接分段：服务器广告 `REST STREAM` 时按区间并行，逐块
+  checkpoint；REST 被拒绝时回退单流。设计见
+  [ADR 0025](adr/0025-ftp-multi-connection.md)。
 - [x] `shaul clean --orphans` 清理已完成/取消任务遗留的 `.part`。
 - [x] 内置解压的条目数/展开大小上限（100,000 条目、100 GiB）。
 
